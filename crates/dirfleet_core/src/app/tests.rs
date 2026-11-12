@@ -135,6 +135,32 @@ fn a_listing_shows_its_rows() {
 }
 
 #[test]
+fn a_tab_view_shares_its_listing_and_order_with_rust_shells() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    open(
+        &app,
+        &mut model,
+        tab,
+        "/a",
+        &[entry("sub", true), entry("x.txt", false)],
+    );
+    let view = shown(&app, &model);
+    let shared = &view.shared;
+    let names: Vec<&str> = shared
+        .order
+        .iter()
+        .map(|&index| shared.listing.name(index as usize))
+        .collect();
+    let rows: Vec<&str> = view.rows.iter().map(|row| row.name.as_str()).collect();
+    assert_eq!(names, rows, "the order is the rows'");
+    assert_eq!(view, shown(&app, &model), "the same listing compares equal");
+    let json = serde_json::to_string(&view).expect("serializes");
+    assert!(!json.contains("shared"), "it never leaves Rust");
+}
+
+#[test]
 fn a_folder_that_cannot_be_read_shows_why() {
     let app = DirFleet;
     let mut model = Model::default();

@@ -2406,7 +2406,30 @@ pub struct TabViewModel {
     /// The position of `rows[0]`.
     pub first_row: u32,
     pub rows: Vec<RowView>,
+    /// Every entry and the order they show in, for a shell in Rust that
+    /// draws from the listing itself (the egui app). Never serialized.
+    #[serde(skip)]
+    #[facet(skip)]
+    pub shared: SharedListing,
 }
+
+/// A tab's listing and its shown order, shared without copying the entries.
+/// Opaque to facet and skipped by serde: it never leaves Rust.
+#[derive(Clone, Debug, Default, Facet)]
+#[facet(opaque)]
+pub struct SharedListing {
+    pub listing: Arc<Listing>,
+    /// The entries shown, as indices into `listing`, in display order.
+    pub order: Arc<[u32]>,
+}
+
+impl PartialEq for SharedListing {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.listing, &other.listing) && self.order == other.order
+    }
+}
+
+impl Eq for SharedListing {}
 
 #[derive(Facet, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[allow(clippy::struct_excessive_bools, reason = "one flag per button")]
@@ -3402,6 +3425,10 @@ impl DirFleet {
             cursor: tab.selection.cursor().map(|row| row as u32),
             first_row,
             rows,
+            shared: SharedListing {
+                listing: Arc::clone(&tab.listing),
+                order: Arc::from(tab.order.as_slice()),
+            },
         }
     }
 }
