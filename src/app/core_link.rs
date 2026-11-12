@@ -132,14 +132,19 @@ mod tests {
         core.begin_frame(&ctx);
         core.send(Event::NewWindow { path: None });
         assert_eq!(core.view().windows.len(), 1, "the core's state is at hand");
-        let folder = std::env::temp_dir();
+        // A folder of its own: the shared temp folder changes as other tests
+        // run, and every change has the core read it again.
+        let folder =
+            std::env::temp_dir().join(format!("dirfleet_core_link_{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("creates");
+        std::fs::write(folder.join("a.txt"), "a").expect("writes");
         let tab = core.view().windows[0].active.id;
         core.send(Event::Navigate {
             tab,
             path: folder.to_string_lossy().into_owned(),
         });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while core.view().windows[0].active.loading {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while core.view().windows[0].active.total_rows == 0 {
             assert!(
                 std::time::Instant::now() < deadline,
                 "no render reached the frame"
@@ -147,5 +152,8 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
             core.begin_frame(&ctx);
         }
+        let shared = &core.view().windows[0].active.shared;
+        assert_eq!(shared.listing.name(shared.order[0] as usize), "a.txt");
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

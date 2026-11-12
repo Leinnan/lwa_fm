@@ -37,7 +37,7 @@ pub use columns::ListColumns;
 pub use columns::kind_label;
 #[cfg(test)]
 pub use columns::{CELL_PADDING, Column};
-pub use workspace::{SavedWindow, WindowId, Workspace, viewport};
+pub use workspace::{CoreListing, SavedWindow, WindowId, Workspace, viewport};
 
 thread_local! {
     pub static TIME_POOL: RefCell<LruCache<ElapsedTime, Arc<Galley>>> =

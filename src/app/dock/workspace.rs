@@ -17,7 +17,9 @@ use super::{MyTabViewer, TabData, TabId, TabRequests, TabStore};
 use crate::app::assets::AssetManager;
 use crate::app::core_link::CoreLink;
 use dirfleet_core::CurrentPath;
-use dirfleet_core::app::{AdoptedTab, Effect, Event, FlatLayout, TabTarget, ViewModel};
+use dirfleet_core::app::{
+    AdoptedTab, Effect, Event, FlatLayout, SharedListing, TabTarget, TabViewModel, ViewModel,
+};
 use egui::Ui;
 use egui_dock::{DockArea, DockState, Style};
 use std::num::NonZeroU32;
@@ -129,6 +131,14 @@ fn adopted(tab: &TabData) -> AdoptedTab {
     }
 }
 
+/// A listing the core read for a tab egui shows.
+#[derive(Debug, Clone)]
+pub struct CoreListing {
+    /// The folder it is of.
+    pub path: CurrentPath,
+    pub shared: SharedListing,
+}
+
 /// Every window and every tab. Methods without a window argument act on the
 /// current window: the one being drawn, or the one a command came from.
 #[derive(Debug)]
@@ -142,6 +152,10 @@ pub struct Workspace {
     core_paths: std::collections::HashMap<TabId, CurrentPath>,
     /// Tabs the core moved somewhere egui has yet to follow.
     follows: Vec<(TabId, CurrentPath)>,
+    /// The listing the core last showed in each shown tab, and the folder.
+    core_listings: std::collections::HashMap<TabId, (CurrentPath, SharedListing)>,
+    /// Listings the core read or re-ordered that egui has yet to take.
+    listings: Vec<(TabId, CoreListing)>,
     current: WindowId,
     /// Closed tabs whose watchers and loads still need releasing.
     retired: Vec<TabData>,
@@ -173,6 +187,8 @@ impl Workspace {
             windows: Vec::new(),
             core: CoreLink::default(),
             core_paths: std::collections::HashMap::new(),
+            core_listings: std::collections::HashMap::new(),
+            listings: Vec::new(),
             follows: Vec::new(),
             current: WindowId::MAIN,
             retired: Vec::new(),
@@ -262,6 +278,7 @@ impl Workspace {
             .flat_map(|window| window.panes.iter().map(|pane| &pane.shown))
             .filter_map(|tab| Some((tab_id(tab.id)?, followable(tab)?)))
             .collect();
+        self.note_core_listings();
         for (id, path) in shown {
             let before = self.core_paths.insert(id, path.clone());
             if before.is_some_and(|before| before != path)
@@ -272,6 +289,100 @@ impl Workspace {
                 self.follows.push((id, path));
             }
         }
+    }
+
+    /// Queues the listings the core finished for its shown tabs since the
+    /// last look, and those of tabs egui waits for, for egui to take.
+    pub fn note_core_listings(&mut self) {
+        let finished: Vec<(TabId, CurrentPath, SharedListing, bool)> = self
+            .core
+            .view()
+            .windows
+            .iter()
+            .flat_map(|window| window.panes.iter().map(|pane| &pane.shown))
+            .filter(|tab| !tab.loading && !tab.in_trash)
+            .filter_map(|tab| {
+                let path = followable(tab)?;
+                Some((
+                    tab_id(tab.id)?,
+                    path,
+                    tab.shared.clone(),
+                    tab.error.is_some(),
+                ))
+            })
+            .collect();
+        for (id, path, shared, failed) in finished {
+            let seen = self
+                .core_listings
+                .get(&id)
+                .is_some_and(|(seen_path, seen)| *seen_path == path && *seen == shared);
+            // A tab still waiting takes the listing even when it is the one
+            // before: re-sorting an empty folder changes nothing.
+            let waiting = self.tabs.get(&id).is_some_and(|tab| tab.load.is_loading());
+            // A folder the core could not read reaches egui only when asked
+            // for, as egui's own reads did.
+            if (seen || failed) && !waiting {
+                continue;
+            }
+            self.core_listings
+                .insert(id, (path.clone(), shared.clone()));
+            self.listings.retain(|(tab, _)| *tab != id);
+            self.listings.push((id, CoreListing { path, shared }));
+        }
+    }
+
+    /// Takes the listings the core finished since the last call.
+    pub fn take_listings(&mut self) -> Vec<(TabId, CoreListing)> {
+        std::mem::take(&mut self.listings)
+    }
+
+    /// The core's view of tab `id`, while a pane shows it.
+    pub fn shown_in_core(&self, id: TabId) -> Option<&TabViewModel> {
+        self.core
+            .view()
+            .windows
+            .iter()
+            .flat_map(|window| window.panes.iter().map(|pane| &pane.shown))
+            .find(|tab| tab.id == id.number())
+    }
+
+    /// Has the core sort and filter tab `id` as egui's settings for its
+    /// folder say. Returns whether anything changed, so a new order follows.
+    pub fn set_core_view(
+        &mut self,
+        id: TabId,
+        settings: &crate::app::directory_view_settings::DirectoryViewSettings,
+        show_hidden: bool,
+    ) -> bool {
+        let Some(view) = self.shown_in_core(id).map(|tab| tab.view) else {
+            return false;
+        };
+        let tab = id.number();
+        let mut events = Vec::new();
+        if view.sort != settings.sorting {
+            // Sorting by another column keeps the direction.
+            events.push(Event::SortBy {
+                tab,
+                sort: settings.sorting,
+            });
+        }
+        if view.invert != settings.invert_sort || view.sort != settings.sorting {
+            events.push(Event::SetReverse {
+                tab,
+                reverse: settings.invert_sort,
+            });
+        }
+        if view.show_hidden != show_hidden {
+            events.push(Event::SetShowHidden {
+                tab,
+                show: show_hidden,
+            });
+        }
+        let changed = !events.is_empty();
+        for event in events {
+            self.send(event);
+        }
+        changed
     }
 
     /// Makes each window's mirror match the core where the core changed,
@@ -311,6 +422,7 @@ impl Workspace {
         for id in gone {
             self.retire(id);
             self.core_paths.remove(&id);
+            self.core_listings.remove(&id);
         }
         self.set_current_window(self.current);
     }
@@ -1072,6 +1184,82 @@ mod tests {
         // The core going up by itself is followed.
         workspace.send_to_core(Event::Up { tab: id.number() });
         assert_eq!(workspace.take_follows(), vec![(id, CurrentPath::One(here))]);
+        drain();
+    }
+
+    /// Frames until the core has finished a listing of `id`.
+    fn listed(workspace: &mut Workspace, id: TabId) -> SharedListing {
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            workspace.begin_frame(&ctx);
+            if let Some((_, listing)) = workspace
+                .take_listings()
+                .into_iter()
+                .rfind(|(tab, _)| *tab == id)
+            {
+                return listing.shared;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the core listed nothing"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn names(shared: &SharedListing) -> Vec<&str> {
+        shared
+            .order
+            .iter()
+            .map(|&index| shared.listing.name(index as usize))
+            .collect()
+    }
+
+    /// The order egui's own reader gave the same listing.
+    fn egui_order(
+        shared: &SharedListing,
+        settings: &crate::app::directory_view_settings::DirectoryViewSettings,
+        show_hidden: bool,
+    ) -> Vec<u32> {
+        let order = crate::app::dir_handling::sort_order(&shared.listing, settings);
+        crate::app::dir_handling::filter_visible(&shared.listing, &order, show_hidden, None)
+    }
+
+    #[test]
+    fn the_core_lists_a_shown_tab_and_sorts_it_as_egui_says() {
+        let _guard = lock();
+        let folder =
+            std::env::temp_dir().join(format!("dirfleet_core_lists_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("sub")).expect("creates");
+        for name in ["b.txt", "a.txt", ".hidden"] {
+            std::fs::write(folder.join(name), name).expect("writes");
+        }
+        let mut workspace = Workspace::from_tabs(vec![tab(&folder.to_string_lossy())]);
+        let id = workspace.get_current_index().expect("a tab");
+        let shared = listed(&mut workspace, id);
+        assert_eq!(names(&shared), ["sub", "a.txt", "b.txt"]);
+        let defaults = crate::app::directory_view_settings::DirectoryViewSettings::default();
+        assert_eq!(*shared.order, *egui_order(&shared, &defaults, false));
+
+        let reversed = crate::app::directory_view_settings::DirectoryViewSettings {
+            invert_sort: true,
+            ..Default::default()
+        };
+        assert!(workspace.set_core_view(id, &reversed, true));
+        let shared = listed(&mut workspace, id);
+        assert_eq!(names(&shared).len(), 4, "hidden items show");
+        assert_eq!(
+            *shared.order,
+            *egui_order(&shared, &reversed, true),
+            "the core sorts as egui's reader did"
+        );
+        assert!(
+            !workspace.set_core_view(id, &reversed, true),
+            "nothing to change"
+        );
+        let _ = std::fs::remove_dir_all(&folder);
         drain();
     }
 
