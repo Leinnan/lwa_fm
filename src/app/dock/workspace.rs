@@ -7,14 +7,17 @@
 //! pane) are read back from the mirror and sent to the core.
 //!
 //! Tab data lives in one store keyed by [`TabId`], as before; the core
-//! adopts the ids egui gives its tabs. Until the listing moves to the core
-//! (step 4 of `docs/crux-migration/workspace.md`) the core runs here
-//! without effect handlers: egui still reads folders itself.
+//! adopts the ids egui gives its tabs. The core runs with its effect
+//! handlers ([`CoreLink`]) and owns where each tab is: egui tells it of
+//! every folder it opens, and follows it when the core moves a tab itself
+//! (step 3 of `docs/crux-migration/workspace.md`).
 
 use super::mirror::{dock_from_flat, flat_from_dock, focused_tab};
 use super::{MyTabViewer, TabData, TabId, TabRequests, TabStore};
 use crate::app::assets::AssetManager;
-use dirfleet_core::app::{AdoptedTab, DirFleet, Effect, Event, FlatLayout, TabTarget, ViewModel};
+use crate::app::core_link::CoreLink;
+use dirfleet_core::CurrentPath;
+use dirfleet_core::app::{AdoptedTab, Effect, Event, FlatLayout, TabTarget, ViewModel};
 use egui::Ui;
 use egui_dock::{DockArea, DockState, Style};
 use std::num::NonZeroU32;
@@ -98,17 +101,22 @@ struct TearOff {
     size: egui::Vec2,
 }
 
-/// The core, run here without effect handlers (see the module docs).
-struct Structure(crux_core::Core<DirFleet>);
-
-impl std::fmt::Debug for Structure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Structure").finish_non_exhaustive()
-    }
-}
-
 fn tab_id(number: u32) -> Option<TabId> {
     NonZeroU32::new(number).map(TabId::new)
+}
+
+/// Where the core shows `tab`, when egui can show the same place: a folder
+/// on this machine or the Trash. Places inside archives and on servers come
+/// with the listing (step 4 of `docs/crux-migration/workspace.md`).
+fn followable(tab: &dirfleet_core::app::TabViewModel) -> Option<CurrentPath> {
+    if tab.in_trash {
+        return Some(CurrentPath::Trash);
+    }
+    let location = dirfleet_core::Location::parse(&tab.path);
+    location
+        .as_local()
+        .filter(|path| !path.is_empty())
+        .map(|path| CurrentPath::One(PathBuf::from(path)))
 }
 
 fn adopted(tab: &TabData) -> AdoptedTab {
@@ -128,7 +136,12 @@ pub struct Workspace {
     tabs: TabStore,
     /// The core's windows, in its order; `windows[0]` is the main window.
     windows: Vec<Window>,
-    core: Structure,
+    core: CoreLink,
+    /// Where the core last showed each shown tab; a change is the core
+    /// moving the tab, which egui then follows.
+    core_paths: std::collections::HashMap<TabId, CurrentPath>,
+    /// Tabs the core moved somewhere egui has yet to follow.
+    follows: Vec<(TabId, CurrentPath)>,
     current: WindowId,
     /// Closed tabs whose watchers and loads still need releasing.
     retired: Vec<TabData>,
@@ -158,7 +171,9 @@ impl Workspace {
         Self {
             tabs: TabStore::default(),
             windows: Vec::new(),
-            core: Structure(crux_core::Core::new()),
+            core: CoreLink::default(),
+            core_paths: std::collections::HashMap::new(),
+            follows: Vec::new(),
             current: WindowId::MAIN,
             retired: Vec::new(),
             focused: false,
@@ -173,30 +188,97 @@ impl Workspace {
     /// Sends `event` to the core and brings the mirrors up to date. Returns
     /// the window the core opened for it, if any.
     fn send(&mut self, event: Event) -> Option<WindowId> {
+        self.core.send(event);
         let opened = self
             .core
-            .0
-            .process_event(event)
+            .take_shell_effects()
             .into_iter()
             .find_map(|effect| match effect {
                 Effect::OpenWindow(request) => {
                     NonZeroU32::new(request.operation.window).map(WindowId::new)
                 }
-                // No handlers here: other requests are dropped (module docs).
+                // The shell's own requests come with the features that make them.
                 _ => None,
             });
         self.sync();
         opened
     }
 
-    fn view(&self) -> ViewModel {
-        self.core.0.view()
+    const fn view(&self) -> &ViewModel {
+        self.core.view()
+    }
+
+    /// Called at the start of every frame: takes what the core's handlers
+    /// did since the last one.
+    pub fn begin_frame(&mut self, ctx: &egui::Context) {
+        if self.core.begin_frame(ctx) {
+            drop(self.core.take_shell_effects());
+            self.sync();
+        }
+    }
+
+    /// Sends an event about a tab or window to the core.
+    pub fn send_to_core(&mut self, event: Event) {
+        self.send(event);
+    }
+
+    /// Takes the tabs the core moved to another folder since the last call,
+    /// for egui to show there too.
+    pub fn take_follows(&mut self) -> Vec<(TabId, CurrentPath)> {
+        std::mem::take(&mut self.follows)
+    }
+
+    /// egui showed `path` in tab `id`: the core goes there too, unless it
+    /// already is.
+    pub fn navigated(&mut self, id: TabId, path: &CurrentPath) {
+        if self.core_paths.get(&id) == Some(path) {
+            return;
+        }
+        let event = match path {
+            CurrentPath::One(folder) => Event::Navigate {
+                tab: id.number(),
+                path: folder.to_string_lossy().into_owned(),
+            },
+            CurrentPath::Trash => Event::OpenTrash { tab: id.number() },
+            // Several folders at once are egui's alone for now.
+            CurrentPath::None | CurrentPath::Multiple(_) => return,
+        };
+        self.send(event);
+    }
+
+    /// Where the core shows `id`, when it is a place egui can show too.
+    pub fn core_path(&self, id: TabId) -> Option<&CurrentPath> {
+        self.core_paths.get(&id)
+    }
+
+    /// Notes where the core shows each shown tab, and queues the tabs it
+    /// moved for egui to follow.
+    fn note_core_paths(&mut self) {
+        let shown: Vec<(TabId, CurrentPath)> = self
+            .core
+            .view()
+            .windows
+            .iter()
+            .flat_map(|window| window.panes.iter().map(|pane| &pane.shown))
+            .filter_map(|tab| Some((tab_id(tab.id)?, followable(tab)?)))
+            .collect();
+        for (id, path) in shown {
+            let before = self.core_paths.insert(id, path.clone());
+            if before.is_some_and(|before| before != path)
+                && let Some(data) = self.tabs.get(&id)
+                && data.current_path != path
+            {
+                self.follows.retain(|(tab, _)| *tab != id);
+                self.follows.push((id, path));
+            }
+        }
     }
 
     /// Makes each window's mirror match the core where the core changed,
     /// and retires the tabs the core no longer has.
     fn sync(&mut self) {
-        let view = self.view();
+        self.note_core_paths();
+        let view = self.core.view();
         let mut old = std::mem::take(&mut self.windows);
         for window in &view.windows {
             let Some(id) = NonZeroU32::new(window.id).map(WindowId::new) else {
@@ -228,6 +310,7 @@ impl Workspace {
             .collect();
         for id in gone {
             self.retire(id);
+            self.core_paths.remove(&id);
         }
         self.set_current_window(self.current);
     }
@@ -966,6 +1049,30 @@ mod tests {
         assert_eq!(restored.get_tab_ids().len(), 2);
         let current = restored.get_current_tab().expect("a current tab");
         assert_eq!(current.current_path, CurrentPath::One("src/data".into()));
+    }
+
+    #[test]
+    fn egui_follows_the_core_when_it_moves_a_tab() {
+        let _guard = lock();
+        let here = std::env::current_dir().expect("cwd");
+        let folder = here.join("src/app");
+        let mut workspace = Workspace::from_tabs(vec![tab(&folder.to_string_lossy())]);
+        let id = workspace.get_current_index().expect("a tab");
+        assert_eq!(
+            workspace.core_path(id),
+            Some(&CurrentPath::One(folder)),
+            "the core shows the folder egui adopted"
+        );
+        // egui going somewhere itself tells the core, and follows nothing.
+        let src = here.join("src");
+        workspace.get_tab_by_id(id).expect("tab").current_path = CurrentPath::One(src.clone());
+        workspace.navigated(id, &CurrentPath::One(src.clone()));
+        assert_eq!(workspace.core_path(id), Some(&CurrentPath::One(src)));
+        assert_eq!(workspace.take_follows(), Vec::new());
+        // The core going up by itself is followed.
+        workspace.send_to_core(Event::Up { tab: id.number() });
+        assert_eq!(workspace.take_follows(), vec![(id, CurrentPath::One(here))]);
+        drain();
     }
 
     #[test]

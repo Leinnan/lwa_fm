@@ -135,10 +135,6 @@ pub struct App {
     disk_access: disk_access::DiskAccessPrompt,
     #[serde(skip)]
     tabs: crate::app::dock::Workspace,
-    /// The shared core, started on the first frame. Nothing reads it yet:
-    /// the app moves onto it in steps.
-    #[serde(skip)]
-    core: Option<core_link::CoreLink>,
     /// Folders of the open tabs, saved so they come back after a restart.
     #[serde(default)]
     open_tabs: Vec<PathBuf>,
@@ -531,7 +527,6 @@ impl Default for App {
             chrome: egui_mev_app::NativeChrome::new(egui_mev_theme::AccentShades::system()),
             user_locations: Locations::get_user_dirs(),
             tabs: crate::app::dock::Workspace::new(&get_starting_path()),
-            core: None,
             open_tabs: Vec::new(),
             windows: Vec::new(),
             recent_folders: Vec::new(),
@@ -692,6 +687,11 @@ impl App {
                             tab.search_committed = None;
                         }
                         tab.set_path(path);
+                        let shown = tab.current_path.clone();
+                        self.tabs.navigated(tab_id, &shown);
+                        let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
+                            return;
+                        };
                         tab.refresh_generation
                             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         if let Some(edit) = &tab.path_edit {
@@ -1221,6 +1221,40 @@ impl App {
 }
 
 impl App {
+    /// Shows in egui where the core moved tabs by itself.
+    fn follow_core(&mut self, ctx: &egui::Context) {
+        for (id, path) in self.tabs.take_follows() {
+            self.handle_action(
+                ctx,
+                ActionToPerform::TabAction(TabTarget::TabWithId(id), TabAction::ChangePaths(path)),
+            );
+        }
+    }
+
+    /// Up, when the core shows the current tab's folder too: the core goes
+    /// up and egui follows. False when egui must go up itself (several
+    /// folders, the Trash, or a folder the core doesn't show).
+    fn up_in_core(&mut self, ctx: &egui::Context) -> bool {
+        let Some(id) = self.tabs.get_current_index() else {
+            return false;
+        };
+        let Some(path) = self
+            .tabs
+            .get_tab_by_id(id)
+            .map(|tab| tab.current_path.clone())
+        else {
+            return false;
+        };
+        if !matches!(path, CurrentPath::One(_)) || self.tabs.core_path(id) != Some(&path) {
+            return false;
+        }
+        self.tabs
+            .send_to_core(dirfleet_core::app::Event::Up { tab: id.number() });
+        let moved = self.tabs.core_path(id) != Some(&path);
+        self.follow_core(ctx);
+        moved
+    }
+
     /// Runs an app-wide command from the keymap (shortcut or mouse button).
     #[allow(clippy::too_many_lines)]
     pub(crate) fn run_command(&mut self, ctx: &egui::Context, command: keymap::Command) {
@@ -1244,6 +1278,7 @@ impl App {
             }
         }
         match command {
+            Command::Up if self.up_in_core(ctx) => {}
             Command::Back | Command::Forward | Command::Up => {
                 let Some(tab) = self.tabs.get_current_tab() else {
                     return;
@@ -1262,7 +1297,13 @@ impl App {
                     action.schedule();
                 }
             }
-            Command::Refresh => TabAction::ForceRefresh.schedule_active_tab(),
+            Command::Refresh => {
+                if let Some(id) = self.tabs.get_current_index() {
+                    self.tabs
+                        .send_to_core(dirfleet_core::app::Event::Refresh { tab: id.number() });
+                }
+                TabAction::ForceRefresh.schedule_active_tab();
+            }
             Command::FocusSearch => {
                 let Some(tab) = self.tabs.get_current_tab() else {
                     return;
@@ -1555,9 +1596,8 @@ impl eframe::App for App {
     #[allow(unused_variables)]
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.core
-            .get_or_insert_with(core_link::CoreLink::default)
-            .begin_frame(&ctx);
+        self.tabs.begin_frame(&ctx);
+        self.follow_core(&ctx);
         #[cfg(feature = "profiling")]
         {
             puffin::profile_function!("my_update");
