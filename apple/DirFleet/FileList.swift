@@ -116,8 +116,12 @@ final class FileList: NSObject, FileSurface, NSTableViewDataSource, NSTableViewD
         if tab.showFolder {
             wanted.append(("folder", .folder, "Folder", 200, nil))
         }
+        // While file contents are searched: the line each file matched.
+        if tab.showMatch {
+            wanted.append(("match", .match, "Match", 320, nil))
+        }
         var index: [String: Int] = [:]
-        for (offset, column) in config.columns.dropFirst().enumerated() where column.column != .name && column.column != .folder {
+        for (offset, column) in config.columns.dropFirst().enumerated() where column.column != .name && column.column != .folder && column.column != .match {
             let id = Self.id(of: column.column)
             index[id] = offset
             // In the Trash the date column holds when the item was deleted.
@@ -261,6 +265,8 @@ final class FileList: NSObject, FileSurface, NSTableViewDataSource, NSTableViewD
         } else if let text = cell as? TextCell, let id = text.identifier?.rawValue {
             if id == "folder" {
                 text.show(row?.folder ?? "")
+            } else if id == "match" {
+                text.showMatch(row)
             } else if let row, let index = cellIndex[id], index < row.cells.count {
                 text.show(row.cells[index])
             } else {
@@ -467,6 +473,21 @@ private class TextCell: NSTableCellView {
         shown = text
         label.stringValue = text
     }
+
+    /// A content search's matching line, "12: the line", its match in bold.
+    func showMatch(_ row: RowView?) {
+        guard let row, !row.matched.isEmpty else { return show("") }
+        let prefix = "\(row.matchedLine): "
+        let text = prefix + row.matched
+        guard text != shown else { return }
+        shown = text
+        let offset = UInt32(prefix.utf8.count)
+        let ranges = row.matchedHighlights.map { NameRange(start: $0.start + offset, end: $0.end + offset) }
+        label.attributedStringValue = highlighted(
+            text, ranges, font: label.font ?? .systemFont(ofSize: NSFont.systemFontSize),
+            attributes: [.foregroundColor: NSColor.secondaryLabelColor]
+        )
+    }
 }
 
 /// The Name cell: the file's icon or thumbnail, then its name with the
@@ -503,9 +524,10 @@ private final class NameCell: TextCell {
         let old = row
         guard new != old || newPath != path else { return }
         row = new
-        if new?.name != old?.name || new?.highlights != old?.highlights {
-            if let new, !new.highlights.isEmpty {
-                label.attributedStringValue = highlighted(new.name, new.highlights, font: label.font ?? .systemFont(ofSize: NSFont.systemFontSize))
+        if new?.name != old?.name || new?.highlights != old?.highlights || new?.tags != old?.tags {
+            let font = label.font ?? .systemFont(ofSize: NSFont.systemFontSize)
+            if let new, !new.highlights.isEmpty || !new.tags.isEmpty {
+                label.attributedStringValue = withTagDots(highlighted(new.name, new.highlights, font: font), new.tags, font: font)
             } else {
                 label.stringValue = new?.name ?? ""
             }

@@ -67,7 +67,7 @@ struct DirFleetApp: App {
             PluginCommands(core: core)
             CommandGroup(replacing: .help) {
                 Button("Keyboard Shortcuts") { core.showingShortcuts = true }
-                    .keyboardShortcut("/")
+                    .keyboardShortcut(core.shortcut(.shortcutHelp))
             }
             CommandGroup(after: .windowArrangement) {
                 ForEach(1...9, id: \.self) { number in
@@ -95,11 +95,11 @@ private struct FileCommands: Commands {
         let selected = core.view.selected(tab)
         CommandGroup(replacing: .newItem) {
             Button("New Window") { core.update(.newWindow(path: home)) }
-                .keyboardShortcut("n")
+                .keyboardShortcut(core.shortcut(.newWindow))
             Button("New Tab") {
                 if let window { core.newTab(of: window, path: shown?.path ?? home) }
             }
-            .keyboardShortcut("t")
+            .keyboardShortcut(core.shortcut(.newTab))
             .disabled(window == nil)
             Button("Duplicate Tab") {
                 if let window { core.newTab(of: window, path: shown?.path ?? home) }
@@ -110,12 +110,12 @@ private struct FileCommands: Commands {
             Button("Reopen Closed Tab") {
                 if let window { core.reopenClosedTab(of: window) }
             }
-            .keyboardShortcut("t", modifiers: [.command, .shift])
+            .keyboardShortcut(core.shortcut(.reopenClosedTab))
             .disabled(window == nil)
             Button("Save Search…") {
                 if let tab { core.saveSearch(tab: tab) }
             }
-            .keyboardShortcut("s")
+            .keyboardShortcut(core.shortcut(.saveSearch))
             .disabled(shown?.search.map { $0.text.isEmpty && $0.chips.isEmpty } ?? true)
             Button("Update Saved Search") {
                 if let tab { core.update(.updateSavedSearch(tab: tab)) }
@@ -155,12 +155,12 @@ private struct FileCommands: Commands {
             Button("Show in Finder") {
                 if let tab { core.update(.revealSelection(tab: tab)) }
             }
-            .keyboardShortcut("r", modifiers: [.command, .option])
+            .keyboardShortcut(core.shortcut(.showInFinder))
             .disabled(tab == nil)
             Button("Get Info") {
                 if let tab { core.update(.getInfo(tab: tab)) }
             }
-            .keyboardShortcut("i")
+            .keyboardShortcut(core.shortcut(.getInfo))
             .disabled(tab == nil)
             Button("Open in Terminal") {
                 if let tab { core.update(.openInTerminal(tab: tab)) }
@@ -177,13 +177,13 @@ private struct FileCommands: Commands {
                 Button(favorite ? "Remove from Favorites" : "Add to Favorites") {
                     core.update(favorite ? .removeFavorite(path: path) : .addFavorite(path: path))
                 }
-                .keyboardShortcut("t", modifiers: [.command, .control])
+                .keyboardShortcut(core.shortcut(.addToFavorites))
                 Divider()
             }
             Button("New Folder") {
                 if let tab { core.update(.newFolder(tab: tab)) }
             }
-            .keyboardShortcut("n", modifiers: [.command, .shift])
+            .keyboardShortcut(core.shortcut(.newFolder))
             .disabled(shown?.path.isEmpty ?? true)
             Button("New Text Document") {
                 if let tab { core.update(.newTextFile(tab: tab)) }
@@ -196,7 +196,7 @@ private struct FileCommands: Commands {
             Button("Duplicate") {
                 if let tab { core.update(.duplicate(tab: tab)) }
             }
-            .keyboardShortcut("d")
+            .keyboardShortcut(core.shortcut(.duplicate))
             .disabled(shown.map { $0.inTrash || selected == .none } ?? true)
             if let shown {
                 TransferMenu(core: core, tab: shown, selected: selected != .none, copy: true)
@@ -206,12 +206,12 @@ private struct FileCommands: Commands {
             Button("Move to \(core.view.trash.label)") {
                 if let tab { core.trashSelection(tab: tab) }
             }
-            .keyboardShortcut(.delete)
+            .keyboardShortcut(core.shortcut(.moveToTrash))
             .disabled(shown.map { $0.inTrash || selected == .none } ?? true)
             Button("Delete Immediately…") {
                 if let tab { core.purgeSelection(tab: tab) }
             }
-            .keyboardShortcut(.delete, modifiers: [.command, .option])
+            .keyboardShortcut(core.shortcut(.deleteImmediately))
             .disabled(selected == .none)
             if core.view.trash.canRestore {
                 Button("Put Back") {
@@ -220,7 +220,7 @@ private struct FileCommands: Commands {
                 .disabled(shown.map { !$0.inTrash || selected == .none } ?? true)
             }
             Button("Empty \(core.view.trash.label)…") { core.emptyTrash() }
-                .keyboardShortcut(.delete, modifiers: [.command, .shift])
+                .keyboardShortcut(core.shortcut(.emptyTrash))
         }
     }
 }
@@ -233,38 +233,55 @@ private struct SelectionCommands: Commands {
     var body: some Commands {
         CommandGroup(replacing: .undoRedo) {
             Button(core.view.undo.map { "Undo \($0.capitalizedFirst)" } ?? "Undo") { core.undo(redo: false) }
-                .keyboardShortcut("z")
+                .keyboardShortcut(core.shortcut(.undo))
             Button(core.view.redo.map { "Redo \($0.capitalizedFirst)" } ?? "Redo") { core.undo(redo: true) }
-                .keyboardShortcut("z", modifiers: [.command, .shift])
+                .keyboardShortcut(core.shortcut(.redo))
         }
         CommandGroup(after: .pasteboard) {
             Button("Copy as Pathname") {
                 if let tab { core.update(.copyPaths(tab: tab)) }
             }
-            .keyboardShortcut("c", modifiers: [.command, .option])
+            .keyboardShortcut(core.shortcut(.copyAsPath))
             .disabled(tab == nil)
             Button("Commands…") {
                 core.paletteWindow = window
                 core.update(.setPaletteText(text: ""))
             }
-            .keyboardShortcut("p", modifiers: [.command, .shift])
+            .keyboardShortcut(core.shortcut(.palette))
             .disabled(window == nil)
             Button("Find") {
                 if let tab { core.find(tab: tab) }
             }
-            .keyboardShortcut("f")
+            .keyboardShortcut(core.shortcut(.find))
             .disabled(tab == nil)
             Divider()
             Button("Invert Selection") {
                 if let tab { core.update(.invertSelection(tab: tab)) }
             }
-            .keyboardShortcut("i", modifiers: [.command, .shift])
+            .keyboardShortcut(core.shortcut(.invertSelection))
             .disabled(tab == nil)
             Button("Deselect All") {
                 if let tab { core.update(.clearSelection(tab: tab)) }
             }
             .keyboardShortcut("a", modifiers: [.command, .option])
             .disabled(core.view.selected(tab) == .none)
+            Button("Select by Pattern…") {
+                if let tab { core.update(.openSelectPattern(tab: tab)) }
+            }
+            .keyboardShortcut(core.shortcut(.selectByPattern))
+            .disabled(tab == nil)
+            Button("Select Same Extension") {
+                if let tab { core.update(.selectSameExtension(tab: tab)) }
+            }
+            .keyboardShortcut(core.shortcut(.selectSameExtension))
+            .disabled(core.view.selected(tab) == .none)
+            Divider()
+            Button("Find Duplicates") {
+                if let tab { core.update(.findDuplicates(tab: tab, selected: core.view.selected(tab) != .none)) }
+            }
+            .keyboardShortcut(core.shortcut(.findDuplicates))
+            .help("Files that hold the same bytes, in the selected folders or in this one")
+            .disabled(tab == nil)
         }
     }
 }
@@ -277,23 +294,31 @@ private struct GoCommands: Commands {
         CommandMenu("Go") {
             let nav = core.view.shown(tab)?.nav
             Button("Back") { if let tab { core.update(.back(tab: tab)) } }
-                .keyboardShortcut("[")
+                .keyboardShortcut(core.shortcut(.back))
                 .disabled(nav?.back != true)
             Button("Forward") { if let tab { core.update(.forward(tab: tab)) } }
-                .keyboardShortcut("]")
+                .keyboardShortcut(core.shortcut(.forward))
                 .disabled(nav?.forward != true)
             Button("Enclosing Folder") { if let tab { core.update(.up(tab: tab)) } }
-                .keyboardShortcut(.upArrow)
+                .keyboardShortcut(core.shortcut(.up))
                 .disabled(nav?.up != true)
             Divider()
             Button("Go to Folder…") { if let tab { core.update(.openGoTo(tab: tab)) } }
-                .keyboardShortcut("g", modifiers: [.command, .shift])
+                .keyboardShortcut(core.shortcut(.goToFolder))
                 .disabled(tab == nil)
             Button("Edit Path") { if let tab { core.update(.openGoTo(tab: tab)) } }
                 .keyboardShortcut("l")
                 .disabled(tab == nil)
             Button(core.view.trash.label) { if let tab { core.update(.openTrash(tab: tab)) } }
                 .disabled(tab == nil)
+            Divider()
+            Button("Connect to Server…") { if let tab { core.update(.openConnect(tab: tab, edit: nil)) } }
+                .keyboardShortcut("k")
+                .disabled(tab == nil)
+            if let shown = core.view.shown(tab), let server = shown.connection {
+                Button("Edit This Server…") { core.update(.openConnect(tab: shown.id, edit: server)) }
+                Button("Disconnect") { core.update(.disconnectServer(id: server)) }
+            }
         }
     }
 }
@@ -354,18 +379,50 @@ private struct ViewCommands: Commands {
                     ViewOptions(core: core, tab: tab)
                 }
                 Button("Refresh") { core.update(.refresh(tab: tab.id)) }
-                    .keyboardShortcut("r")
+                    .keyboardShortcut(core.shortcut(.refresh))
                 Button(core.view.inspectorShown ? "Hide Inspector" : "Show Inspector") {
                     core.update(.setInspector(shown: !core.view.inspectorShown))
                 }
-                .keyboardShortcut("i", modifiers: [.command, .option])
+                .keyboardShortcut(core.shortcut(.toggleInspector))
                 Divider()
                 Button("Split Right") { core.update(.splitNew(tab: tab.id, side: .right)) }
                 Button("Split Below") { core.update(.splitNew(tab: tab.id, side: .below)) }
                 Button("Close Split") { core.update(.closeTab(tab: tab.id)) }
                     .disabled((window.flatMap { core.view.windowStores[$0] }?.shell.panes.count ?? 1) < 2)
+                PaneCommands(core: core, window: window)
                 Divider()
             }
         }
+    }
+}
+
+/// What a window of two panes does with the pane beside the focused one:
+/// copy or move the selection there, swap the panes, show the same folder,
+/// or compare the two folders.
+private struct PaneCommands: View {
+    let core: Core
+    let window: UInt32?
+
+    var body: some View {
+        let other = core.window(window)?.otherPane
+        let into = other.map { " to \"\($0.title)\"" } ?? " to Other Pane"
+        Divider()
+        Group {
+            Button("Copy Selection\(into)") { if let window { core.update(.copyToOtherPane(window: window)) } }
+                .keyboardShortcut(core.shortcut(.copyToOtherPane))
+            Button("Move Selection\(into)") { if let window { core.update(.moveToOtherPane(window: window)) } }
+                .keyboardShortcut(core.shortcut(.moveToOtherPane))
+        }
+        .disabled(other?.writable != true)
+        .help(other?.reason ?? "")
+        Button("Swap Panes") { if let window { core.update(.swapPanes(window: window)) } }
+            .keyboardShortcut(core.shortcut(.swapPanes))
+            .disabled(other == nil)
+        Button("Show This Folder in Other Pane") { if let window { core.update(.mirrorToOtherPane(window: window)) } }
+            .keyboardShortcut(core.shortcut(.mirrorPane))
+            .disabled(other == nil)
+        Button("Compare Folders") { if let window { core.update(.compareFolders(window: window)) } }
+            .keyboardShortcut(core.shortcut(.compareFolders))
+            .disabled(other == nil)
     }
 }

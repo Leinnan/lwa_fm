@@ -137,6 +137,11 @@ struct SearchOptions: View {
                     Text("Subfolders, \(depth) Levels Deep").tag(depth)
                 }
             }
+            Toggle("Skip What .gitignore Ignores", isOn: Binding(
+                get: { search.skipIgnored },
+                set: { core.update(.setSearchIgnored(tab: tab.id, on: $0)) }
+            ))
+            .help("Searching subfolders leaves out what .gitignore files ignore, and .git folders")
             Divider()
             ForEach(core.view.searchFilters, id: \.label) { group in
                 Menu(group.label) {

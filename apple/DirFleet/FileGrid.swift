@@ -570,7 +570,7 @@ final class TileView: NSView {
         scale = newScale
         guard moved || sized || new != old || newPath != path else { return }
         row = new
-        if new?.name != old?.name || new?.highlights != old?.highlights { name = nil }
+        if new?.name != old?.name || new?.highlights != old?.highlights || new?.tags != old?.tags { name = nil }
         if (new?.cut == true) != (old?.cut == true) { alphaValue = new?.cut == true ? 0.5 : 1 }
         needsDisplay = true
         guard sized || newPath != path || new?.thumbnail != thumbnail || new?.isDir != old?.isDir else { return }
@@ -656,7 +656,10 @@ final class TileView: NSView {
         let text = NSRect(x: 2, y: Self.top + icon + 4, width: bounds.width - 4, height: 32)
         if !renaming {
             if name == nil {
-                name = highlighted(row.name, row.highlights, font: Self.nameFont, attributes: Self.nameAttributes)
+                name = withTagDots(
+                    highlighted(row.name, row.highlights, font: Self.nameFont, attributes: Self.nameAttributes),
+                    row.tags, font: Self.nameFont
+                )
             }
             name?.draw(with: text, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
         }

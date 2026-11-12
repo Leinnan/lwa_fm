@@ -48,16 +48,30 @@ enum FileMenus {
     static func row(core: Core, tab: TabViewModel) -> [MenuEntry] {
         let id = tab.id
         let count = tab.selectedCount
+        // Inside an archive nothing is made or changed, and neither there
+        // nor on a server are paths handed to other apps.
+        let caps = tab.location.caps
         var entries: [MenuEntry] = [
             .item("Open") { core.update(.openSelection(tab: id)) },
-            .item("Open With…") { core.update(.openWith(tab: id)) },
-            .item("Quick Look") { core.toggleQuickLook(tab: id) },
+            .item("Open With…", enabled: caps.realPaths) { core.update(.openWith(tab: id)) },
+            .item("Quick Look", enabled: caps.realPaths) { core.toggleQuickLook(tab: id) },
             .separator,
-            .item(count > 1 ? "Rename \(count) Items…" : "Rename", enabled: count > 0 && !tab.inTrash) {
+            .item(count > 1 ? "Rename \(count) Items…" : "Rename", enabled: count > 0 && !tab.inTrash && caps.rename) {
                 core.update(.startRename(tab: id))
             },
-            .item("Duplicate") { core.update(.duplicate(tab: id)) },
+            .item("Duplicate", enabled: caps.writable) { core.update(.duplicate(tab: id)) },
         ]
+        if tab.canExtract {
+            entries += [
+                .item("Extract Here", enabled: caps.writable || tab.location.kind == .archive) {
+                    core.update(.extractHere(tab: id))
+                },
+                .item("Extract To…") { core.extractSelection(tab: id) },
+            ]
+        }
+        if caps.writable, caps.realPaths, count > 0 {
+            entries.append(.item("Compress…") { core.update(.startCompress(tab: id)) })
+        }
         if count == 1, let video = tab.rows.first(where: \.selected), video.thumbnailChoice != .none {
             entries.append(.item("Select Thumbnail…") { core.update(.selectThumbnail(tab: id, row: video.index)) })
             if video.thumbnailChoice == .chosen {
@@ -65,16 +79,20 @@ enum FileMenus {
             }
         }
         entries += [
-            .item("Move to \(core.view.trash.label)") { core.trashSelection(tab: id) },
-            transfer(core: core, tab: tab, selected: count > 0, copy: false),
+            .item(caps.trash ? "Move to \(core.view.trash.label)" : "Delete…", enabled: caps.writable) {
+                core.trashSelection(tab: id)
+            },
+            transfer(core: core, tab: tab, selected: count > 0 && caps.writable, copy: false),
             transfer(core: core, tab: tab, selected: count > 0, copy: true),
             .separator,
             .item("Copy", enabled: !tab.inTrash) { core.update(.copySelection(tab: id)) },
-            .item("Cut", enabled: !tab.inTrash) { core.update(.cutSelection(tab: id)) },
-            .item("Copy as Pathname") { core.update(.copyPaths(tab: id)) },
+            .item("Cut", enabled: !tab.inTrash && caps.writable) { core.update(.cutSelection(tab: id)) },
+            .item("Copy as Pathname", enabled: caps.realPaths) { core.update(.copyPaths(tab: id)) },
             .separator,
-            .item("Show in Finder") { core.update(.revealSelection(tab: id)) },
-            .item("Get Info") { core.update(.getInfo(tab: id)) },
+            tags(core: core, tab: tab),
+            .separator,
+            .item("Show in Finder", enabled: caps.realPaths) { core.update(.revealSelection(tab: id)) },
+            .item("Get Info", enabled: caps.realPaths) { core.update(.getInfo(tab: id)) },
             .item("Remove from Open History") { core.update(.forgetOpened(tab: id)) },
         ]
         if !tab.pluginActions.isEmpty {
@@ -108,7 +126,7 @@ enum FileMenus {
     static func emptyArea(core: Core, tab: TabViewModel) -> [MenuEntry] {
         let id = tab.id
         var entries: [MenuEntry] = []
-        if !tab.inTrash && !tab.path.isEmpty {
+        if !tab.inTrash && !tab.path.isEmpty && tab.location.caps.writable {
             entries += [
                 .item("New Folder") { core.update(.newFolder(tab: id)) },
                 .item("New Text Document") { core.update(.newTextFile(tab: id)) },
@@ -163,6 +181,11 @@ enum FileMenus {
                 if choice.sort != tab.view.sort { core.update(.sortBy(tab: id, sort: choice.sort)) }
             }
         }
+        entries.append(.submenu("Group by", core.view.groupings.map { choice in
+            .item(choice.label, checked: choice.group == tab.view.group) {
+                core.update(.setGroupBy(tab: id, group: choice.group))
+            }
+        }))
         entries += [
             .separator,
             .item("Reverse order", enabled: tab.view.sort != .random, checked: tab.view.invert) {

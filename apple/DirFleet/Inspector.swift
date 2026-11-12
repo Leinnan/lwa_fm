@@ -50,12 +50,21 @@ private struct ItemDetails: View {
                     case .unavailable: Text("Unavailable").foregroundStyle(.secondary)
                     }
                 }
+                if !item.dimensions.isEmpty {
+                    LabeledContent("Dimensions", value: item.dimensions)
+                }
+                if !item.duration.isEmpty {
+                    LabeledContent("Duration", value: item.duration)
+                }
                 LabeledContent("Created", value: item.created)
                 LabeledContent("Modified", value: item.modified)
                 LabeledContent("Opened", value: item.opened)
                 if item.opens > 0 {
                     LabeledContent("Opened here", value: item.opens == 1 ? "Once" : "\(item.opens) times")
                 }
+            }
+            if let checksums = item.checksums {
+                ChecksumsSection(core: core, path: item.path, checksums: checksums)
             }
             PluginSections(sections: tab.pluginSections)
             Section {
@@ -101,6 +110,95 @@ private struct SummaryDetails: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+/// A file's checksums, each worked out on request with progress and Stop,
+/// and a comparison with a pasted checksum or a checksum file beside it.
+private struct ChecksumsSection: View {
+    let core: Core
+    let path: String
+    let checksums: ChecksumsView
+    /// The pasted text: kept when another file is selected, as on Windows,
+    /// and sent again for it.
+    @AppStorage("inspector.expectedChecksum") private var expected = ""
+
+    var body: some View {
+        Section("Checksums") {
+            ForEach(checksums.rows, id: \.label) { row in
+                LabeledContent(row.label) {
+                    if !row.value.isEmpty {
+                        HStack {
+                            Text(row.value)
+                                .font(.caption.monospaced())
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                                .help(row.value)
+                            Button {
+                                core.update(.copyChecksum(path: path, algorithm: row.algorithm))
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Copy \(row.label)")
+                        }
+                    } else if row.computing {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Button("Calculate") {
+                            core.update(.computeChecksum(path: path, algorithm: row.algorithm))
+                        }
+                    }
+                }
+            }
+            if let progress = checksums.progress {
+                HStack {
+                    ProgressView(value: Double(progress), total: 1000)
+                    Button("Stop") { core.update(.cancelChecksum(path: path)) }
+                }
+            }
+            TextField("Compare with", text: $expected, prompt: Text("Paste a checksum"))
+                .font(.caption.monospaced())
+                .onSubmit { core.update(.verifyChecksum(path: path, expected: expected)) }
+                .onChange(of: expected) { core.update(.verifyChecksum(path: path, expected: expected)) }
+            if !checksums.sidecars.isEmpty {
+                Menu("Compare with a Checksum File") {
+                    ForEach(checksums.sidecars, id: \.self) { sidecar in
+                        Button((sidecar as NSString).lastPathComponent) {
+                            core.update(.verifySidecar(path: path, sidecar: sidecar))
+                        }
+                    }
+                }
+            }
+            if checksums.verdict != .none || !checksums.message.isEmpty {
+                Label(checksums.message, systemImage: verdictSymbol)
+                    .foregroundStyle(verdictColor)
+                    .font(.callout)
+            }
+        }
+        .task(id: path) {
+            if !expected.isEmpty, checksums.expected.isEmpty {
+                core.update(.verifyChecksum(path: path, expected: expected))
+            }
+        }
+    }
+
+    private var verdictSymbol: String {
+        switch checksums.verdict {
+        case .match: "checkmark.seal.fill"
+        case .mismatch: "xmark.seal.fill"
+        case .checking: "hourglass"
+        case .unknown, .none: "questionmark.circle"
+        }
+    }
+
+    private var verdictColor: Color {
+        switch checksums.verdict {
+        case .match: .green
+        case .mismatch: .red
+        default: .secondary
+        }
     }
 }
 
