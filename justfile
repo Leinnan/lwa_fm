@@ -149,7 +149,7 @@ apple_app := apple_dir / "build/Build/Products/Release/DirFleet.app"
 apple_xcodebuild := "xcodebuild -project DirFleetNative.xcodeproj -scheme DirFleet-macOS -configuration Release -derivedDataPath build ONLY_ACTIVE_ARCH=YES -skipPackagePluginValidation"
 apple_xcodebuild_perf := "xcodebuild -project DirFleetNative.xcodeproj -scheme DirFleet-perf -configuration Release -derivedDataPath build ONLY_ACTIVE_ARCH=YES -skipPackagePluginValidation"
 # Must match the `boltffi` crate version in crates/dirfleet_ffi/Cargo.toml.
-boltffi_version := "0.29.3"
+boltffi_version := "0.32.1"
 # The pinned boltffi lives here, apart from any global one other projects use.
 boltffi_root := justfile_directory() / "target/tools/boltffi-" + boltffi_version
 

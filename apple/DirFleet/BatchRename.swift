@@ -1,8 +1,9 @@
 import App
 import SwiftUI
 
-/// Batch rename, as egui's dialog: find and replace, or a name pattern, with
-/// a live preview from the core that flags names that can't be used.
+/// Batch rename: each name is built from a template, then found and
+/// replaced in, trimmed and given its case, with a live preview from the
+/// core that flags names that can't be used.
 struct BatchRenameSheet: View {
     let core: Core
     let tab: UInt32
@@ -23,28 +24,66 @@ struct BatchRenameSheet: View {
         )
     }
 
+    private func number(_ key: WritableKeyPath<BatchFields, UInt32>) -> some View {
+        TextField("", value: binding(key), format: .number)
+            .labelsHidden()
+            .frame(width: 56)
+            .multilineTextAlignment(.trailing)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Rename \(batch.items.count) Items").font(.headline)
-            Picker("", selection: binding(\.mode)) {
-                Text("Find and Replace").tag(BatchMode.replace)
-                Text("Name Pattern").tag(BatchMode.pattern)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+            Text("Rename \(batch.total) Items").font(.headline)
             Form {
-                switch current.mode {
-                case .replace:
-                    TextField("Find", text: binding(\.find))
-                    TextField("Replace with", text: binding(\.replace))
-                case .pattern:
-                    TextField("Pattern", text: binding(\.pattern))
-                    Stepper("Start at \(current.start)", value: binding(\.start), in: 0 ... 100_000)
-                    Text("{name} is the old name, {ext} its extension, {n} a number.")
+                Section {
+                    TextField("Template", text: binding(\.template), prompt: Text("{name}{ext}"))
+                    HStack {
+                        Text("Counter from")
+                        number(\.start)
+                        Text("by")
+                        number(\.step)
+                        Text("digits")
+                        number(\.padding)
+                    }
+                    Text("{name} {ext} {n} {parent} {modified} {created}; dates as {modified:%Y%m%d}.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                Section {
+                    TextField("Find", text: binding(\.find))
+                    TextField("Replace with", text: binding(\.replace))
+                    HStack {
+                        Toggle("Regular expression", isOn: binding(\.regex))
+                        Toggle("Match case", isOn: binding(\.matchCase))
+                    }
+                    Picker("In", selection: binding(\.scope)) {
+                        Text("Whole name").tag(BatchScope.whole)
+                        Text("Name").tag(BatchScope.name)
+                        Text("Extension").tag(BatchScope.ext)
+                    }
+                    .pickerStyle(.segmented)
+                }
+                Section {
+                    HStack {
+                        Text("Remove first")
+                        number(\.removeFirst)
+                        Text("and last")
+                        number(\.removeLast)
+                        Text("characters")
+                        Spacer()
+                        Toggle("Tidy spaces", isOn: binding(\.trim))
+                    }
+                    Picker("Case", selection: binding(\.letterCase)) {
+                        Text("Keep").tag(BatchCase.keep)
+                        Text("lower").tag(BatchCase.lower)
+                        Text("UPPER").tag(BatchCase.upper)
+                        Text("Title").tag(BatchCase.title)
+                        Text("Sentence").tag(BatchCase.sentence)
+                    }
+                    .pickerStyle(.segmented)
+                }
             }
+            .formStyle(.grouped)
             List(Array(batch.items.enumerated()), id: \.offset) { _, item in
                 HStack {
                     Text(item.old).lineLimit(1)
@@ -56,10 +95,18 @@ struct BatchRenameSheet: View {
                         .help(item.problem)
                 }
             }
-            .frame(minHeight: 160)
-            if batch.problems > 0 {
+            .frame(minHeight: 140)
+            if !batch.error.isEmpty {
+                Text("The expression can't be read: \(batch.error)")
+                    .foregroundStyle(.red)
+                    .font(.callout)
+            } else if batch.problems > 0 {
                 Text("\(batch.problems) names can't be used; hover them for details.")
                     .foregroundStyle(.red)
+                    .font(.callout)
+            } else if batch.total > batch.items.count {
+                Text("Showing \(batch.items.count) of \(batch.total).")
+                    .foregroundStyle(.secondary)
                     .font(.callout)
             }
             HStack {
@@ -68,10 +115,10 @@ struct BatchRenameSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button("Rename \(batch.changes) Items") { core.update(.applyBatchRename(tab: tab)) }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(batch.problems > 0 || batch.changes == 0)
+                    .disabled(batch.problems > 0 || batch.changes == 0 || !batch.error.isEmpty)
             }
         }
         .padding()
-        .frame(width: 520, height: 460)
+        .frame(width: 600, height: 640)
     }
 }

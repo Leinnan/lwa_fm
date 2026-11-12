@@ -15,8 +15,10 @@ can drive both an egui shell and a SwiftUI shell, fast enough for large folders.
 | Shared event script and golden view models | `tests/scripts/spike_navigation.{json,golden}` |
 
 crux_core is pinned to 0.20.0 (the latest release), facet to 0.46.5 (the exact
-version it requires) and BoltFFI to 0.29.3 (the version its examples use;
-`boltffi_cli` must match).
+version it requires) and BoltFFI to 0.32.1 (crux_core doesn't constrain it;
+`boltffi_cli` must match, through the justfile's `boltffi_version`). Since
+0.32 the FFI crate calls `boltffi::scaffolding!()` and exports `CoreFfi` on
+both the struct and its impl.
 
 Both shells use crux's `EffectRouter`. `ListDir`, `Watch` and `Unwatch` resolve
 in Rust on handler threads; only `Render` reaches a shell. The Swift shell never

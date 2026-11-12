@@ -671,7 +671,8 @@ final class Core {
                     nextTabOf = nil
                 }
             case let .quickLook(operation):
-                previewItems = operation.paths.map { URL(fileURLWithPath: $0) }
+                // Quick Look reads files: items in archives and on servers have none.
+                previewItems = operation.paths.filter(isLocalPath).map { URL(fileURLWithPath: $0) }
                 previewTab = operation.tab
                 let index = Int(operation.index)
                 previewURL = index < previewItems.count ? previewItems[index] : previewItems.first
@@ -795,6 +796,14 @@ extension Core {
         case .addToFavorites:
             if let path = self.tab(tab)?.path, !path.isEmpty { update(.addFavorite(path: path)) }
         case .shortcutHelp: showingShortcuts = true
+        case .copyToOtherPane: update(.copyToOtherPane(window: window))
+        case .moveToOtherPane: update(.moveToOtherPane(window: window))
+        case .swapPanes: update(.swapPanes(window: window))
+        case .mirrorPane: update(.mirrorToOtherPane(window: window))
+        case .selectByPattern: update(.openSelectPattern(tab: tab))
+        case .selectSameExtension: update(.selectSameExtension(tab: tab))
+        case .findDuplicates: update(.findDuplicates(tab: tab, selected: false))
+        case .compareFolders: update(.compareFolders(window: window))
         }
     }
 

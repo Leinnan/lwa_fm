@@ -33,7 +33,7 @@ pub enum BatchScope {
     /// The name before its extension.
     Name,
     /// The extension, without its dot.
-    Extension,
+    Ext,
 }
 
 /// What is done to the case of a name's letters.
@@ -77,7 +77,7 @@ pub struct BatchFields {
     pub remove_last: u32,
     /// Spaces at the name's ends go, and runs of them become one.
     pub trim: bool,
-    pub case: BatchCase,
+    pub letter_case: BatchCase,
     /// The first `{n}`, how much it grows by, and how many digits it has
     /// at least (0: as many as the last number needs).
     pub start: u32,
@@ -99,7 +99,7 @@ impl Default for BatchFields {
             remove_first: 0,
             remove_last: 0,
             trim: false,
-            case: BatchCase::Keep,
+            letter_case: BatchCase::Keep,
             start: 1,
             step: 1,
             padding: 0,
@@ -360,7 +360,7 @@ impl Item {
                 let (stem, ext) = split(&name, self.folder);
                 format!("{}{ext}", finder.replace(stem, fields))
             }
-            BatchScope::Extension => {
+            BatchScope::Ext => {
                 let (stem, ext) = split(&name, self.folder);
                 let ext = finder.replace(ext.trim_start_matches('.'), fields);
                 if ext.is_empty() {
@@ -383,7 +383,7 @@ impl Item {
         if fields.trim {
             stem = stem.split_whitespace().collect::<Vec<_>>().join(" ");
         }
-        match fields.case {
+        match fields.letter_case {
             BatchCase::Keep => format!("{stem}{ext}"),
             BatchCase::Lower => format!("{stem}{ext}").to_lowercase(),
             BatchCase::Upper => format!("{stem}{ext}").to_uppercase(),
@@ -765,7 +765,7 @@ mod tests {
         );
         assert_eq!(
             replacing(BatchFields {
-                scope: BatchScope::Extension,
+                scope: BatchScope::Ext,
                 match_case: false,
                 ..plain("txt", "md")
             }),
@@ -773,7 +773,7 @@ mod tests {
         );
         assert_eq!(
             replacing(BatchFields {
-                scope: BatchScope::Extension,
+                scope: BatchScope::Ext,
                 ..plain("TXT", "")
             }),
             "Report.final",
@@ -825,7 +825,7 @@ mod tests {
         let cased = |case| {
             with(BatchFields {
                 trim: true,
-                case,
+                letter_case: case,
                 ..BatchFields::default()
             })
         };

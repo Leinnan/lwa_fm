@@ -186,19 +186,21 @@ enum FileMenus {
         // The window showing the folder, or the first: found when an item is
         // chosen, so the menu doesn't follow every change to the windows.
         let window = { core.view.snapshot.first { $0.active.path == path } ?? core.view.snapshot.first }
+        // Archive and server folders aren't paths other apps can be handed.
+        let local = isLocalPath(path)
         return [
             .item("Open in New Tab") {
                 if let window = window() { core.newTab(of: window.id, path: path) }
             },
-            .item("Paste Into Folder") {
+            .item("Paste Into Folder", enabled: local) {
                 if let window = window() { core.update(.pasteInto(tab: window.active.id, folder: path)) }
             },
             .item(favorite ? "Remove from Favorites" : "Add to Favorites") {
                 core.update(favorite ? .removeFavorite(path: path) : .addFavorite(path: path))
             },
-            .item("Open in Finder") { core.update(.openInFileManager(path: path)) },
-            .item("Show in Finder") { core.update(.revealPath(path: path)) },
-            .item("Copy as Pathname") { core.update(.copyPath(path: path)) },
+            .item("Open in Finder", enabled: local) { core.update(.openInFileManager(path: path)) },
+            .item("Show in Finder", enabled: local) { core.update(.revealPath(path: path)) },
+            .item("Copy as Pathname", enabled: local) { core.update(.copyPath(path: path)) },
         ]
     }
 }
@@ -251,4 +253,10 @@ extension NSMenu {
             return item
         }
     }
+}
+
+/// Whether `path` names a file on this machine, rather than a place inside
+/// an archive (`archive:…`) or on a server (`sftp://…` and the like).
+func isLocalPath(_ path: String) -> Bool {
+    path.hasPrefix("/")
 }

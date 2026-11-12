@@ -23,8 +23,8 @@ dirfleet_core = { path = "../dirfleet_core" }
 dirfleet_effects = { path = "../dirfleet_effects" }
 crux_core = "=0.20.0"
 facet = "=0.46.5"
-# The version crux_core 0.20.0's examples use; `boltffi_cli` must match.
-boltffi = "=0.29.3"
+# `boltffi_cli` must match (the justfile's `boltffi_version`).
+boltffi = "=0.32.1"
 serde = { version = "1", features = ["derive"] }
 
 anyhow = { version = "1", optional = true }

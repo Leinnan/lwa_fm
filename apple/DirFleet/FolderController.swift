@@ -262,7 +262,7 @@ final class FolderController: NSObject, TabRowsObserver, NSTextFieldDelegate {
 
     /// What a drag of `row` carries: its file, when the core has sent it.
     func dragItem(row: UInt32) -> NSPasteboardWriting? {
-        guard let tab, !tab.inTrash, let shown = tab.row(at: row) else { return nil }
+        guard let tab, !tab.inTrash, tab.location.caps.realPaths, let shown = tab.row(at: row) else { return nil }
         return NSURL(fileURLWithPath: tab.path(of: shown), isDirectory: shown.isDir)
     }
 

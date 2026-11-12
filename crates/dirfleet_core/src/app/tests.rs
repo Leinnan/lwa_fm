@@ -12063,7 +12063,7 @@ fn names_may_be_swapped_or_handed_on_but_not_shared_or_taken_from_others() {
     );
     // Its own name written another way is an item's to take.
     let upper = BatchFields {
-        case: BatchCase::Upper,
+        letter_case: BatchCase::Upper,
         ..BatchFields::default()
     };
     assert_eq!(set(&mut model, upper), ["A.TXT", "B.TXT"]);

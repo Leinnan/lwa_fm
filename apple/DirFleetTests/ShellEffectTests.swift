@@ -429,8 +429,7 @@ final class ShellEffectTests: XCTestCase {
         core.update(.startRename(tab: 1))
         try await waitFor("batch rename") { tab()?.batchRename != nil }
         var fields = try XCTUnwrap(tab()?.batchRename?.fields)
-        fields.mode = .pattern
-        fields.pattern = "Trip {n}{ext}"
+        fields.template = "Trip {n}{ext}"
         core.update(.setBatchRename(tab: 1, fields: fields))
         try await waitFor("the preview") { tab()?.batchRename?.items.map(\.new) == ["Trip 1.jpg", "Trip 2.jpg"] }
         core.update(.applyBatchRename(tab: 1))

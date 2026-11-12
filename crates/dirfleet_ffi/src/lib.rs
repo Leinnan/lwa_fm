@@ -7,6 +7,8 @@
 // `boltffi::export` generates and uses underscore-prefixed items.
 #![allow(clippy::used_underscore_items)]
 
+boltffi::scaffolding!();
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -126,6 +128,7 @@ impl Routes<DirFleet> for ShellRoutes {
 }
 
 /// The core as native shells see it.
+#[boltffi::export]
 pub struct CoreFfi {
     router: Arc<EffectRouter<DirFleet, ShellRoutes>>,
     /// A render was sent and the shell hasn't fetched the view since: more

@@ -183,6 +183,7 @@ private struct QuickLookThumbnail: View {
         }
         .task(id: path) {
             image = nil
+            guard isLocalPath(path) else { return }
             let request = QLThumbnailGenerator.Request(
                 fileAt: URL(fileURLWithPath: path),
                 size: CGSize(width: 360, height: 360),

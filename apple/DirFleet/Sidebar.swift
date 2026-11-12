@@ -173,6 +173,7 @@ func symbol(_ icon: SidebarIcon) -> String {
     case .recent: "clock"
     case .trash: "trash"
     case .savedSearch: "magnifyingglass"
+    case .tag: "circle.fill"
     case let .drive(kind):
         switch kind {
         case .fixed: "internaldrive"

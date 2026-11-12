@@ -2,7 +2,11 @@ use super::worker::{OpControl, execute};
 use super::{ConflictPolicy, FileOp, Origin, Outcome, Undo, UndoStack, copy_name, validate_name};
 use std::fs;
 use std::path::{Path, PathBuf};
+// Only the tests that hold a copy mid-way use these; APFS clones on macOS
+// finish before they could.
+#[cfg(not(target_os = "macos"))]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_os = "macos"))]
 use std::time::Duration;
 
 /// A fresh directory under the system temp dir, removed on drop.

@@ -115,8 +115,8 @@ pub fn dialog(core: &CoreLink, tab: u32, batch: &BatchRenameView) -> View {
         })
     };
     let case = |label: &str, hint: &str, case: BatchCase| {
-        pick(label, hint, fields.case == case, &|fields| {
-            fields.case = case;
+        pick(label, hint, fields.letter_case == case, &|fields| {
+            fields.letter_case = case;
         })
     };
     let mut lines: Vec<View> = vec![
@@ -172,7 +172,7 @@ pub fn dialog(core: &CoreLink, tab: u32, batch: &BatchRenameView) -> View {
             label("in"),
             scope("All", "The name with its extension", BatchScope::Whole),
             scope("Name", "The name before its extension", BatchScope::Name),
-            scope("Extension", "The extension alone", BatchScope::Extension),
+            scope("Extension", "The extension alone", BatchScope::Ext),
         ]),
         heading("Then tidy"),
         row(vec![

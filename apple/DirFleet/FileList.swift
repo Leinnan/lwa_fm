@@ -177,6 +177,9 @@ final class FileList: NSObject, FileSurface, NSTableViewDataSource, NSTableViewD
         case .openCount: "opens"
         case .kind: "kind"
         case .size: "size"
+        case .match: "match"
+        case .dimensions: "dimensions"
+        case .duration: "duration"
         }
     }
 
@@ -432,12 +435,12 @@ private class TextCell: NSTableCellView {
         switch column {
         case .modified, .created, .accessed:
             label.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
-        case .size, .openCount:
+        case .size, .openCount, .duration:
             label.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
             label.alignment = .right
         case .folder:
             label.textColor = .secondaryLabelColor
-        case .name, .kind:
+        case .name, .kind, .match, .dimensions:
             break
         }
         textField = label
