@@ -87,7 +87,8 @@ use egui_mev_core::selection::Selection;
 pub use files::{
     ActivityState, ActivityView, CancelFileOp, ClipboardChanges, ClipboardDone, ClipboardOp,
     ConflictChoice, ConflictView, Conflicts, FileOpUpdate, FindConflicts, OperationState,
-    OperationView, PauseFileOp, RenameView, RunFileOp, TransferTarget,
+    OperationView, PauseFileOp, RenameView, RunFileOp, SharedOperations, ShellOperation,
+    TransferTarget,
 };
 pub use finder::{
     ChipView, Clock, Delay, FilterChoice, FilterGroup, MatchLine, SearchHelpRow, SearchScope,
@@ -1466,6 +1467,13 @@ pub enum Event {
         generation: u64,
         listed: TaggedListing,
     },
+    /// A Rust shell's own file operation, queued and run as the core's own.
+    #[serde(skip)]
+    #[facet(skip)]
+    RunOperation {
+        tab: Option<u32>,
+        operation: ShellOperation,
+    },
 }
 
 impl Event {
@@ -1777,6 +1785,7 @@ impl Event {
                 | Self::DropItems { .. }
                 | Self::DropOnTrash { .. }
                 | Self::FileOpUpdated { .. }
+                | Self::RunOperation { .. }
                 | Self::ConflictsFound { .. }
                 | Self::ClipboardDone { .. }
                 | Self::ClipboardCounted { .. }
@@ -2167,6 +2176,10 @@ impl Tab {
 /// Every window, each with only its visible tab's rows.
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 pub struct ViewModel {
+    /// What file operations did, for Rust shells. Never serialized.
+    #[serde(skip)]
+    #[facet(skip)]
+    pub shared_operations: SharedOperations,
     pub windows: Vec<WindowView>,
     /// Every sort, in menu order, with its label.
     pub sorts: Vec<SortChoice>,
@@ -3713,6 +3726,7 @@ impl DirFleet {
             icon_sizes: settings::icon_size_choices(),
             folder_defaults: model.default_view,
             operations: model.files.operations(),
+            shared_operations: model.files.shared(),
             activity: model.files.activity(model.now),
             eject_confirm: Self::eject_confirm(model),
             search_help: finder::search_help(),

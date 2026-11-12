@@ -12971,3 +12971,40 @@ fn tags_follow_what_is_renamed_and_are_searched_for_by_name() {
         .collect();
     assert_eq!(ops, [TagOp::Rename(pairs)]);
 }
+
+#[test]
+fn a_rust_shells_own_operation_is_queued_and_its_outcome_shared() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    let before = app.view(&model).shared_operations;
+    let op = crate::fileops::FileOp::Trash(vec![PathBuf::from("/a/x.txt")]);
+    let mut cmd = app.update(
+        Event::RunOperation {
+            tab: Some(tab),
+            operation: ShellOperation {
+                op: op.clone(),
+                origin: crate::fileops::Origin::User,
+            },
+        },
+        &mut model,
+    );
+    let mut runs = file_ops(&mut cmd);
+    assert_eq!(runs.len(), 1, "a small operation goes at once");
+    let id = runs[0].operation.id;
+    assert_eq!(runs[0].operation.op, op);
+    let view = app.view(&model);
+    assert_eq!(
+        view.shared_operations.last_id, id,
+        "the shell learns its id"
+    );
+    assert_ne!(view.shared_operations, before);
+    assert_eq!(view.operations.len(), 1);
+
+    let _ = finish_op(&app, &mut model, &mut cmd, runs.remove(0), &["/a"]);
+    let shared = app.view(&model).shared_operations;
+    assert_eq!(shared.finished.len(), 1);
+    assert_eq!(shared.finished[0].id, id);
+    assert_eq!(shared.finished[0].affected_dirs, [PathBuf::from("/a")]);
+    assert_eq!(app.view(&model).operations, Vec::new());
+}
