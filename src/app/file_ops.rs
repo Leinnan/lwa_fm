@@ -3,14 +3,12 @@
 //! folders and the dialogs that operations need (rename, confirm, conflicts).
 
 use super::App;
-use super::commands::{ActionToPerform, COMMANDS_QUEUE, ModalWindow, TabAction};
+use super::commands::{ActionToPerform, ModalWindow, TabAction};
 use super::ui::{self, DialogButton};
 use super::undo::{UndoItem, UndoStack};
 use crate::app::dock::TabId;
 use crate::clipboard;
-use crate::fileops::{
-    self, ConflictPolicy, FileOp, FileOpEvent, Origin, Outcome, Worker, display_name,
-};
+use crate::fileops::{self, ConflictPolicy, FileOp, Origin, Outcome, display_name};
 use crate::helper::DataHolder;
 use crate::toast;
 use egui::{Context, Ui};
@@ -56,36 +54,42 @@ pub struct FinishedOp {
     pub when: Instant,
 }
 
+/// File operations as the egui app follows them. They run in the core's
+/// queue (`Event::RunOperation`); progress and outcomes come from its view.
 #[derive(Debug, Default)]
 pub struct FileOps {
-    worker: Option<Worker>,
     /// Recently finished operations, newest last.
     pub finished: std::collections::VecDeque<FinishedOp>,
     /// File operations and search edits, in one history.
     pub undo: UndoStack,
     pub running: Vec<RunningOp>,
     submitted: HashMap<u64, Submitted>,
+    /// The id of the latest outcome followed up.
+    seen: u64,
 }
 
 impl FileOps {
+    /// Queues `op` in the core. Returns its id, or `None` when the core
+    /// refused it (nothing can be written inside an archive; it says why).
     fn submit(
         &mut self,
-        ctx: &Context,
+        tabs: &mut crate::app::dock::Workspace,
         op: FileOp,
         origin: Origin,
         tab_id: Option<TabId>,
         after: AfterOp,
-    ) -> u64 {
+    ) -> Option<u64> {
         let done_message = op.describe_done();
         let paths = op.paths().into_iter().map(Path::to_path_buf).collect();
-        let worker = self.worker.get_or_insert_with(|| {
-            let ctx = ctx.clone();
-            Worker::new(move |event| {
-                COMMANDS_QUEUE.push(ActionToPerform::FileOpEvent(event));
-                ctx.request_repaint();
-            })
+        let before = tabs.core_view().shared_operations.last_id;
+        tabs.send_to_core(dirfleet_core::app::Event::RunOperation {
+            tab: tab_id.map(TabId::number),
+            operation: dirfleet_core::app::ShellOperation { op, origin },
         });
-        let id = worker.submit(op, origin);
+        let id = tabs.core_view().shared_operations.last_id;
+        if id == before {
+            return None;
+        }
         self.submitted.insert(
             id,
             Submitted {
@@ -95,7 +99,34 @@ impl FileOps {
                 paths,
             },
         );
-        id
+        self.sync(tabs.core_view());
+        Some(id)
+    }
+
+    /// Takes the running operations from the core's view, and returns the
+    /// outcomes of those finished since the last call, oldest first.
+    fn sync(&mut self, view: &dirfleet_core::app::ViewModel) -> Vec<Outcome> {
+        self.running = view
+            .operations
+            .iter()
+            .map(|op| RunningOp {
+                id: op.id,
+                description: op.description.clone(),
+                fraction: f32::from(op.progress) / 1000.0,
+                current: op.current.clone(),
+            })
+            .collect();
+        let new: Vec<Outcome> = view
+            .shared_operations
+            .finished
+            .iter()
+            .filter(|outcome| outcome.id > self.seen)
+            .cloned()
+            .collect();
+        if let Some(last) = new.last() {
+            self.seen = last.id;
+        }
+        new
     }
 
     /// Running operations that touch anything below `mount`.
@@ -112,12 +143,6 @@ impl FileOps {
                 })
             })
             .collect()
-    }
-
-    pub fn cancel(&self, id: u64) {
-        if let Some(worker) = &self.worker {
-            worker.cancel(id);
-        }
     }
 }
 
@@ -340,9 +365,24 @@ impl App {
         self.tabs.get_current_tab()?.current_path.single_path()
     }
 
-    pub(crate) fn submit_file_op(&mut self, ctx: &Context, op: FileOp, after: AfterOp) {
+    pub(crate) fn submit_file_op(&mut self, _ctx: &Context, op: FileOp, after: AfterOp) {
         let tab_id = self.tabs.get_current_tab().map(|tab| tab.id);
-        self.file_ops.submit(ctx, op, Origin::User, tab_id, after);
+        self.file_ops
+            .submit(&mut self.tabs, op, Origin::User, tab_id, after);
+    }
+
+    /// Stops the file operation `id`, waiting or running.
+    pub(crate) fn cancel_file_op(&mut self, id: u64) {
+        self.tabs
+            .send_to_core(dirfleet_core::app::Event::CancelOperation { id });
+    }
+
+    /// Follows up the file operations the core finished since the last call.
+    pub(crate) fn follow_file_ops(&mut self) {
+        for outcome in self.file_ops.sync(self.tabs.core_view()) {
+            self.finish_file_op(outcome);
+            self.plugins.file_op_finished();
+        }
     }
 
     pub(crate) fn trash_selection(&mut self, ctx: &Context) {
@@ -641,8 +681,13 @@ impl App {
         match item {
             UndoItem::File(undo) => {
                 let tab_id = self.tabs.get_current_tab().map(|tab| tab.id);
-                self.file_ops
-                    .submit(ctx, FileOp::Undo(undo), origin, tab_id, AfterOp::Select);
+                self.file_ops.submit(
+                    &mut self.tabs,
+                    FileOp::Undo(undo),
+                    origin,
+                    tab_id,
+                    AfterOp::Select,
+                );
             }
             UndoItem::Search {
                 tab,
@@ -668,36 +713,7 @@ impl App {
         }
     }
 
-    pub(crate) fn handle_file_op_event(&mut self, event: FileOpEvent) {
-        match event {
-            FileOpEvent::Started { id, description } => {
-                self.file_ops.running.push(RunningOp {
-                    id,
-                    description,
-                    fraction: 0.0,
-                    current: String::new(),
-                });
-            }
-            FileOpEvent::Progress {
-                id,
-                fraction,
-                current,
-                ..
-            } => {
-                if let Some(op) = self.file_ops.running.iter_mut().find(|op| op.id == id) {
-                    op.fraction = fraction;
-                    op.current = current;
-                }
-            }
-            FileOpEvent::Finished(outcome) => {
-                self.finish_file_op(outcome);
-                self.plugins.file_op_finished();
-            }
-        }
-    }
-
     fn finish_file_op(&mut self, outcome: Outcome) {
-        self.file_ops.running.retain(|op| op.id != outcome.id);
         let submitted = self.file_ops.submitted.remove(&outcome.id);
         self.file_ops.finished.push_back(FinishedOp {
             message: submitted
@@ -980,7 +996,7 @@ impl App {
             });
             ui.weak(&op.description);
             if ui::icon_button(ui, lucide_icons::Icon::X, "Cancel", false).clicked() {
-                self.file_ops.cancel(op.id);
+                ActionToPerform::CancelFileOp(op.id).schedule();
             }
         }
     }
@@ -1460,7 +1476,11 @@ fn select_stem(ctx: &Context, id: egui::Id, name: &str, is_dir: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{BatchMode, BatchRename, already_in, drop_moves, paths_as_text};
+    use super::super::commands::COMMANDS_QUEUE;
+    use super::{
+        AfterOp, App, BatchMode, BatchRename, Context, FileOp, Instant, already_in, drop_moves,
+        paths_as_text,
+    };
 
     #[test]
     fn batch_rename_previews_patterns_and_problems() {
@@ -1520,5 +1540,59 @@ mod tests {
             paths_as_text(&[PathBuf::from("a"), PathBuf::from("b")]),
             "\"a\"\r\n\"b\""
         );
+    }
+
+    #[test]
+    fn file_operations_run_in_the_core_s_queue_and_undo_through_it() {
+        let _guard = egui_mev_test::snapshot_lock();
+        while COMMANDS_QUEUE.pop().is_some() {}
+        let folder =
+            std::env::temp_dir().join(format!("dirfleet_egui_fileops_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).expect("creates");
+        let mut tab = crate::app::dock::TabData::from_path(&folder);
+        tab.current_path = crate::app::dock::CurrentPath::One(folder.clone());
+        let mut app = App {
+            tabs: crate::app::dock::Workspace::from_tabs(vec![tab]),
+            ..Default::default()
+        };
+        let ctx = Context::default();
+        let run = |app: &mut App, done: &dyn Fn(&App) -> bool| {
+            let deadline = Instant::now() + std::time::Duration::from_secs(60);
+            while !done(app) {
+                assert!(Instant::now() < deadline, "the operation never finished");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                app.drain_command_queue(&ctx);
+            }
+        };
+
+        app.submit_file_op(
+            &ctx,
+            FileOp::NewFolder {
+                parent: folder.clone(),
+            },
+            AfterOp::Nothing,
+        );
+        assert_eq!(app.file_ops.running.len(), 1, "the core's queue has it");
+        run(&mut app, &|app| app.file_ops.finished.len() == 1);
+        assert_eq!(app.file_ops.finished[0].errors, Vec::<String>::new());
+        let made: Vec<_> = std::fs::read_dir(&folder)
+            .expect("reads")
+            .flatten()
+            .collect();
+        assert_eq!(made.len(), 1, "a new folder");
+        let made = made[0].path();
+        assert!(made.is_dir());
+        assert!(app.file_ops.running.is_empty());
+        assert!(
+            app.file_ops.undo.peek_undo().is_some(),
+            "egui records the undo"
+        );
+
+        app.undo(&ctx, false);
+        run(&mut app, &|app| app.file_ops.finished.len() == 2);
+        assert!(!made.exists(), "undone through the core too");
+        let _ = std::fs::remove_dir_all(&folder);
+        while COMMANDS_QUEUE.pop().is_some() {}
     }
 }

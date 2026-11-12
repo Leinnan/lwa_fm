@@ -1501,8 +1501,10 @@ egui_ref = "src/app/file_ops.rs:930"
 status = "open"
 windows = "done"
 events = ["CancelOperation"]
-core_test = ["a_new_folder_is_made_selected_and_renamed_once_listed", "trash_delete_and_duplicate_act_on_the_selection_but_not_in_the_trash"]
-notes = "Core and a progress bar with Stop beside the path are in; no Swift test watches a long copy"
+egui_on_core = true
+core_test = ["a_new_folder_is_made_selected_and_renamed_once_listed", "trash_delete_and_duplicate_act_on_the_selection_but_not_in_the_trash", "a_rust_shells_own_operation_is_queued_and_its_outcome_shared"]
+egui_test = ["file_operations_run_in_the_core_s_queue_and_undo_through_it"]
+notes = "Core and a progress bar with Stop beside the path are in; no Swift test watches a long copy. egui: its operations run in the core's queue (RunOperation); progress and Cancel come from the core's view"
 
 [[feature]]
 id = "fileops.activity"

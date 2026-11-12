@@ -201,7 +201,8 @@ pub enum ActionToPerform {
     /// Run a file operation on the background worker.
     FileOp(crate::fileops::FileOp),
     /// Progress or completion reported by the file operation worker.
-    FileOpEvent(crate::fileops::FileOpEvent),
+    /// Stop the file operation with this id.
+    CancelFileOp(u64),
     /// Copy (or move) items into a folder, asking about name conflicts.
     Transfer {
         srcs: Vec<PathBuf>,
@@ -321,7 +322,7 @@ impl From<&ActionToPerform> for Cow<'static, str> {
             ActionToPerform::SystemOpen(path) => Cow::Owned(format!("Open {path}")),
             ActionToPerform::RunCommand(command) => Cow::Borrowed(command.label()),
             ActionToPerform::FileOp(op) => Cow::Owned(op.describe()),
-            ActionToPerform::FileOpEvent(_) => Cow::Borrowed("File operation progress"),
+            ActionToPerform::CancelFileOp(_) => Cow::Borrowed("Cancel file operation"),
             ActionToPerform::Transfer { moving, .. }
             | ActionToPerform::DropTransfer { moving, .. } => {
                 Cow::Borrowed(if *moving { "Move" } else { "Copy" })

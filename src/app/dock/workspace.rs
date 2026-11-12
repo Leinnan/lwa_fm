@@ -255,6 +255,11 @@ impl Workspace {
         }
     }
 
+    /// The core's view model as of its last render.
+    pub const fn core_view(&self) -> &ViewModel {
+        self.core.view()
+    }
+
     /// Sends an event about a tab or window to the core.
     pub fn send_to_core(&mut self, event: Event) {
         self.send(event);

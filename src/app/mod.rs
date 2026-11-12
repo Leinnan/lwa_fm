@@ -488,6 +488,7 @@ impl App {
         self.tabs.begin_frame(ctx);
         self.follow_core(ctx);
         self.tabs.sync_selections();
+        self.follow_file_ops();
         let current = self.tabs.current_window();
         while let Some(queued) = COMMANDS_QUEUE.pop_queued() {
             self.tabs
@@ -1216,7 +1217,7 @@ impl App {
             ActionToPerform::FileOp(op) => {
                 self.submit_file_op(ctx, op, file_ops::AfterOp::Select);
             }
-            ActionToPerform::FileOpEvent(event) => self.handle_file_op_event(event),
+            ActionToPerform::CancelFileOp(id) => self.cancel_file_op(id),
             ActionToPerform::Transfer { srcs, dst, moving } => {
                 self.transfer(ctx, srcs, dst, moving);
             }

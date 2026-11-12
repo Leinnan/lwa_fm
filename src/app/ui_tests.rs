@@ -2046,10 +2046,9 @@ fn dropping_items_on_a_folder_asks_first() {
             .any(|action| matches!(action, ActionToPerform::CloseActiveModalWindow))
     );
     assert!(
-        !queued.iter().any(|action| matches!(
-            action,
-            ActionToPerform::FileOp(_) | ActionToPerform::FileOpEvent(_)
-        )),
+        !queued
+            .iter()
+            .any(|action| matches!(action, ActionToPerform::FileOp(_))),
         "nothing was moved: {queued:?}"
     );
 
@@ -2091,10 +2090,9 @@ fn dropping_items_into_their_own_folder_does_nothing() {
     assert!(harness.state().pending_drop.is_none());
     let queued: Vec<_> = std::iter::from_fn(|| COMMANDS_QUEUE.pop()).collect();
     assert!(
-        !queued.iter().any(|action| matches!(
-            action,
-            ActionToPerform::FileOp(_) | ActionToPerform::FileOpEvent(_)
-        )),
+        !queued
+            .iter()
+            .any(|action| matches!(action, ActionToPerform::FileOp(_))),
         "nothing was moved: {queued:?}"
     );
 
