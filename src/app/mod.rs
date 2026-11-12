@@ -487,6 +487,7 @@ impl App {
         // What the core's handlers did since the last frame comes first.
         self.tabs.begin_frame(ctx);
         self.follow_core(ctx);
+        self.tabs.sync_selections();
         let current = self.tabs.current_window();
         while let Some(queued) = COMMANDS_QUEUE.pop_queued() {
             self.tabs
