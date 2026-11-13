@@ -11,6 +11,7 @@ use crate::clipboard;
 use crate::fileops::{self, ConflictPolicy, FileOp, Origin, Outcome, display_name};
 use crate::helper::DataHolder;
 use crate::toast;
+use dirfleet_core::app::{BatchCase, BatchFields, BatchScope, BatchSource, BatchSources, Event};
 use egui::{Context, Ui};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -154,91 +155,30 @@ pub struct RenameState {
     initialized: bool,
 }
 
-/// How the batch rename dialog builds new names.
+/// Which of the batch rename dialog's ways is shown. Both edit the core's
+/// fields; the choice is only what the dialog shows first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatchMode {
     /// Replace text in every name.
     Replace,
-    /// Build names from a pattern with `{name}`, `{n}` and `{ext}`.
+    /// Build names from a template with `{name}`, `{n}`, `{ext}` and dates.
     Pattern,
 }
 
-/// State of the batch rename dialog.
+/// The batch rename dialog: the core renames (`TabViewModel::batch_rename`);
+/// this is what the dialog is showing and the fields as typed.
 #[derive(Debug, Clone)]
 pub struct BatchRename {
-    paths: Vec<PathBuf>,
+    tab: TabId,
     mode: BatchMode,
-    find: String,
-    replace: String,
-    pattern: String,
-    start: usize,
+    fields: BatchFields,
     focused: bool,
 }
 
-impl BatchRename {
-    pub fn new(paths: Vec<PathBuf>) -> Self {
-        Self {
-            paths,
-            mode: BatchMode::Replace,
-            find: String::new(),
-            replace: String::new(),
-            pattern: "{name} ({n}){ext}".to_owned(),
-            start: 1,
-            focused: false,
-        }
-    }
-
-    /// The new name for each item, with a problem when it can't be used.
-    // `{name}` and friends are the pattern's own placeholders, not format args.
-    #[allow(clippy::literal_string_with_formatting_args)]
-    pub fn preview(&self) -> Vec<(PathBuf, String, Option<&'static str>)> {
-        let width = (self.start + self.paths.len()).to_string().len();
-        let names: Vec<String> = self
-            .paths
-            .iter()
-            .enumerate()
-            .map(|(index, path)| {
-                let name = display_name(path);
-                match self.mode {
-                    BatchMode::Replace if self.find.is_empty() => name,
-                    BatchMode::Replace => name.replace(&self.find, &self.replace),
-                    BatchMode::Pattern => {
-                        let is_dir = path.is_dir() && !crate::fs_enum::is_package(path);
-                        let (stem, ext) = match name.rfind('.') {
-                            Some(dot) if dot > 0 && !is_dir => name.split_at(dot),
-                            _ => (name.as_str(), ""),
-                        };
-                        let number = format!("{:0width$}", self.start + index);
-                        self.pattern
-                            .replace("{name}", stem)
-                            .replace("{ext}", ext)
-                            .replace("{n}", &number)
-                    }
-                }
-            })
-            .collect();
-        self.paths
-            .iter()
-            .zip(&names)
-            .map(|(path, name)| {
-                let target = path.with_file_name(name);
-                let problem = fileops::validate_name(name).err().or_else(|| {
-                    if names.iter().filter(|other| *other == name).count() > 1 {
-                        Some("Two items would get this name.")
-                    } else if target != *path
-                        && target.symlink_metadata().is_ok()
-                        && !self.paths.contains(&target)
-                    {
-                        Some("An item with this name already exists.")
-                    } else {
-                        None
-                    }
-                });
-                (path.clone(), name.clone(), problem)
-            })
-            .collect()
-    }
-}
+/// The template a pattern starts from.
+// `{name}` and friends are the template's own placeholders.
+#[allow(clippy::literal_string_with_formatting_args)]
+const PATTERN: &str = "{name} ({n}){ext}";
 
 /// A copy or move waiting for the user to decide how to handle conflicts.
 #[derive(Debug, Clone)]
@@ -418,73 +358,204 @@ impl App {
     pub(crate) fn rename_selection(&mut self) {
         let paths = self.selected_paths();
         if paths.len() > 1 {
-            self.batch_rename = Some(BatchRename::new(paths));
-            self.display_modal = Some(ModalWindow::BatchRename);
+            self.start_batch_rename();
         } else if let Some(path) = self.primary_selected_path() {
             self.begin_rename(path);
         }
     }
 
-    /// Draws the dialog for `ModalWindow::BatchRename`.
+    /// Opens the core's batch rename for the selected items, named from
+    /// egui's own listing (which may show what the core's tab doesn't).
+    pub(crate) fn start_batch_rename(&mut self) {
+        let Some(tab) = self.tabs.get_current_tab() else {
+            return;
+        };
+        let source = |entry: crate::data::files::EntryRef<'_>| BatchSource {
+            path: entry.get_path(),
+            folder: entry.meta.entry_type == crate::data::files::EntryType::Directory,
+            modified: u64::from(*entry.meta.modified_at),
+            created: u64::from(*entry.meta.created_at),
+        };
+        let items: Vec<BatchSource> = tab
+            .selection
+            .rows()
+            .filter_map(|row| tab.entry_at(row).map(source))
+            .collect();
+        let taken = (0..tab.listing.len())
+            .map(|index| tab.listing.entry(index).get_path())
+            .collect();
+        let id = tab.id;
+        self.tabs.send_to_core(Event::StartBatchRenameOf {
+            tab: id.number(),
+            sources: BatchSources { items, taken },
+        });
+        if self.batch_view(id).is_some() {
+            self.batch_rename = Some(BatchRename {
+                tab: id,
+                mode: BatchMode::Replace,
+                fields: BatchFields::default(),
+                focused: false,
+            });
+            self.display_modal = Some(ModalWindow::BatchRename);
+        }
+    }
+
+    /// The core's batch rename of tab `id`, while it is open.
+    fn batch_view(&self, id: TabId) -> Option<dirfleet_core::app::BatchRenameView> {
+        self.tabs.shown_in_core(id)?.batch_rename.clone()
+    }
+
+    /// Sends the dialog's fields to the core, which renames afresh.
+    pub(crate) fn set_batch_fields(&mut self, fields: BatchFields) {
+        let Some(state) = &mut self.batch_rename else {
+            return;
+        };
+        if state.fields == fields {
+            return;
+        }
+        state.fields.clone_from(&fields);
+        let tab = state.tab.number();
+        self.tabs
+            .send_to_core(Event::SetBatchRename { tab, fields });
+    }
+
+    /// Ends the dialog: the core renames the items, or (`apply` false) not.
+    pub(crate) fn end_batch_rename(&mut self, apply: bool) {
+        let Some(state) = self.batch_rename.take() else {
+            return;
+        };
+        let tab = state.tab.number();
+        self.tabs.send_to_core(if apply {
+            Event::ApplyBatchRename { tab }
+        } else {
+            Event::CancelBatchRename { tab }
+        });
+        ActionToPerform::CloseActiveModalWindow.schedule();
+    }
+
+    /// Draws the dialog for `ModalWindow::BatchRename` from the core's view.
     #[allow(clippy::too_many_lines)]
     pub(crate) fn batch_rename_ui(&mut self, ctx: &Context) {
-        let Some(state) = &mut self.batch_rename else {
+        let Some(view) = self
+            .batch_rename
+            .as_ref()
+            .and_then(|state| self.batch_view(state.tab))
+        else {
+            self.batch_rename = None;
             ActionToPerform::CloseActiveModalWindow.schedule();
             return;
         };
+        let Some(state) = &mut self.batch_rename else {
+            return;
+        };
+        let mut fields = state.fields.clone();
         let mut confirm = false;
         let mut cancel = false;
-        let preview = state.preview();
-        let changes = preview
-            .iter()
-            .filter(|(path, name, _)| display_name(path) != *name)
-            .count();
-        let problems = preview.iter().filter(|(_, _, p)| p.is_some()).count();
         let modal = egui::Modal::new(egui::Id::unique(ModalWindow::BatchRename))
             .frame(ui::dialog_frame(ctx))
             .show(ctx, |ui| {
                 ui.set_width((ctx.content_rect().width() - 64.0).clamp(320.0, 620.0));
-                ui.heading(format!("Rename {} items", state.paths.len()));
+                ui.heading(format!("Rename {} items", view.total));
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut state.mode, BatchMode::Replace, "Find and replace");
-                    ui.selectable_value(&mut state.mode, BatchMode::Pattern, "Name pattern");
+                    if ui
+                        .selectable_value(&mut state.mode, BatchMode::Replace, "Find and replace")
+                        .clicked()
+                        && fields.template == PATTERN
+                    {
+                        fields.template = BatchFields::default().template;
+                    }
+                    if ui
+                        .selectable_value(&mut state.mode, BatchMode::Pattern, "Name pattern")
+                        .clicked()
+                        && fields.template == BatchFields::default().template
+                    {
+                        PATTERN.clone_into(&mut fields.template);
+                    }
                 });
-                match state.mode {
-                    BatchMode::Replace => {
-                        egui::Grid::new("batch_replace")
-                            .num_columns(2)
-                            .show(ui, |ui| {
-                                let label = ui.label("Find");
-                                let find = ui
-                                    .add(ui::text_field(ui, &mut state.find))
-                                    .labelled_by(label.id);
-                                if !state.focused {
-                                    state.focused = true;
-                                    find.request_focus();
+                egui::Grid::new("batch_fields")
+                    .num_columns(2)
+                    .show(ui, |ui| match state.mode {
+                        BatchMode::Replace => {
+                            let label = ui.label("Find");
+                            let find = ui
+                                .add(ui::text_field(ui, &mut fields.find))
+                                .labelled_by(label.id);
+                            if !state.focused {
+                                state.focused = true;
+                                find.request_focus();
+                            }
+                            ui.end_row();
+                            let label = ui.label("Replace with");
+                            ui.add(ui::text_field(ui, &mut fields.replace))
+                                .labelled_by(label.id);
+                            ui.end_row();
+                            ui.label("In");
+                            ui.horizontal(|ui| {
+                                for (scope, text) in [
+                                    (BatchScope::Whole, "Whole name"),
+                                    (BatchScope::Name, "Name"),
+                                    (BatchScope::Ext, "Extension"),
+                                ] {
+                                    ui.selectable_value(&mut fields.scope, scope, text);
                                 }
-                                ui.end_row();
-                                let label = ui.label("Replace with");
-                                ui.add(ui::text_field(ui, &mut state.replace))
-                                    .labelled_by(label.id);
-                                ui.end_row();
                             });
-                    }
-                    BatchMode::Pattern => {
-                        egui::Grid::new("batch_pattern")
-                            .num_columns(2)
-                            .show(ui, |ui| {
-                                let label = ui.label("Pattern");
-                                ui.add(ui::text_field(ui, &mut state.pattern))
-                                    .labelled_by(label.id);
-                                ui.end_row();
-                                let label = ui.label("Start at");
-                                ui.add(egui::DragValue::new(&mut state.start).range(0..=100_000))
-                                    .labelled_by(label.id);
-                                ui.end_row();
+                            ui.end_row();
+                            ui.label("");
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut fields.regex, "Regular expression");
+                                ui.checkbox(&mut fields.match_case, "Match case");
                             });
-                        ui.weak("{name} is the old name, {ext} its extension, {n} a number.");
-                    }
+                            ui.end_row();
+                        }
+                        BatchMode::Pattern => {
+                            let label = ui.label("Pattern");
+                            ui.add(ui::text_field(ui, &mut fields.template))
+                                .labelled_by(label.id);
+                            ui.end_row();
+                            let label = ui.label("Start at");
+                            ui.horizontal(|ui| {
+                                ui.add(egui::DragValue::new(&mut fields.start).range(0..=100_000))
+                                    .labelled_by(label.id);
+                                let label = ui.label("step");
+                                ui.add(egui::DragValue::new(&mut fields.step).range(1..=1000))
+                                    .labelled_by(label.id);
+                                let label = ui.label("digits");
+                                ui.add(egui::DragValue::new(&mut fields.padding).range(0..=9))
+                                    .labelled_by(label.id);
+                            });
+                            ui.end_row();
+                        }
+                    });
+                if state.mode == BatchMode::Pattern {
+                    ui.weak(
+                        "{name} is the old name, {ext} its extension, {n} a number, \
+                         {parent} the folder, {modified} and {created} dates.",
+                    );
                 }
+                ui.collapsing("More", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Case");
+                        for (case, text) in [
+                            (BatchCase::Keep, "Keep"),
+                            (BatchCase::Lower, "lower"),
+                            (BatchCase::Upper, "UPPER"),
+                            (BatchCase::Title, "Title"),
+                            (BatchCase::Sentence, "Sentence"),
+                        ] {
+                            ui.selectable_value(&mut fields.letter_case, case, text);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let label = ui.label("Remove first");
+                        ui.add(egui::DragValue::new(&mut fields.remove_first).range(0..=255))
+                            .labelled_by(label.id);
+                        let label = ui.label("and last");
+                        ui.add(egui::DragValue::new(&mut fields.remove_last).range(0..=255))
+                            .labelled_by(label.id);
+                        ui.label("characters");
+                    });
+                    ui.checkbox(&mut fields.trim, "Trim spaces");
+                });
                 ui.separator();
                 egui::ScrollArea::vertical()
                     .max_height(260.0)
@@ -493,35 +564,38 @@ impl App {
                             .num_columns(3)
                             .striped(true)
                             .show(ui, |ui| {
-                                for (path, name, problem) in &preview {
-                                    ui.label(display_name(path));
+                                for item in &view.items {
+                                    ui.label(&item.old);
                                     ui.label(ui::glyph(lucide_icons::Icon::ArrowRight));
-                                    match problem {
-                                        Some(problem) => {
-                                            ui.colored_label(ui.visuals().error_fg_color, name)
-                                                .on_hover_text(*problem);
-                                        }
-                                        None => {
-                                            ui.strong(name);
-                                        }
+                                    if item.problem.is_empty() {
+                                        ui.strong(&item.new);
+                                    } else {
+                                        ui.colored_label(ui.visuals().error_fg_color, &item.new)
+                                            .on_hover_text(&item.problem);
                                     }
                                     ui.end_row();
                                 }
                             });
                     });
                 ui.separator();
-                if problems > 0 {
+                if !view.error.is_empty() {
+                    ui.colored_label(ui.visuals().error_fg_color, &view.error);
+                } else if view.problems > 0 {
                     ui.colored_label(
                         ui.visuals().error_fg_color,
-                        format!("{problems} names can't be used; hover them for details."),
+                        format!(
+                            "{} names can't be used; hover them for details.",
+                            view.problems
+                        ),
                     );
                 }
-                let rename = format!("Rename {changes} items");
+                let rename = format!("Rename {} items", view.changes);
+                let ready = view.problems == 0 && view.changes > 0 && view.error.is_empty();
                 match ui::dialog_buttons(
                     ui,
                     false,
                     &[
-                        DialogButton::primary(&rename).enabled(problems == 0 && changes > 0),
+                        DialogButton::primary(&rename).enabled(ready),
                         DialogButton::plain("Cancel"),
                     ],
                 ) {
@@ -530,21 +604,11 @@ impl App {
                     None => {}
                 }
             });
+        self.set_batch_fields(fields);
         if confirm {
-            let pairs: Vec<(PathBuf, PathBuf)> = preview
-                .into_iter()
-                .filter(|(path, name, _)| display_name(path) != *name)
-                .map(|(path, name, _)| {
-                    let target = path.with_file_name(&name);
-                    (path, target)
-                })
-                .collect();
-            self.batch_rename = None;
-            self.submit_file_op(ctx, FileOp::RenameMany(pairs), AfterOp::Select);
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            self.end_batch_rename(true);
         } else if cancel || modal.should_close() || escape_pressed(ctx) {
-            self.batch_rename = None;
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            self.end_batch_rename(false);
         }
     }
 
@@ -1478,33 +1542,9 @@ fn select_stem(ctx: &Context, id: egui::Id, name: &str, is_dir: bool) {
 mod tests {
     use super::super::commands::COMMANDS_QUEUE;
     use super::{
-        AfterOp, App, BatchMode, BatchRename, Context, FileOp, Instant, already_in, drop_moves,
+        AfterOp, App, BatchFields, Context, FileOp, Instant, ModalWindow, already_in, drop_moves,
         paths_as_text,
     };
-
-    #[test]
-    fn batch_rename_previews_patterns_and_problems() {
-        let mut batch = BatchRename::new(vec![
-            PathBuf::from("/nowhere/a.jpg"),
-            PathBuf::from("/nowhere/b.jpg"),
-        ]);
-        batch.mode = BatchMode::Pattern;
-        batch.pattern = "Trip {n}{ext}".into();
-        let names: Vec<String> = batch.preview().into_iter().map(|(_, n, _)| n).collect();
-        assert_eq!(names, vec!["Trip 1.jpg", "Trip 2.jpg"]);
-        batch.pattern = "same".into();
-        assert!(
-            batch
-                .preview()
-                .iter()
-                .all(|(_, _, problem)| problem.is_some())
-        );
-        batch.mode = BatchMode::Replace;
-        batch.find = ".jpg".into();
-        batch.replace = ".jpeg".into();
-        assert_eq!(batch.preview()[0].1, "a.jpeg");
-    }
-
     use egui::Modifiers;
     use std::path::{Path, PathBuf};
 
@@ -1592,6 +1632,66 @@ mod tests {
         app.undo(&ctx, false);
         run(&mut app, &|app| app.file_ops.finished.len() == 2);
         assert!(!made.exists(), "undone through the core too");
+        let _ = std::fs::remove_dir_all(&folder);
+        while COMMANDS_QUEUE.pop().is_some() {}
+    }
+
+    #[test]
+    fn batch_rename_is_the_core_s_and_renames_on_disk() {
+        let _guard = egui_mev_test::snapshot_lock();
+        while COMMANDS_QUEUE.pop().is_some() {}
+        let folder =
+            std::env::temp_dir().join(format!("dirfleet_egui_batch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).expect("creates");
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(folder.join(name), name).expect("writes");
+        }
+        let mut app = App {
+            tabs: crate::app::dock::Workspace::from_tabs(vec![
+                crate::app::dock::TabData::from_path(&folder),
+            ]),
+            ..Default::default()
+        };
+        let ctx = Context::default();
+        let run = |app: &mut App, what: &str, done: &dyn Fn(&mut App) -> bool| {
+            let deadline = Instant::now() + std::time::Duration::from_secs(60);
+            while !done(app) {
+                assert!(Instant::now() < deadline, "never {what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                app.drain_command_queue(&ctx);
+            }
+        };
+        run(&mut app, "listed", &|app| {
+            app.tabs
+                .get_current_tab()
+                .is_some_and(|tab| tab.visible_entries.len() == 2)
+        });
+        app.tabs
+            .get_current_tab()
+            .expect("tab")
+            .selection
+            .set_rows([0, 1]);
+        app.rename_selection();
+        assert_eq!(app.display_modal, Some(ModalWindow::BatchRename));
+        let id = app.tabs.get_current_index().expect("tab");
+        assert_eq!(app.batch_view(id).expect("open").total, 2);
+
+        app.set_batch_fields(BatchFields {
+            find: ".txt".into(),
+            replace: ".md".into(),
+            ..BatchFields::default()
+        });
+        let view = app.batch_view(id).expect("open");
+        assert_eq!((view.changes, view.problems), (2, 0));
+        app.end_batch_rename(true);
+        run(&mut app, "renamed", &|app| app.file_ops.finished.len() == 1);
+        assert!(folder.join("a.md").is_file() && folder.join("b.md").is_file());
+        assert!(app.batch_view(id).is_none());
+        assert!(
+            app.file_ops.undo.peek_undo().is_some(),
+            "egui can undo what the core renamed"
+        );
         let _ = std::fs::remove_dir_all(&folder);
         while COMMANDS_QUEUE.pop().is_some() {}
     }

@@ -1418,10 +1418,12 @@ area = 9
 summary = "Batch rename: find & replace or {name}{n}{ext} pattern, live preview"
 egui_ref = "src/app/file_ops.rs:132"
 status = "done"
+egui_on_core = true
 windows = "done"
 windows_test = ["one_item_is_renamed_in_place_and_several_together"]
 events = ["StartBatchRename", "SetBatchRename", "ApplyBatchRename", "CancelBatchRename"]
-core_test = ["renaming_several_items_previews_names_and_flags_clashes"]
+core_test = ["renaming_several_items_previews_names_and_flags_clashes", "a_rust_shell_starts_batch_rename_of_the_items_it_names"]
+egui_test = ["batch_rename_is_the_core_s_and_renames_on_disk", "keyboard_selects_and_renames_without_hovering_the_list"]
 swift_test = ["testFileOperationsRenameManyMoveToDeleteAndListActivity"]
 notes = "Rename with several selected opens it; clashes are checked against the listing; one undoable RenameMany. Sheet opened by hand. Since the rows fileops.batch_rename_* the two modes are one line of steps and BatchFields has other fields (template for pattern, no mode): the Mac sheet and its test are to follow"
 
@@ -2471,9 +2473,11 @@ area = 19
 summary = "Default keyboard shortcuts for every command"
 egui_ref = "src/app/keymap.rs:13"
 status = "done"
+egui_on_core = true
+egui_test = ["the_core_s_shortcuts_are_the_ones_egui_always_had", "a_shortcut_the_user_gave_in_the_core_replaces_the_command_s_own"]
 windows = "done"
 windows_test = ["every_shortcut_the_core_lists_can_be_bound", "a_chord_finds_its_command"]
-core_test = ["the_palette_matches_commands_favorites_and_saved_searches"]
+core_test = ["the_palette_matches_commands_favorites_and_saved_searches", "a_shell_can_take_the_other_systems_shortcuts_on_a_mac_too"]
 swift_test = ["testThePaletteFindsAFavoriteAndRunsIt"]
 notes = "Every command has its platform shortcut in dirfleet_core::app::palette; the Mac menus use the same keys"
 
@@ -3274,43 +3278,51 @@ id = "fileops.batch_rename_counter_dates"
 area = 9
 summary = "Batch rename builds each name from a template: the old name, its extension, a counter with a start, a step and a width, the folder's name, and the dates changed and made in local time"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["batch_rename_is_the_core_s_and_renames_on_disk"]
 windows = "done"
 core_test = ["a_name_is_built_from_a_template_of_placeholders", "names_are_numbered_by_a_counter_that_starts_steps_and_pads_as_told", "dates_in_names_are_local_once_the_system_has_said_how_far_from_utc", "every_time_gets_an_offset_a_clock_could_have", "a_long_selection_is_shown_by_its_beginning_after_what_cannot_be_used", "several_items_are_renamed_only_where_names_can_be_changed"]
 windows_test = ["the_rename_dialog_says_what_changes_or_what_stops_it"]
-notes = "Not in the egui app, whose dialog keeps its two modes. Every name goes through the same steps in one order: template, find and replace, removing and tidying, case; a step left as it starts changes nothing (the template starts as {name}{ext}). Placeholders: {name}, {ext} (with its dot; none for a folder), {n}, {parent}, {modified}, {created}; a date reads 2026-11-08 or as a format after a colon says (%Y %y %m %d %H %M %S). The counter's width is the last number's unless BatchFields.padding says more. Dates are UTC until the LocalOffsets effect has said how far local time was from it at each item's dates, asked once when a template first takes a date. The names are worked out when the fields change, not at every render; a selection of more than 200 is sent by its first 200, the names that can't be used first (BatchRenameView.total). Only in folders of this machine. Windows: windows/src/batch.rs"
+notes = "Not in the egui app before the core; its dialog now draws BatchRenameView, with its two modes as two ways into the same fields. Every name goes through the same steps in one order: template, find and replace, removing and tidying, case; a step left as it starts changes nothing (the template starts as {name}{ext}). Placeholders: {name}, {ext} (with its dot; none for a folder), {n}, {parent}, {modified}, {created}; a date reads 2026-11-08 or as a format after a colon says (%Y %y %m %d %H %M %S). The counter's width is the last number's unless BatchFields.padding says more. Dates are UTC until the LocalOffsets effect has said how far local time was from it at each item's dates, asked once when a template first takes a date. The names are worked out when the fields change, not at every render; a selection of more than 200 is sent by its first 200, the names that can't be used first (BatchRenameView.total). Only in folders of this machine. Windows: windows/src/batch.rs"
 
 [[feature]]
 id = "fileops.batch_rename_regex"
 area = 9
 summary = "Batch rename finds and replaces by plain text or regular expression, with or without regard to case, in the whole name, the name alone or the extension alone"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["batch_rename_is_the_core_s_and_renames_on_disk"]
 windows = "done"
 core_test = ["text_is_found_and_replaced_plainly_or_by_expression", "an_expression_that_cannot_be_read_stops_the_rename_and_says_why"]
 windows_test = ["the_rename_dialog_says_what_changes_or_what_stops_it"]
-notes = "Not in the egui app. BatchFields.regex, match_case, scope. With an expression the replacement may use $1; plain text is taken as written. An expression that can't be read replaces nothing, BatchRenameView.error says why, and Apply waits. An extension replaced by nothing takes its dot with it"
+notes = "Not in the egui app before the core; its dialog now draws BatchRenameView. BatchFields.regex, match_case, scope. With an expression the replacement may use $1; plain text is taken as written. An expression that can't be read replaces nothing, BatchRenameView.error says why, and Apply waits. An extension replaced by nothing takes its dot with it"
 
 [[feature]]
 id = "fileops.batch_rename_case_trim"
 area = 9
 summary = "Batch rename removes characters from a name's ends, tidies its spaces and changes its letters' case"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["batch_rename_is_the_core_s_and_renames_on_disk"]
 windows = "done"
 core_test = ["ends_are_removed_spaces_tidied_and_case_changed"]
 windows_test = ["the_rename_dialog_says_what_changes_or_what_stops_it"]
-notes = "Not in the egui app. BatchFields.remove_first, remove_last, trim, case. Removing and tidying act on the name before its extension. Lower and upper case take the extension too; title and sentence case leave it"
+notes = "Not in the egui app before the core; its dialog now draws BatchRenameView. BatchFields.remove_first, remove_last, trim, case. Removing and tidying act on the name before its extension. Lower and upper case take the extension too; title and sentence case leave it"
 
 [[feature]]
 id = "fileops.batch_rename_chains"
 area = 9
 summary = "A batch rename may swap names or hand them down a line, renames all or nothing, and is undone the same way"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["batch_rename_is_the_core_s_and_renames_on_disk"]
 windows = "done"
 core_test = ["names_may_be_swapped_or_handed_on_but_not_shared_or_taken_from_others", "names_are_swapped_and_handed_down_a_line_and_undo_puts_them_back", "a_batch_rename_that_cannot_finish_renames_nothing"]
-notes = "Not in the egui app. A name another item of the batch leaves is free to take; names are told apart without regard to case or to how accents are composed, so an item's own name written another way is its to take, and the name of an item outside the batch is not, however written. The worker moves what is in the way of another's new name aside under a temporary name first (crates/dirfleet_effects/src/fileops/worker.rs, step_aside); when a rename fails or the operation is stopped, the renames done are taken back, so nothing is left half renamed. Undo of moves steps aside the same way"
+notes = "Not in the egui app before the core; its dialog now draws BatchRenameView. A name another item of the batch leaves is free to take; names are told apart without regard to case or to how accents are composed, so an item's own name written another way is its to take, and the name of an item outside the batch is not, however written. The worker moves what is in the way of another's new name aside under a temporary name first (crates/dirfleet_effects/src/fileops/worker.rs, step_aside); when a rename fails or the operation is stopped, the renames done are taken back, so nothing is left half renamed. Undo of moves steps aside the same way"
 
 
 # The keymap (areas 19 and 20)
