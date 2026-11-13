@@ -815,9 +815,10 @@ impl App {
             self.file_ops.finished.pop_front();
         }
         match &outcome.undo {
+            // The undo renames back: from the new name to the old one.
             Some(crate::fileops::Undo::Rename { from, to }) => {
-                crate::app::open_history::rename(from, to);
-                crate::app::thumbnail_choice::rename(from, to);
+                crate::app::open_history::rename(to, from);
+                crate::app::thumbnail_choice::rename(to, from);
             }
             Some(crate::fileops::Undo::Moves(pairs)) => {
                 for (now, was) in pairs {

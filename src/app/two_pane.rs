@@ -341,6 +341,31 @@ mod tests {
                 .get_tab_by_id(id)
                 .is_some_and(|tab| tab.selection.len() == 1)
         });
+
+        // The selected copy goes to the Trash; a set of one is no set.
+        app.tabs
+            .send_to_core(Event::ActivateTab { tab: id.number() });
+        let doomed = {
+            let tab = app.tabs.get_tab_by_id(id).expect("tab");
+            let row = tab.selection.rows().next().expect("selected");
+            tab.entry_at(row)
+                .map(|entry| entry.get_path())
+                .expect("a copy")
+        };
+        app.submit_file_op(
+            &ctx,
+            crate::fileops::FileOp::Trash(vec![doomed.clone()]),
+            crate::app::file_ops::AfterOp::Nothing,
+        );
+        run(&mut app, &ctx, "trashed", &|app| {
+            !doomed.exists()
+                && app.tabs.get_tab_by_id(id).is_some_and(|tab| {
+                    tab.results
+                        .as_ref()
+                        .is_some_and(|results| results.sets == 0)
+                        && tab.visible_entries.is_empty()
+                })
+        });
         let _ = std::fs::remove_dir_all(&here);
         while COMMANDS_QUEUE.pop().is_some() {}
     }

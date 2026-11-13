@@ -164,7 +164,12 @@ mod tests {
                 crate::app::ui::configure_test(ui.ctx(), false);
                 results_bar(ui, tab, &results);
             });
-        for label in ["Stop", "Copy 2 to right", "Replace"] {
+        for label in [
+            "Stop",
+            "Read files of one size",
+            "Copy 2 to right",
+            "Replace",
+        ] {
             harness.get_by_label(label).click();
             // The spinner keeps repainting: a few frames, not until settled.
             harness.run_steps(2);
@@ -173,6 +178,10 @@ mod tests {
             sent(),
             [
                 Event::StopResults { tab: 9 },
+                Event::SetCompareOptions {
+                    tab: 9,
+                    contents: true
+                },
                 Event::SyncSelection {
                     tab: 9,
                     to_left: false

@@ -1816,6 +1816,50 @@ mod tests {
     }
 
     #[test]
+    fn what_gitignore_leaves_out_is_left_out_of_a_search_when_asked() {
+        use crate::app::Search;
+        let _guard = lock();
+        let folder = std::env::temp_dir()
+            .canonicalize()
+            .expect("temp dir")
+            .join(format!("dirfleet_core_gitignore_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("sub")).expect("creates");
+        std::fs::create_dir_all(folder.join(".git")).expect("creates");
+        std::fs::write(folder.join(".gitignore"), "*.log\n").expect("writes");
+        for name in ["sub/keep.txt", "sub/noise.log"] {
+            std::fs::write(folder.join(name), name).expect("writes");
+        }
+        let mut workspace = Workspace::from_tabs(vec![tab(&folder.to_string_lossy())]);
+        let id = workspace.get_current_index().expect("a tab");
+        listed(&mut workspace, id);
+        let search = |skip_ignored| Search {
+            value: "e".into(),
+            depth: 3,
+            skip_ignored,
+            ..Search::default()
+        };
+        let found = |workspace: &mut Workspace, wanted: &[&str]| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                let shared = listed(workspace, id);
+                let mut names = names(&shared);
+                names.sort_unstable();
+                if names == wanted {
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline, "found {names:?}");
+            }
+        };
+        workspace.set_core_search(id, Some(search(false)));
+        found(&mut workspace, &["keep.txt", "noise.log"]);
+        workspace.set_core_search(id, Some(search(true)));
+        found(&mut workspace, &["keep.txt"]);
+        let _ = std::fs::remove_dir_all(&folder);
+        drain();
+    }
+
+    #[test]
     fn a_closed_window_id_falls_back_to_the_main_window() {
         let _guard = lock();
         let mut workspace = Workspace::from_tabs(vec![tab("src")]);

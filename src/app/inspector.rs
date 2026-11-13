@@ -527,6 +527,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).expect("creates");
         std::fs::write(folder.join("a.txt"), "abc").expect("writes");
+        image::RgbImage::new(3, 2)
+            .save(folder.join("dot.png"))
+            .expect("writes a picture");
         let mut app = App {
             tabs: crate::app::dock::Workspace::from_tabs(vec![
                 crate::app::dock::TabData::from_path(&folder),
@@ -557,13 +560,18 @@ mod tests {
         run(&mut app, "listed", &|app| {
             app.tabs
                 .get_current_tab()
-                .is_some_and(|tab| tab.visible_entries.len() == 1)
+                .is_some_and(|tab| tab.visible_entries.len() == 2)
         });
+        let row_of = |app: &mut App, name: &str| {
+            let tab = app.tabs.get_current_tab().expect("tab");
+            (0..2).find(|&row| tab.entry_at(row).is_some_and(|e| e.file_name == name))
+        };
+        let txt = row_of(&mut app, "a.txt");
         app.tabs
             .get_current_tab()
             .expect("tab")
             .selection
-            .set_rows([0]);
+            .set_rows(txt);
         run(&mut app, "described", &|app| item(app).is_some());
         assert!(item(&app).expect("item").checksums.is_some());
 
@@ -587,6 +595,20 @@ mod tests {
             sha256(&app),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+
+        // A picture's size, as the core read it.
+        let png = row_of(&mut app, "dot.png");
+        app.tabs
+            .get_current_tab()
+            .expect("tab")
+            .selection
+            .set_rows(png);
+        let png_path = folder.join("dot.png").to_string_lossy().into_owned();
+        run(&mut app, "measured", &|app| {
+            let id = app.tabs.get_current_index();
+            id.and_then(|id| app.tabs.shown_in_core(id)?.inspector.as_ref()?.item.clone())
+                .is_some_and(|item| item.path == png_path && item.dimensions == "3 × 2")
+        });
         let _ = std::fs::remove_dir_all(&folder);
         while COMMANDS_QUEUE.pop().is_some() {}
     }
@@ -622,6 +644,13 @@ mod tests {
         harness.run();
         harness.get_by_label("Compare with SHA1SUMS").click();
         harness.run();
+        let field = || (egui::accesskit::Role::TextInput, "Compare with");
+        harness.get_by_role_and_label(field().0, field().1).click();
+        harness.run();
+        harness
+            .get_by_role_and_label(field().0, field().1)
+            .type_text("a9993e");
+        harness.run();
         let path = || "/x/a.txt".to_owned();
         assert_eq!(
             *sent.borrow(),
@@ -637,6 +666,10 @@ mod tests {
                 Event::VerifySidecar {
                     path: path(),
                     sidecar: "/x/SHA1SUMS".into()
+                },
+                Event::VerifyChecksum {
+                    path: path(),
+                    expected: "a9993e".into()
                 },
             ]
         );

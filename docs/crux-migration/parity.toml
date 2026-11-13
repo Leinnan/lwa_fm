@@ -2059,12 +2059,14 @@ id = "inspector.checksums.verify"
 area = 15
 summary = "Compare a file with a pasted checksum: its length says which kind, and the verdict says match or not"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_checksums_section_asks_the_core_for_what_is_clicked"]
 windows = "done"
 events = ["VerifyChecksum"]
 core_test = ["a_pasted_checksum_is_compared_with_the_file_s"]
 windows_test = ["a_checksum_s_verdict_is_marked_as_a_match_or_not"]
-notes = "Not in the egui app. Windows: the box keeps its text when another file is selected. Mac: nothing drawn yet"
+notes = "Not in the egui app before the core. egui: a Compare with box in the Checksums block. Windows: the box keeps its text when another file is selected. Mac: nothing drawn yet"
 
 [[feature]]
 id = "inspector.checksums.sidecar"
@@ -3059,12 +3061,14 @@ id = "search.gitignore"
 area = 6
 summary = "A search through subfolders can leave out what .gitignore files ignore, and .git folders"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["what_gitignore_leaves_out_is_left_out_of_a_search_when_asked"]
 windows = "done"
 events = ["SetSearchIgnored"]
 core_test = ["file_contents_are_searched_once_the_term_is_committed_and_rows_show_the_matching_line"]
 windows_test = ["switches_turn_what_is_on_off_and_back"]
-notes = "Not in the egui app before the core. egui: a Skip .gitignore'd items box in the search depth menu; no egui test yet. Holds for searches that read more than the folder itself, by name or by content. The .gitignore files from the folder up to the top of its repository count; .git/info/exclude and the user's global ignore file don't. Windows: Skip What Git Ignores in the search menu"
+notes = "Not in the egui app before the core. egui: a Skip .gitignore'd items box in the search depth menu. Holds for searches that read more than the folder itself, by name or by content. The .gitignore files from the folder up to the top of its repository count; .git/info/exclude and the user's global ignore file don't. Windows: Skip What Git Ignores in the search menu"
 
 
 # 1. Listing (continued): folder sizes and what media files say of themselves
@@ -3106,11 +3110,13 @@ id = "inspector.media_info"
 area = 15
 summary = "The inspector shows a picture's or video's dimensions and a video's or sound's duration"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_inspector_shows_the_core_s_checksums_of_the_selected_file"]
 windows = "done"
 core_test = ["the_dimensions_and_duration_columns_ask_about_the_media_in_view", "the_inspector_alone_asks_about_its_media_item"]
 windows_test = ["a_media_file_s_pixels_and_playing_time_are_listed_once_known"]
-notes = "Not in the egui app. Read whether or not the columns are shown"
+notes = "Not in the egui app before the core. egui: Dimensions and Duration in the inspector's Information, from the core's item. Read whether or not the columns are shown"
 
 
 # 1. Listing (continued): groups
@@ -3203,11 +3209,13 @@ id = "duplicates.trash"
 area = 26
 summary = "Duplicates are deleted like any files; what is gone leaves the results without a new scan, and deleting every copy of a file is warned of"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["duplicates_are_found_in_a_tab_of_their_own_and_selected_but_one"]
 windows = "done"
 core_test = ["files_deleted_leave_the_results_and_a_set_of_one_is_no_set", "paths_are_checked_for_still_being_there", "duplicates_are_found_set_by_set_and_leave_the_results_when_deleted"]
 windows_test = ["deleting_every_copy_of_a_file_is_warned_of"]
-notes = "Not in the egui app. After a file operation the results' files in the folders it touched are asked about (the StillThere effect); a set left with one file is no longer shown, and a file Undo puts back shows again. The core counts the sets whose every file is selected (ResultsView.whole_sets) and the shell asks before deleting them: Windows always asks then, whatever the setting, and says that no copy will be left"
+notes = "Not in the egui app before the core. egui: trashing a selected copy leaves no set of one in the results tab. After a file operation the results' files in the folders it touched are asked about (the StillThere effect); a set left with one file is no longer shown, and a file Undo puts back shows again. The core counts the sets whose every file is selected (ResultsView.whole_sets) and the shell asks before deleting them: Windows always asks then, whatever the setting, and says that no copy will be left"
 
 [[feature]]
 id = "compare.run"
@@ -3228,12 +3236,14 @@ id = "compare.options"
 area = 26
 summary = "Tell files of the same size apart by reading them rather than by when they were changed; the folders are compared again"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_bar_asks_the_core_to_stop_copy_across_and_answer"]
 windows = "done"
 events = ["SetCompareOptions"]
 core_test = ["reading_the_files_compares_again_and_a_comparison_is_stopped_and_left", "files_of_one_size_are_read_when_contents_count"]
 windows_test = ["two_folders_side_by_side_are_compared_and_what_differs_is_copied", "compared_folders_are_copied_either_way_and_compared_again"]
-notes = "Not in the egui app. Off for every new comparison and not kept. Read, two files that hold the same bytes are the same whenever they were changed, and two of one size that do not differ even when changed at the same time. Files kept online are not fetched: they are told apart by size and time, and counted as not read. Windows: the Read files switch on the bar, and Read Files to Tell Them Apart in the tab's menu"
+notes = "Not in the egui app before the core. egui: Read files of one size on the results bar. Off for every new comparison and not kept. Read, two files that hold the same bytes are the same whenever they were changed, and two of one size that do not differ even when changed at the same time. Files kept online are not fetched: they are told apart by size and time, and counted as not read. Windows: the Read files switch on the bar, and Read Files to Tell Them Apart in the tab's menu"
 
 [[feature]]
 id = "compare.sync"
@@ -3504,7 +3514,9 @@ id = "tags.follow_moves"
 area = 27
 summary = "Tags follow an item renamed or moved in the app, with everything below it"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["items_are_tagged_shown_with_their_colour_opened_by_tag_and_found_by_it"]
 windows = "done"
 core_test = ["tags_follow_what_is_renamed_and_are_searched_for_by_name", "tags_are_given_taken_kept_and_follow_what_is_renamed"]
-notes = "Not in the egui app. As open counts and chosen thumbnails follow (TagOp::Rename after a rename or a move). An item renamed or moved outside the app keeps no tag: its old path shows as missing in the tag's tab. Copies get no tags"
+notes = "Not in the egui app before the core. egui: a rename egui runs through the core keeps the item's tag. As open counts and chosen thumbnails follow (TagOp::Rename after a rename or a move). An item renamed or moved outside the app keeps no tag: its old path shows as missing in the tag's tab. Copies get no tags"

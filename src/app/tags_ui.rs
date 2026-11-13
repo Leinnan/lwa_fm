@@ -138,6 +138,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines, reason = "one item's tag, from given to renamed")]
     fn items_are_tagged_shown_with_their_colour_opened_by_tag_and_found_by_it() {
         let _guard = egui_mev_test::snapshot_lock();
         while COMMANDS_QUEUE.pop().is_some() {}
@@ -228,6 +229,35 @@ mod tests {
                     .and_then(|results| results.tag.as_ref())
                     .is_some_and(|place| place.id == red.id)
                     && tab.visible_entries.len() == 1
+            })
+        });
+
+        // Renamed in the app, the item keeps its tag.
+        app.submit_file_op(
+            &ctx,
+            crate::fileops::FileOp::Rename {
+                from: here.join("a.txt"),
+                to: here.join("renamed.txt"),
+            },
+            crate::app::file_ops::AfterOp::Nothing,
+        );
+        run(&mut app, &ctx, "renamed", &|_| {
+            here.join("renamed.txt").is_file()
+        });
+        app.tabs.send_to_core(Event::OpenTag {
+            tab: id.number(),
+            tag: red.id,
+        });
+        run(&mut app, &ctx, "followed", &|app| {
+            app.tabs.tabs().any(|tab| {
+                tab.results
+                    .as_ref()
+                    .and_then(|results| results.tag.as_ref())
+                    .is_some_and(|place| place.id == red.id && place.missing == 0)
+                    && tab.visible_entries.len() == 1
+                    && tab
+                        .entry_at(0)
+                        .is_some_and(|e| e.file_name == "renamed.txt")
             })
         });
         let _ = std::fs::remove_dir_all(&here);
