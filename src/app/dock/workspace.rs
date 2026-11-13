@@ -157,6 +157,12 @@ pub struct CoreCells {
     pub show_match: bool,
     /// By index into the tab's listing.
     pub rows: std::collections::HashMap<u32, CoreRow>,
+    /// The groups the core's order is in, each with its heading.
+    pub groups: Vec<dirfleet_core::app::GroupView>,
+    /// The listing and how many rows the core shows of it: the groups'
+    /// rows are egui's while egui shows the same.
+    pub listing: Arc<crate::data::files::Listing>,
+    pub order_len: usize,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -489,6 +495,7 @@ impl Workspace {
         let at = |column: Column| shown.iter().position(|&c| c == column);
         let (dimensions, duration) = (at(Column::Dimensions), at(Column::Duration));
         let mut cells = std::collections::HashMap::new();
+        let mut groupings = Vec::new();
         for tab in view
             .windows
             .iter()
@@ -521,10 +528,22 @@ impl Workspace {
                 CoreCells {
                     show_match: tab.show_match,
                     rows,
+                    groups: tab.groups.clone(),
+                    listing: Arc::clone(&tab.shared.listing),
+                    order_len: tab.shared.order.len(),
                 },
             );
+            groupings.push((id, tab.view.group));
         }
         self.core_cells = cells;
+        for tab in self.tabs.values_mut() {
+            tab.view.group_by = None;
+        }
+        for (id, group) in groupings {
+            if let Some(tab) = self.tabs.get_mut(&id) {
+                tab.view.group_by = Some(group);
+            }
+        }
     }
 
     /// Tells the core which rows of each shown tab are in view, and shows

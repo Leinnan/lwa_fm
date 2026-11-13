@@ -3112,23 +3112,27 @@ id = "listing.group"
 area = 1
 summary = "A folder's entries are put into groups by kind, age, size or first letter, each under a heading; kept with the folder's view"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_list_draws_the_core_s_groups_under_headings_and_rows_stay_clickable", "group_headings_take_lines_of_their_own_before_their_rows"]
 windows = "done"
 events = ["SetGroupBy"]
 core_test = ["a_folder_s_entries_are_put_into_groups_selected_by_group_and_ungrouped_again", "a_folder_s_grouping_is_kept_with_its_view", "kinds_come_by_name_after_the_folders_and_keep_the_order_inside", "ages_are_counted_from_now_or_else_from_the_newest_entry", "groups_run_the_way_the_same_sort_runs_with_folders_still_first", "names_go_by_their_first_letter_whatever_its_case", "what_would_make_too_many_groups_shares_the_last_one"]
 windows_test = ["in_the_list_each_group_s_heading_takes_a_line_of_its_own", "in_the_grid_a_heading_takes_the_first_cell_of_its_group", "the_folder_s_menu_offers_the_groupings_with_the_one_in_use_marked"]
-notes = "Not in the egui app. The core arranges the sorted order and sends the groups beside the rows (TabViewModel.groups); rows stay positions. Within a group the sort holds; groups run the way the sort runs when both go by the same thing. Ages are counted in whole days from now, not by the calendar: there is no local time in the core. At most 256 groups, the rest share Other. Groups are not folded. Windows: Group By in the folder's menu; a heading is a line of its own in the list and the first cell of its group in the grid, where every line keeps one height"
+notes = "Not in the egui app before the core. egui: Group by in the sort menu and the view menus (SetGroupBy, while the core lists the folder); the list draws each heading on a line of its own, and pointer, scrolling and drag selection skip those lines. The grid has no headings yet (grouped order only), and the choice is not kept between runs. The core arranges the sorted order and sends the groups beside the rows (TabViewModel.groups); rows stay positions. Within a group the sort holds; groups run the way the sort runs when both go by the same thing. Ages are counted in whole days from now, not by the calendar: there is no local time in the core. At most 256 groups, the rest share Other. Groups are not folded. Windows: Group By in the folder's menu; a heading is a line of its own in the list and the first cell of its group in the grid, where every line keeps one height"
 
 [[feature]]
 id = "listing.group.select"
 area = 1
 summary = "A press on a group's heading selects the group's rows"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_list_draws_the_core_s_groups_under_headings_and_rows_stay_clickable"]
 windows = "done"
 events = ["SelectGroup"]
 core_test = ["a_folder_s_entries_are_put_into_groups_selected_by_group_and_ungrouped_again"]
-notes = "Not in the egui app. A plain press only: Ctrl and Shift add nothing to it"
+notes = "Not in the egui app before the core. egui: clicking a heading in the list. A plain press only: Ctrl and Shift add nothing to it"
 
 [[feature]]
 id = "listing.group.grid_keys"

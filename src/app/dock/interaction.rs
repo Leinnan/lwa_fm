@@ -372,6 +372,15 @@ fn rows_in(view: &ViewState, rect: Rect, len: usize) -> Vec<usize> {
         if rect.min.y > (row as f32).mul_add(view.row_pitch, item_height) {
             continue;
         }
+        // A list line may be a group's heading rather than a row.
+        let row = if columns == 1 {
+            match view.row_at_line(row) {
+                Some(row) => row,
+                None => continue,
+            }
+        } else {
+            row
+        };
         for column in 0..columns {
             let index = row * columns + column;
             if index >= len {

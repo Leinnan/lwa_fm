@@ -636,6 +636,31 @@ pub fn sort_options(ui: &mut Ui, view: &mut DirectoryViewSettings) {
     });
 }
 
+/// The ways the core can group the folder, while it lists it.
+pub fn group_options(ui: &mut Ui, tab: &TabData) {
+    let Some(mut group) = tab.view.group_by else {
+        return;
+    };
+    let before = group;
+    for choice in dirfleet_core::GroupBy::ALL {
+        ui.selectable_value(&mut group, choice, choice.label());
+    }
+    if group != before {
+        ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::SetGroupBy {
+            tab: tab.id.number(),
+            group,
+        }))
+        .schedule();
+    }
+}
+
+/// The Group by submenu, while the core lists the folder.
+pub fn group_submenu(ui: &mut Ui, tab: &TabData) {
+    if tab.view.group_by.is_some() {
+        ui.menu_button("Group by", |ui| group_options(ui, tab));
+    }
+}
+
 /// The Sort submenu used in context menus; saves the change for the folder.
 pub fn sort_submenu(ui: &mut Ui, tab: &TabData) {
     let mut view = ui
@@ -676,6 +701,11 @@ fn view_group(ui: &mut Ui, tab: &TabData) {
     ui::icon_menu_button(ui, Icon::ArrowUpDown, "Sort files", |ui| {
         ui.strong("Sort by");
         sort_options(ui, &mut view);
+        if tab.view.group_by.is_some() {
+            ui.separator();
+            ui.strong("Group by");
+            group_options(ui, tab);
+        }
     });
     let grid = view.display_type == DisplayType::Icons;
     ui.scope(|ui| {
@@ -702,6 +732,7 @@ fn view_menu_items(ui: &mut Ui, tab: &TabData) {
     ui.selectable_value(&mut view.display_type, DisplayType::List, "List view");
     ui.selectable_value(&mut view.display_type, DisplayType::Icons, "Grid view");
     ui.menu_button("Sort by", |ui| sort_options(ui, &mut view));
+    group_submenu(ui, tab);
     if old != (view.display_type, view.sorting, view.invert_sort) {
         ui.data_set_path(&tab.current_path, view);
         ActionToPerform::ViewSettingsChanged(DataSource::Local).schedule();

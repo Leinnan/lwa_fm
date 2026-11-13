@@ -261,6 +261,7 @@ impl MyTabViewer<'_> {
                 );
             });
             sort_submenu(ui, tab);
+            crate::app::top_bottom::group_submenu(ui, tab);
             keymap::menu_toggle(ui, Command::ToggleHidden, tab.show_hidden);
             keymap::menu_button(ui, Command::Refresh);
             ui.separator();

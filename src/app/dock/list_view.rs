@@ -124,6 +124,23 @@ impl MyTabViewer<'_> {
             .collect();
 
         let entries_len = tab.visible_entries.len();
+        // The core's group headings, while the rows are the core's own.
+        let headings: Vec<(usize, String)> = core_cells
+            .filter(|cells| {
+                Arc::ptr_eq(&cells.listing, &tab.listing) && cells.order_len == entries_len
+            })
+            .map(|cells| {
+                cells
+                    .groups
+                    .iter()
+                    .map(|group| (group.first_row as usize, group.label.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        tab.view.headings = headings.iter().map(|(row, _)| *row).collect();
+        let heading_rows = tab.view.headings.clone();
+        let line_of = |row: usize| crate::app::dock::line_of(&heading_rows, row);
+        let at_line = |line: usize| crate::app::dock::row_or_heading(&heading_rows, line);
         let view_settings: DirectoryViewSettings =
             ui.data_get_path_or_persisted(&tab.current_path).data;
         let mut events = HeaderEvents::default();
@@ -204,7 +221,7 @@ impl MyTabViewer<'_> {
                     VirtualGridRowHelper::show(
                         VirtualGridRowHelperParams {
                             header_row_count,
-                            row_count: entries_len,
+                            row_count: entries_len + headings.len(),
                         },
                         tui,
                         |tui, info| {
@@ -214,7 +231,53 @@ impl MyTabViewer<'_> {
                             let mut idgen = info.id_gen();
                             let grid_row_param = info.grid_row_setter();
 
-                            let row_index = info.idx;
+                            let line = info.idx;
+                            let row_index = match at_line(line) {
+                                Ok(row) => row,
+                                Err(group) => {
+                                    let label = &headings[group].1;
+                                    for (position, _) in layout.iter().enumerate() {
+                                        tui.id(idgen())
+                                            .mut_style(&grid_row_param)
+                                            .mut_style(|style| {
+                                                style.padding = cell_padding();
+                                                style.min_size = taffy::Size {
+                                                    width: length(0.0_f32),
+                                                    height: length(row_height),
+                                                };
+                                                style.overflow.x = taffy::Overflow::Hidden;
+                                                style.align_items = Some(taffy::AlignItems::End);
+                                            })
+                                            .ui(|ui: &mut Ui| {
+                                                if position == 0 {
+                                                    let heading = ui
+                                                        .add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(label)
+                                                                    .strong()
+                                                                    .color(cells.weak),
+                                                            )
+                                                            .sense(Sense::click()),
+                                                        )
+                                                        .on_hover_text("Select this group");
+                                                    if heading.clicked() {
+                                                        // The core selects it; egui takes
+                                                        // the selection back.
+                                                        ActionToPerform::CoreEvent(Box::new(
+                                                            dirfleet_core::app::Event::SelectGroup {
+                                                                tab: tab_id.number(),
+                                                                group: u32::try_from(group)
+                                                                    .unwrap_or(u32::MAX),
+                                                            },
+                                                        ))
+                                                        .schedule();
+                                                    }
+                                                }
+                                            });
+                                    }
+                                    return;
+                                }
+                            };
                             let Some(val) = tab.entry_at(row_index) else {
                                 return;
                             };
@@ -317,7 +380,7 @@ impl MyTabViewer<'_> {
                                 let content_top = tui.current_viewport_content().top();
                                 // The sticky header row sits above the first row
                                 // and covers the top of the scrolled area.
-                                let header_height = (row_index as f32)
+                                let header_height = (line as f32)
                                     .mul_add(-pitch, row_rect.top() - content_top)
                                     .max(0.0);
                                 let rows_area = egui::Rect::from_min_max(
@@ -340,7 +403,7 @@ impl MyTabViewer<'_> {
                                 let x = row_rect.left();
                                 let target = match scroll_request.take() {
                                     Some(ScrollRequest::Cursor(row)) => {
-                                        let top = (row as f32)
+                                        let top = (line_of(row) as f32)
                                             .mul_add(pitch, content_top + header_height);
                                         // Grown upward so the row is never left
                                         // under the sticky header.
@@ -495,9 +558,10 @@ impl MyTabViewer<'_> {
             return None;
         }
         let pointer = ui.ctx().pointer_hover_pos()?;
-        let row = ((pointer.y - area.top() + tab.view.scroll_y) / tab.view.row_pitch).floor();
-        (row >= 0.0)
-            .then_some(row as usize)
+        let line = ((pointer.y - area.top() + tab.view.scroll_y) / tab.view.row_pitch).floor();
+        (line >= 0.0)
+            .then(|| tab.view.row_at_line(line as usize))
+            .flatten()
             .filter(|&row| row < tab.visible_entries.len())
     }
 

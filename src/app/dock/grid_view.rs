@@ -98,6 +98,8 @@ impl MyTabViewer<'_> {
     // Keep the virtualized tile layout together, as in the list view.
     #[allow(clippy::too_many_lines)]
     pub(super) fn grid_view(&mut self, ui: &mut Ui, tab: &mut TabData) {
+        // Tiles take no group headings (yet): what the list drew goes.
+        tab.view.headings.clear();
         super::ensure_text_cache_style(ui);
         let metrics = GridMetrics::new(ui, self.assets.icon_size(), ui.available_width());
         let columns = metrics.columns;

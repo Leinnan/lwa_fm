@@ -367,6 +367,12 @@ pub struct ViewState {
     /// Grid tiles when last drawn: left edge of the first column, tile
     /// size and the gaps between tiles. For hit-testing drag selection.
     pub tiles: Option<GridGeometry>,
+    /// How the core groups the folder, while it lists it; `None` otherwise.
+    pub group_by: Option<dirfleet_core::GroupBy>,
+    /// The list's group headings, as of the last draw: each is drawn on a
+    /// line of its own before the row (a position in `visible_entries`)
+    /// that starts its group. Ascending; empty when nothing is grouped.
+    pub headings: Vec<usize>,
     /// The folder shown when last drawn: a new one starts at the top.
     shown_path: Option<CurrentPath>,
     /// Where to scroll once the listing has loaded (Back / Forward).
@@ -399,16 +405,41 @@ impl Default for PopupOpened {
     }
 }
 
+/// The line the list draws row `row` on, after the group headings
+/// (`headings`, ascending rows that start a group) above it.
+pub fn line_of(headings: &[usize], row: usize) -> usize {
+    row + headings.iter().filter(|&&heading| heading <= row).count()
+}
+
+/// What the list draws on `line`: a row, or (`Err`) the heading of the
+/// group at that place among `headings`.
+pub fn row_or_heading(headings: &[usize], line: usize) -> Result<usize, usize> {
+    let mut above = 0;
+    for (index, &heading) in headings.iter().enumerate() {
+        match (heading + index).cmp(&line) {
+            std::cmp::Ordering::Less => above += 1,
+            std::cmp::Ordering::Equal => return Err(index),
+            std::cmp::Ordering::Greater => break,
+        }
+    }
+    Ok(line - above)
+}
+
 /// Where egui memory keeps the tab's open row menu.
 fn popup_memory_id(tab: TabId) -> Id {
     Id::unique(("popup_opened", tab))
 }
 
 impl ViewState {
+    /// The row the list draws on `line`; `None` for a heading's line.
+    pub fn row_at_line(&self, line: usize) -> Option<usize> {
+        row_or_heading(&self.headings, line).ok()
+    }
+
     /// Whether the whole of row `index` was on screen when last drawn.
     #[cfg(test)]
     pub fn shows(&self, index: usize) -> bool {
-        let top = (index / self.columns.max(1)) as f32 * self.row_pitch;
+        let top = (line_of(&self.headings, index) / self.columns.max(1)) as f32 * self.row_pitch;
         top >= self.scroll_y - 0.5
             && top + self.row_pitch - self.row_gap <= self.scroll_y + self.viewport_height + 0.5
     }
@@ -1784,5 +1815,23 @@ pub mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod heading_tests {
+    use super::{line_of, row_or_heading};
+
+    #[test]
+    fn group_headings_take_lines_of_their_own_before_their_rows() {
+        // Groups start at rows 0 and 3: lines are H, 0, 1, 2, H, 3, 4.
+        let headings = [0, 3];
+        let lines: Vec<Result<usize, usize>> =
+            (0..7).map(|line| row_or_heading(&headings, line)).collect();
+        assert_eq!(lines, [Err(0), Ok(0), Ok(1), Ok(2), Err(1), Ok(3), Ok(4)]);
+        for row in 0..5 {
+            assert_eq!(row_or_heading(&headings, line_of(&headings, row)), Ok(row));
+        }
+        assert_eq!(row_or_heading(&[], 4), Ok(4), "ungrouped: lines are rows");
     }
 }
