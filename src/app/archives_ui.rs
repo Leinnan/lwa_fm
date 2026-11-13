@@ -10,14 +10,20 @@ use super::commands::{ActionToPerform, ModalWindow};
 use super::ui::{self, DialogButton};
 
 impl App {
-    /// Opens the dialog the core has open: the archive password it waits
-    /// for, or the current tab's Compress dialog.
+    /// Opens the dialog the core has open: a server's key to accept, the
+    /// archive password it waits for, the Connect dialog, or the current
+    /// tab's Compress dialog.
     pub(crate) fn follow_core_dialogs(&mut self) {
         if self.display_modal.is_some() {
             return;
         }
-        if self.tabs.core_view().archive_password.is_some() {
+        let view = self.tabs.core_view();
+        if view.host_key.is_some() {
+            self.display_modal = Some(ModalWindow::HostKey);
+        } else if view.archive_password.is_some() {
             self.display_modal = Some(ModalWindow::ArchivePassword);
+        } else if view.connect.is_some() {
+            self.display_modal = Some(ModalWindow::Connect);
         } else if self.compressing().is_some() {
             self.display_modal = Some(ModalWindow::Compress);
         }

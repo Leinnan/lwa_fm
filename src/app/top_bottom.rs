@@ -795,6 +795,11 @@ fn more_menu(ui: &mut Ui, tab: &TabData, more: MoreMenu<'_>) {
         if tab.current_path.single_path().is_some() {
             keymap::menu_button(ui, Command::FindDuplicates);
         }
+        let shown = tab
+            .current_path
+            .single_path()
+            .map(|path| path.to_string_lossy().into_owned());
+        crate::app::remote_ui::server_menu_items(ui, tab.id.number(), shown.as_deref());
         if other_pane {
             keymap::menu_button(ui, Command::SwapPanes);
             keymap::menu_button(ui, Command::MirrorPane);

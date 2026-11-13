@@ -369,12 +369,13 @@ impl MyTabViewer<'_> {
     }
 
     pub(super) fn activate_entry(entry: &EntryRef<'_>, tab_id: TabId, open_in_new_tab: bool) {
-        // Inside an archive, and an archive itself, the core opens: it
+        // Inside an archive or on a server, and an archive itself, the core
+        // opens: it
         // browses into archives (when the setting says so) and copies out
         // what opens in its app. It acts on the selection, which egui has
         // given it by then.
         let path = entry.full_path_string();
-        if path.starts_with("archive:")
+        if dirfleet_core::Location::parse(&path).as_local().is_none()
             || (entry.is_file() && dirfleet_core::app::is_archive_name(entry.file_name))
         {
             ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::OpenSelection {

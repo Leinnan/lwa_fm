@@ -77,6 +77,10 @@ pub enum ModalWindow {
     Compress,
     /// The password a locked archive asks for.
     ArchivePassword,
+    /// Connect to a server (the core's dialog).
+    Connect,
+    /// Is a server's key the right one?
+    HostKey,
 }
 impl Display for ModalWindow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -98,6 +102,8 @@ impl Display for ModalWindow {
             Self::SelectPattern => write!(f, "Select by pattern"),
             Self::Compress => write!(f, "Compress"),
             Self::ArchivePassword => write!(f, "Archive password"),
+            Self::Connect => write!(f, "Connect to server"),
+            Self::HostKey => write!(f, "Server key"),
         }
     }
 }

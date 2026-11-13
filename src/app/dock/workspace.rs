@@ -121,12 +121,14 @@ fn followable(tab: &dirfleet_core::app::TabViewModel) -> Option<CurrentPath> {
     }
     let location = dirfleet_core::Location::parse(&tab.path);
     match location.kind() {
-        // A place inside an archive is egui's too, written as the core
-        // writes it ("archive:/a.zip!/inner"); the core lists it.
-        dirfleet_core::location::LocationKind::Archive => {
+        // A place inside an archive or on a server is egui's too, written
+        // as the core writes it ("archive:/a.zip!/inner", "sftp://id/dir");
+        // the core lists it.
+        dirfleet_core::location::LocationKind::Archive
+        | dirfleet_core::location::LocationKind::Remote => {
             Some(CurrentPath::One(PathBuf::from(&tab.path)))
         }
-        _ => location
+        dirfleet_core::location::LocationKind::Local => location
             .as_local()
             .filter(|path| !path.is_empty())
             .map(|path| CurrentPath::One(PathBuf::from(path))),

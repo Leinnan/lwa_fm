@@ -37,6 +37,7 @@ mod disk_access;
 pub mod dock;
 mod drives_ui;
 pub mod file_ops;
+mod remote_ui;
 mod tags_ui;
 mod two_pane;
 pub use dirfleet_core::history;
@@ -243,6 +244,8 @@ impl App {
                 ModalWindow::SelectPattern => self.select_pattern_ui(ctx),
                 ModalWindow::Compress => self.compress_ui(ctx),
                 ModalWindow::ArchivePassword => self.archive_password_ui(ctx),
+                ModalWindow::Connect => self.connect_ui(ctx),
+                ModalWindow::HostKey => self.host_key_ui(ctx),
                 ModalWindow::ConfirmEject => self.confirm_eject_ui(ctx),
                 ModalWindow::PluginForm => {
                     if self.plugins.form_ui(ctx) {

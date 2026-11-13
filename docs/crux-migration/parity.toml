@@ -2944,11 +2944,13 @@ id = "remote.connect"
 area = 25
 summary = "Connect to a server over SFTP, FTP, WebDAV or S3 from a dialog; the tab goes to its top"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["a_server_is_connected_to_from_the_core_s_dialog_and_kept_in_the_sidebar"]
 windows = "done"
 events = ["OpenConnect", "SetConnect", "SubmitConnect", "CancelConnect"]
 core_test = ["a_server_is_connected_to_from_a_dialog_saved_and_shown_in_the_tab"]
-notes = "Not in the egui app. SFTP logs in with a password or a key file (the password then unlocks the key); no agent yet. Windows: Connect to Server… in the More menu. Mac: nothing drawn yet"
+notes = "Not in the egui app before the core. egui: Connect to server… (and Edit this server… on one) in the toolbar's More menu and the core's dialog; the server's key is asked about in a dialog of its own (no egui test). SFTP logs in with a password or a key file (the password then unlocks the key); no agent yet. Windows: Connect to Server… in the More menu. Mac: nothing drawn yet"
 
 [[feature]]
 id = "remote.host_key"
@@ -2970,7 +2972,7 @@ egui = "open"
 windows = "done"
 events = ["RemoveConnection", "DisconnectServer"]
 core_test = ["a_server_is_connected_to_from_a_dialog_saved_and_shown_in_the_tab", "a_tab_whose_server_is_not_connected_connects_with_the_kept_password"]
-notes = "Not in the egui app. Windows: a server's sidebar row has Disconnect where a drive has Eject; Edit This Server… in the More menu while a tab is on it, with Remove in that dialog"
+notes = "Not in the egui app. egui (drawn, not yet tested): the sidebar's Servers, with Disconnect and Edit server… in a server's menu; no egui test of Disconnect. Windows: a server's sidebar row has Disconnect where a drive has Eject; Edit This Server… in the More menu while a tab is on it, with Remove in that dialog"
 
 [[feature]]
 id = "remote.credentials"
@@ -2990,7 +2992,7 @@ status = "open"
 egui = "open"
 windows = "done"
 core_test = ["a_tab_whose_server_is_not_connected_connects_with_the_kept_password"]
-notes = "Not in the egui app. A server's tab does not refresh by itself, only after something the app did there"
+notes = "Not in the egui app. egui (drawn, not yet tested): the tab follows onto a server as into an archive, but no test reaches a real server. A server's tab does not refresh by itself, only after something the app did there"
 
 [[feature]]
 id = "remote.transfer"
