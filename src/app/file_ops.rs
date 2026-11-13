@@ -35,6 +35,12 @@ pub struct RunningOp {
     pub description: String,
     pub fraction: f32,
     pub current: String,
+    /// Waiting its turn, running or held, as the core's queue has it.
+    pub state: dirfleet_core::app::OperationState,
+    /// How it stands in words: "Waiting", "Paused", or how much is copied
+    /// and how fast.
+    pub detail: String,
+    pub can_pause: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -115,6 +121,9 @@ impl FileOps {
                 description: op.description.clone(),
                 fraction: f32::from(op.progress) / 1000.0,
                 current: op.current.clone(),
+                state: op.state,
+                detail: op.detail.clone(),
+                can_pause: op.can_pause,
             })
             .collect();
         let new: Vec<Outcome> = view
@@ -1047,21 +1056,56 @@ impl App {
             });
         }
         for op in &self.file_ops.running {
-            ui.separator();
+            Self::running_op_ui(ui, op);
+        }
+    }
+
+    /// One operation in the status bar: its progress (or that it waits or
+    /// is held), what it does, and Start now, Pause or Resume, and Cancel.
+    fn running_op_ui(ui: &mut Ui, op: &RunningOp) {
+        use dirfleet_core::app::{Event, OperationState};
+        ui.separator();
+        let hover = [
+            op.description.as_str(),
+            op.current.as_str(),
+            op.detail.as_str(),
+        ]
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+        if op.state == OperationState::Running {
             ui.add(
                 egui::ProgressBar::new(op.fraction)
                     .desired_width(140.0)
                     .show_percentage(),
             )
-            .on_hover_text(if op.current.is_empty() {
-                op.description.clone()
-            } else {
-                format!("{}\n{}", op.description, op.current)
-            });
-            ui.weak(&op.description);
-            if ui::icon_button(ui, lucide_icons::Icon::X, "Cancel", false).clicked() {
-                ActionToPerform::CancelFileOp(op.id).schedule();
+            .on_hover_text(&hover);
+        }
+        ui.weak(&op.description).on_hover_text(&hover);
+        if !op.detail.is_empty() {
+            ui.weak(&op.detail);
+        }
+        let send = |event: Event| ActionToPerform::CoreEvent(Box::new(event)).schedule();
+        let id = op.id;
+        if op.state == OperationState::Waiting
+            && ui::icon_button(ui, lucide_icons::Icon::Play, "Start now", false).clicked()
+        {
+            send(Event::StartOperationNow { id });
+        }
+        if op.can_pause {
+            if op.state == OperationState::Paused {
+                if ui::icon_button(ui, lucide_icons::Icon::Play, "Resume", false).clicked() {
+                    send(Event::ResumeOperation { id });
+                }
+            } else if op.state == OperationState::Running
+                && ui::icon_button(ui, lucide_icons::Icon::Pause, "Pause", false).clicked()
+            {
+                send(Event::PauseOperation { id });
             }
+        }
+        if ui::icon_button(ui, lucide_icons::Icon::X, "Cancel", false).clicked() {
+            ActionToPerform::CancelFileOp(id).schedule();
         }
     }
 
@@ -1693,6 +1737,74 @@ mod tests {
             "egui can undo what the core renamed"
         );
         let _ = std::fs::remove_dir_all(&folder);
+        while COMMANDS_QUEUE.pop().is_some() {}
+    }
+
+    #[test]
+    fn the_status_bar_offers_what_the_core_s_queue_allows() {
+        use dirfleet_core::app::{Event, OperationState};
+        use egui_kittest::{Harness, kittest::Queryable as _};
+        let _guard = egui_mev_test::snapshot_lock();
+        while COMMANDS_QUEUE.pop().is_some() {}
+        let op = |state, can_pause| super::RunningOp {
+            id: 7,
+            description: "Copying 2 items".into(),
+            fraction: 0.5,
+            current: String::new(),
+            state,
+            detail: "Waiting".into(),
+            can_pause,
+        };
+        let click = |op: super::RunningOp, label: &str| {
+            let mut harness = Harness::builder().build_ui(move |ui| {
+                super::ui::configure_test(ui.ctx(), false);
+                ui.horizontal(|ui| App::running_op_ui(ui, &op));
+            });
+            harness.get_by_label(label).click();
+            harness.run();
+            let mut sent = Vec::new();
+            while let Some(action) = COMMANDS_QUEUE.pop() {
+                if let super::ActionToPerform::CoreEvent(event) = action {
+                    sent.push(*event);
+                }
+            }
+            sent
+        };
+        assert_eq!(
+            click(op(OperationState::Waiting, true), "Start now"),
+            [Event::StartOperationNow { id: 7 }]
+        );
+        assert_eq!(
+            click(op(OperationState::Running, true), "Pause"),
+            [Event::PauseOperation { id: 7 }]
+        );
+        assert_eq!(
+            click(op(OperationState::Paused, true), "Resume"),
+            [Event::ResumeOperation { id: 7 }]
+        );
+        let harness = Harness::builder().build_ui(|ui| {
+            super::ui::configure_test(ui.ctx(), false);
+            App::running_op_ui(ui, &op(OperationState::Running, false));
+        });
+        assert!(
+            harness.query_by_label("Pause").is_none(),
+            "a rename can't be held"
+        );
+        assert!(harness.query_by_label("Cancel").is_some());
+    }
+
+    #[test]
+    fn queue_and_verify_settings_reach_the_core() {
+        let _guard = egui_mev_test::snapshot_lock();
+        while COMMANDS_QUEUE.pop().is_some() {}
+        let mut app = App::default();
+        let ctx = Context::default();
+        app.settings.queue_mode = dirfleet_core::app::QueueMode::OneAtATime;
+        app.settings.verify_copies = true;
+        app.drain_command_queue(&ctx);
+        let core = &app.tabs.core_view().settings;
+        assert_eq!(core.queue_mode, dirfleet_core::app::QueueMode::OneAtATime);
+        assert!(core.verify_copies);
         while COMMANDS_QUEUE.pop().is_some() {}
     }
 }

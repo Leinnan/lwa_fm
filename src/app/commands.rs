@@ -203,6 +203,9 @@ pub enum ActionToPerform {
     /// Progress or completion reported by the file operation worker.
     /// Stop the file operation with this id.
     CancelFileOp(u64),
+    /// Send this event to the shared core (from drawing code, which has no
+    /// hold of it).
+    CoreEvent(Box<dirfleet_core::app::Event>),
     /// Copy (or move) items into a folder, asking about name conflicts.
     Transfer {
         srcs: Vec<PathBuf>,
@@ -323,6 +326,7 @@ impl From<&ActionToPerform> for Cow<'static, str> {
             ActionToPerform::RunCommand(command) => Cow::Borrowed(command.label()),
             ActionToPerform::FileOp(op) => Cow::Owned(op.describe()),
             ActionToPerform::CancelFileOp(_) => Cow::Borrowed("Cancel file operation"),
+            ActionToPerform::CoreEvent(_) => Cow::Borrowed("Core event"),
             ActionToPerform::Transfer { moving, .. }
             | ActionToPerform::DropTransfer { moving, .. } => {
                 Cow::Borrowed(if *moving { "Move" } else { "Copy" })

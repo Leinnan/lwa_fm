@@ -1534,45 +1534,53 @@ id = "fileops.queue"
 area = 9
 summary = "Copies, moves and deletions take turns on each drive; one that waits can be started now or dropped"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_status_bar_offers_what_the_core_s_queue_allows"]
 windows = "done"
 events = ["StartOperationNow"]
 core_test = ["copies_on_one_drive_take_turns_and_those_on_another_start_at_once", "a_waiting_operation_can_be_started_now_or_dropped"]
 windows_test = ["an_operation_s_button_follows_its_state"]
-notes = "Not in the egui app. Renames, new folders and undo never wait. Windows: a waiting line says so and has Start now beside Stop. Mac: nothing drawn yet"
+notes = "Not in the egui app before the core. egui: the status bar says Waiting, with Start now beside Cancel. Renames, new folders and undo never wait. Windows: a waiting line says so and has Start now beside Stop. Mac: nothing drawn yet"
 
 [[feature]]
 id = "fileops.pause_resume"
 area = 9
 summary = "Pause and resume a copy, move or deletion; a paused one lets the next go"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_status_bar_offers_what_the_core_s_queue_allows"]
 windows = "done"
 events = ["PauseOperation", "ResumeOperation", "PauseAllOperations", "ResumeAllOperations"]
 core_test = ["a_paused_operation_lets_the_next_go_and_resumes"]
 windows_test = ["an_operation_s_button_follows_its_state"]
-notes = "Not in the egui app. Windows: Pause or Resume beside each line's Stop; nothing there pauses or resumes all at once yet. Mac: nothing drawn yet"
+notes = "Not in the egui app before the core. egui: Pause or Resume beside each status bar line's Cancel; nothing pauses all at once. Windows: Pause or Resume beside each line's Stop; nothing there pauses or resumes all at once yet. Mac: nothing drawn yet"
 
 [[feature]]
 id = "fileops.progress_detail"
 area = 9
 summary = "A copy says how much is written and how fast"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_status_bar_offers_what_the_core_s_queue_allows"]
 windows = "done"
 core_test = ["a_copy_says_how_much_is_done_and_how_fast"]
 windows_test = ["an_operation_s_line_names_its_item_and_how_it_stands"]
-notes = "Not in the egui app. Mac: nothing drawn yet"
+notes = "Not in the egui app before the core. egui: the status bar line shows OperationView.detail. Mac: nothing drawn yet"
 
 [[feature]]
 id = "fileops.verify"
 area = 9
 summary = "Copies are read back and compared with their originals when the setting says so; one that differs is removed and reported"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["queue_and_verify_settings_reach_the_core"]
 windows = "done"
 core_test = ["copies_are_checked_when_the_setting_says_so"]
-notes = "Not in the egui app. An APFS clone is not read back, so an operation made of clones is not called verified. Windows: Settings > Files. Mac: no control yet"
+notes = "Not in the egui app before the core. egui: Settings > Files & folders > Check copied files. An APFS clone is not read back, so an operation made of clones is not called verified. Windows: Settings > Files. Mac: no control yet"
 
 
 # 10. Trash
@@ -2678,10 +2686,12 @@ id = "settings.queue_mode"
 area = 20
 summary = "How many copies, moves and deletions run at a time: one per drive, one in all, or all at once"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["queue_and_verify_settings_reach_the_core"]
 windows = "done"
 core_test = ["the_queue_setting_says_how_many_copies_run"]
-notes = "Not in the egui app. Windows: Settings > Files. Mac: no control yet"
+notes = "Not in the egui app before the core. egui: Settings > Files & folders > File operations. Windows: Settings > Files. Mac: no control yet"
 
 
 # 21. Toasts

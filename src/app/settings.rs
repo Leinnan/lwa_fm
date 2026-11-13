@@ -136,6 +136,10 @@ pub struct ApplicationSettings {
     pub collapsed_sections: Vec<SidebarSection>,
     /// Suggest Full Disk Access at launch while the app lacks it (macOS).
     pub ask_full_disk_access: bool,
+    /// How copies, moves and deletions take turns (the core's queue).
+    pub queue_mode: dirfleet_core::app::QueueMode,
+    /// Read each copied file back and compare it with its original.
+    pub verify_copies: bool,
     /// Each plugin's enabled state, approval, shortcuts and form values.
     pub plugins: crate::plugins::host::SettingsMap,
     /// The page shown when the dialog opens: the last one used.
@@ -175,6 +179,8 @@ impl Default for ApplicationSettings {
             sidebar_order: SidebarSection::ALL.to_vec(),
             collapsed_sections: Vec::new(),
             ask_full_disk_access: true,
+            queue_mode: dirfleet_core::app::QueueMode::default(),
+            verify_copies: false,
             plugins: crate::plugins::host::SettingsMap::new(),
             category: SettingsCategory::General,
             restore_armed: None,
@@ -671,6 +677,44 @@ impl ApplicationSettings {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(250));
         }
+        self.file_operations_group(ui);
+    }
+
+    /// How the core's queue runs file operations, and whether copies are checked.
+    fn file_operations_group(&mut self, ui: &mut Ui) {
+        ui::settings_group(ui, "File operations", |group| {
+            group.row(
+                "Copies and moves",
+                Some("Which run together; the others wait their turn"),
+                |ui| {
+                    choice(
+                        ui,
+                        "queue_mode",
+                        &mut self.queue_mode,
+                        &dirfleet_core::app::QueueMode::ALL,
+                        dirfleet_core::app::QueueMode::label,
+                    );
+                },
+            );
+            let title = "Check copied files";
+            group.row(
+                title,
+                Some("Read each copy back and compare it with its original"),
+                |ui| {
+                    ui::toggle_switch(ui, &mut self.verify_copies, title);
+                },
+            );
+        });
+    }
+
+    /// The core's settings with egui's choices for what the core does:
+    /// how file operations take turns and whether copies are checked.
+    pub fn for_core(&self, core: &dirfleet_core::app::Settings) -> dirfleet_core::app::Settings {
+        dirfleet_core::app::Settings {
+            queue_mode: self.queue_mode,
+            verify_copies: self.verify_copies,
+            ..core.clone()
+        }
     }
 
     fn previews_page(&mut self, ui: &mut Ui) {
@@ -770,6 +814,8 @@ impl ApplicationSettings {
                 self.confirm_trash = defaults.confirm_trash;
                 self.confirm_drop = defaults.confirm_drop;
                 self.track_open_history = defaults.track_open_history;
+                self.queue_mode = defaults.queue_mode;
+                self.verify_copies = defaults.verify_copies;
                 ui.data_set_persisted(DirectoryViewSettings::default());
                 ui.data_set_persisted(DirectoryShowHidden::default());
                 ActionToPerform::ViewSettingsChanged(crate::app::DataSource::Settings).schedule();

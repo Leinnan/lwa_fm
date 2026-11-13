@@ -490,6 +490,11 @@ impl App {
         self.tabs.sync_selections();
         self.follow_file_ops();
         keymap::follow_core(&self.tabs.core_view().commands);
+        let settings = self.settings.for_core(&self.tabs.core_view().settings);
+        if settings != self.tabs.core_view().settings {
+            self.tabs
+                .send_to_core(dirfleet_core::app::Event::ChangeSettings { settings });
+        }
         let current = self.tabs.current_window();
         while let Some(queued) = COMMANDS_QUEUE.pop_queued() {
             self.tabs
@@ -1219,6 +1224,7 @@ impl App {
                 self.submit_file_op(ctx, op, file_ops::AfterOp::Select);
             }
             ActionToPerform::CancelFileOp(id) => self.cancel_file_op(id),
+            ActionToPerform::CoreEvent(event) => self.tabs.send_to_core(*event),
             ActionToPerform::Transfer { srcs, dst, moving } => {
                 self.transfer(ctx, srcs, dst, moving);
             }
