@@ -758,10 +758,16 @@ impl App {
                         tab.update_visible_entries();
                         if core_lists(tab) {
                             let show_hidden = tab.show_hidden;
+                            let search = tab.search.clone();
                             let settings = ctx.data_get_path_or_persisted::<DirectoryViewSettings>(
                                 &tab.current_path,
                             );
                             self.tabs.set_core_view(tab_id, &settings.data, show_hidden);
+                            if self.tabs.set_core_search(tab_id, search)
+                                && let Some(tab) = self.tabs.get_tab_by_id(tab_id)
+                            {
+                                tab.load = crate::app::dock::LoadState::loading(None);
+                            }
                         }
                     }
                     commands::TabAction::ForceRefresh => {
@@ -1288,12 +1294,14 @@ impl App {
         tab.update_settings(ctx);
         let path = tab.current_path.clone();
         let show_hidden = tab.show_hidden;
+        let search = tab.search.clone();
         let settings = ctx.data_get_path_or_persisted::<DirectoryViewSettings>(&path);
         // Waiting first, so whatever the core finishes from here on, even at
         // once, is shown with the next frame, as egui's own reads were.
         tab.load = crate::app::dock::LoadState::loading(None);
         self.tabs.navigated(id, &path);
-        let reordering = self.tabs.set_core_view(id, &settings.data, show_hidden);
+        let reordering = self.tabs.set_core_view(id, &settings.data, show_hidden)
+            | self.tabs.set_core_search(id, search);
         // A refresh reads the folder again, unless the core already is.
         if !reordering && !self.tabs.shown_in_core(id).is_some_and(|tab| tab.loading) {
             self.tabs
@@ -1315,6 +1323,7 @@ impl App {
         if !core_lists(tab) || tab.current_path != listing.path {
             return;
         }
+        let (listing_loading, progress) = (listing.loading, listing.progress);
         let dirfleet_core::app::SharedListing { listing, order } = listing.shared;
         let visible = crate::app::dir_handling::filter_visible(
             &listing,
@@ -1323,7 +1332,12 @@ impl App {
             tab.search.as_ref(),
         );
         tab.set_listing(listing, order.to_vec(), visible);
-        tab.load = crate::app::dock::LoadState::Idle;
+        // A search through subfolders shows what it found so far.
+        tab.load = if listing_loading {
+            crate::app::dock::LoadState::loading((!progress.is_empty()).then_some(progress))
+        } else {
+            crate::app::dock::LoadState::Idle
+        };
     }
 
     /// Up, when the core shows the current tab's folder too: the core goes
@@ -1746,11 +1760,10 @@ impl eframe::App for App {
 }
 
 /// Whether the core lists `tab`'s folder: one folder, searched (if at all)
-/// in that folder only. Several folders, the Trash and searches through
-/// subfolders are read by egui until the search moves to the core (T8).
+/// from it, as deep as asked. Several folders, the Trash and a search that
+/// takes in other folders too are read by egui until they move to the core.
 fn core_lists(tab: &crate::app::dock::TabData) -> bool {
     matches!(tab.current_path, CurrentPath::One(_))
-        && tab.search_depth() <= 1
         && tab
             .search
             .as_ref()

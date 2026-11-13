@@ -154,6 +154,10 @@ pub struct CoreListing {
     /// The folder it is of.
     pub path: CurrentPath,
     pub shared: SharedListing,
+    /// What a search through subfolders found so far: more follows.
+    pub loading: bool,
+    /// What the search is doing ("Scanning 12 folders…"), or "".
+    pub progress: String,
 }
 
 /// Every window and every tab. Methods without a window argument act on the
@@ -177,6 +181,8 @@ pub struct Workspace {
     /// agreed, as sorted indices into the listing they share. They differ
     /// where egui's search hides some of the core's selection.
     selections: std::collections::HashMap<TabId, (Vec<u32>, Vec<u32>)>,
+    /// The search last given to the core for each tab.
+    core_searches: std::collections::HashMap<TabId, Option<crate::app::Search>>,
     current: WindowId,
     /// Closed tabs whose watchers and loads still need releasing.
     retired: Vec<TabData>,
@@ -211,6 +217,7 @@ impl Workspace {
             core_listings: std::collections::HashMap::new(),
             listings: Vec::new(),
             selections: std::collections::HashMap::new(),
+            core_searches: std::collections::HashMap::new(),
             follows: Vec::new(),
             current: WindowId::MAIN,
             retired: Vec::new(),
@@ -321,31 +328,37 @@ impl Workspace {
     /// Queues the listings the core finished for its shown tabs since the
     /// last look, and those of tabs egui waits for, for egui to take.
     pub fn note_core_listings(&mut self) {
-        let finished: Vec<(TabId, CurrentPath, SharedListing, bool)> = self
+        // A search through subfolders is shown as it goes.
+        let searching = |tab: &TabViewModel| tab.search.as_ref().is_some_and(|s| s.searching);
+        let finished: Vec<(TabId, CurrentPath, SharedListing, bool, Option<String>)> = self
             .core
             .view()
             .windows
             .iter()
             .flat_map(|window| window.panes.iter().map(|pane| &pane.shown))
-            .filter(|tab| !tab.loading && !tab.in_trash)
+            .filter(|tab| (!tab.loading || searching(tab)) && !tab.in_trash)
             .filter_map(|tab| {
                 let path = followable(tab)?;
+                let going = tab.loading.then(|| tab.progress.clone());
                 Some((
                     tab_id(tab.id)?,
                     path,
                     tab.shared.clone(),
                     tab.error.is_some(),
+                    going,
                 ))
             })
             .collect();
-        for (id, path, shared, failed) in finished {
+        for (id, path, shared, failed, going) in finished {
             let seen = self
                 .core_listings
                 .get(&id)
                 .is_some_and(|(seen_path, seen)| *seen_path == path && *seen == shared);
             // A tab still waiting takes the listing even when it is the one
-            // before: re-sorting an empty folder changes nothing.
-            let waiting = self.tabs.get(&id).is_some_and(|tab| tab.load.is_loading());
+            // before: re-sorting an empty folder changes nothing. While the
+            // core still searches, only what changed is taken.
+            let waiting =
+                going.is_none() && self.tabs.get(&id).is_some_and(|tab| tab.load.is_loading());
             // A folder the core could not read reaches egui only when asked
             // for, as egui's own reads did.
             if (seen || failed) && !waiting {
@@ -354,7 +367,15 @@ impl Workspace {
             self.core_listings
                 .insert(id, (path.clone(), shared.clone()));
             self.listings.retain(|(tab, _)| *tab != id);
-            self.listings.push((id, CoreListing { path, shared }));
+            self.listings.push((
+                id,
+                CoreListing {
+                    path,
+                    shared,
+                    loading: going.is_some(),
+                    progress: going.unwrap_or_default(),
+                },
+            ));
         }
     }
 
@@ -426,6 +447,22 @@ impl Workspace {
             .iter()
             .flat_map(|window| window.panes.iter().map(|pane| &pane.shown))
             .find(|tab| tab.id == id.number())
+    }
+
+    /// Gives the core egui's search for tab `id`. Returns whether it changed,
+    /// so the core's new results follow.
+    pub fn set_core_search(&mut self, id: TabId, search: Option<crate::app::Search>) -> bool {
+        // An empty search shows the folder as no search does.
+        let search = search.filter(|search| search.has_query() || search.depth > 1);
+        if self.core_searches.get(&id).unwrap_or(&None) == &search {
+            return false;
+        }
+        self.core_searches.insert(id, search.clone());
+        self.send(Event::SetSearch {
+            tab: id.number(),
+            search: dirfleet_core::app::SharedSearch(search),
+        });
+        true
     }
 
     /// Has the core sort and filter tab `id` as egui's settings for its
@@ -506,6 +543,7 @@ impl Workspace {
             self.core_paths.remove(&id);
             self.core_listings.remove(&id);
             self.selections.remove(&id);
+            self.core_searches.remove(&id);
         }
         self.set_current_window(self.current);
     }
@@ -1394,6 +1432,84 @@ mod tests {
             workspace.shown_in_core(id).expect("shown").selected_count,
             3,
             "taking the core's selection sends nothing back"
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+        drain();
+    }
+
+    #[test]
+    fn egui_s_search_is_walked_and_searched_by_content_in_the_core() {
+        use crate::app::{Search, SearchTermType};
+        use dirfleet_core::search::Chip;
+        let _guard = lock();
+        let folder =
+            std::env::temp_dir().join(format!("dirfleet_core_searches_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("sub/deeper")).expect("creates");
+        std::fs::write(folder.join("sub/deeper/needle.txt"), "hello").expect("writes");
+        std::fs::write(folder.join("hay.txt"), "hello there").expect("writes");
+        std::fs::write(folder.join("straw.txt"), "nothing").expect("writes");
+        let mut workspace = Workspace::from_tabs(vec![tab(&folder.to_string_lossy())]);
+        let id = workspace.get_current_index().expect("a tab");
+        listed(&mut workspace, id);
+
+        // Through subfolders, by name.
+        assert!(workspace.set_core_search(
+            id,
+            Some(Search {
+                value: "needle".into(),
+                depth: 3,
+                ..Search::default()
+            })
+        ));
+        let mut found = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !found.iter().any(|name: &String| name == "needle.txt") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the walk found nothing"
+            );
+            found = names(&listed(&mut workspace, id))
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        }
+
+        // In the folder, by what the files say.
+        assert!(workspace.set_core_search(
+            id,
+            Some(Search {
+                chips: vec![Chip::Content {
+                    pattern: "hello".into(),
+                    kind: SearchTermType::Plain,
+                }],
+                ..Search::default()
+            })
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let shared = listed(&mut workspace, id);
+            if names(&shared) == ["hay.txt"] {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "content search found {:?}",
+                names(&shared)
+            );
+        }
+        assert!(
+            !workspace.set_core_search(
+                id,
+                Some(Search {
+                    chips: vec![Chip::Content {
+                        pattern: "hello".into(),
+                        kind: SearchTermType::Plain,
+                    }],
+                    ..Search::default()
+                })
+            ),
+            "the same search again changes nothing"
         );
         let _ = std::fs::remove_dir_all(&folder);
         drain();
