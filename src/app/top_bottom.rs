@@ -792,9 +792,13 @@ fn more_menu(ui: &mut Ui, tab: &TabData, more: MoreMenu<'_>) {
         keymap::menu_button(ui, Command::FocusAddress);
         keymap::menu_button(ui, Command::NewFolder);
         keymap::menu_button(ui, Command::SelectByPattern);
+        if tab.current_path.single_path().is_some() {
+            keymap::menu_button(ui, Command::FindDuplicates);
+        }
         if other_pane {
             keymap::menu_button(ui, Command::SwapPanes);
             keymap::menu_button(ui, Command::MirrorPane);
+            keymap::menu_button(ui, Command::CompareFolders);
         }
         keymap::menu_button_labeled(
             ui,

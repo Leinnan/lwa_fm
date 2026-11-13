@@ -120,6 +120,14 @@ impl EntryMenu<'_, '_> {
             keymap::menu_button(ui, Command::CopyAsPath);
             keymap::menu_button(ui, Command::DeletePermanently);
             keymap::menu_button(ui, Command::SelectSameExtension);
+            if self.is_dir && ui.button("Find duplicates in selected folders").clicked() {
+                ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::FindDuplicates {
+                    tab: self.tab.id.number(),
+                    selected: true,
+                }))
+                .schedule();
+                ui.close();
+            }
             if self
                 .paths
                 .iter()

@@ -81,7 +81,8 @@ impl MyTabViewer<'_> {
         } = header;
 
         let in_trash = tab.current_path.is_trash();
-        let with_folder = tab.is_searching() || tab.deep_or_multiple_paths();
+        let with_folder =
+            tab.is_searching() || tab.deep_or_multiple_paths() || tab.results.is_some();
         let highlights = tab
             .search
             .as_ref()

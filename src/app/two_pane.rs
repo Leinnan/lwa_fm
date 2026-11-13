@@ -25,12 +25,30 @@ impl App {
             Command::MirrorPane => Event::MirrorToOtherPane { window },
             Command::SelectSameExtension => Event::SelectSameExtension { tab: tab_number },
             Command::SelectByPattern => Event::OpenSelectPattern { tab: tab_number },
+            Command::FindDuplicates => Event::FindDuplicates {
+                tab: tab_number,
+                selected: false,
+            },
+            Command::CompareFolders => Event::CompareFolders { window },
             _ => return,
         };
         if matches!(command, Command::CopyToOtherPane | Command::MoveToOtherPane)
             && let Some(reason) = self.other_pane_refusal()
         {
             crate::toast!(Info, "{reason}");
+            return;
+        }
+        if command == Command::CompareFolders
+            && self
+                .tabs
+                .core_view()
+                .window(window)
+                .is_some_and(|window| window.compare.is_none())
+        {
+            crate::toast!(
+                Info,
+                "Compare needs two panes showing folders, neither inside the other"
+            );
             return;
         }
         self.tabs.send_to_core(event);
@@ -273,6 +291,103 @@ mod tests {
         run(&mut app, &ctx, "selected", &|app| selected(app).len() == 2);
         assert_eq!(selected(&mut app), ["a.txt", "b.txt"]);
         let _ = std::fs::remove_dir_all(&here);
+        while COMMANDS_QUEUE.pop().is_some() {}
+    }
+
+    /// The tab showing a scan's results, once it has `rows` of them.
+    fn results_tab(app: &App, rows: usize) -> Option<crate::app::dock::TabId> {
+        app.tabs
+            .tabs()
+            .find(|tab| {
+                tab.results.as_ref().is_some_and(|results| !results.running)
+                    && tab.visible_entries.len() == rows
+            })
+            .map(|tab| tab.id)
+    }
+
+    #[test]
+    fn duplicates_are_found_in_a_tab_of_their_own_and_selected_but_one() {
+        let _guard = egui_mev_test::snapshot_lock();
+        while COMMANDS_QUEUE.pop().is_some() {}
+        let here = folder("dupes", &["a.txt", "lone.txt"]);
+        std::fs::create_dir_all(here.join("copy")).expect("creates");
+        std::fs::write(here.join("copy/a.txt"), "a.txt").expect("writes");
+        let mut app = App {
+            tabs: Workspace::from_tabs(vec![TabData::from_path(&here)]),
+            ..Default::default()
+        };
+        let ctx = Context::default();
+        run(&mut app, &ctx, "listed", &|app| listed(app, &here, 3));
+        app.run_core_command(Command::FindDuplicates);
+        run(&mut app, &ctx, "found", &|app| {
+            results_tab(app, 2).is_some()
+        });
+        let id = results_tab(&app, 2).expect("results");
+        let tab = app.tabs.get_tab_by_id(id).expect("tab");
+        let results = tab.results.clone().expect("results");
+        assert_eq!(results.sets, 1);
+        assert!(results.compare.is_none());
+        let names: Vec<&str> = (0..2)
+            .filter_map(|row| tab.entry_at(row).map(|entry| entry.file_name))
+            .collect();
+        assert_eq!(names, ["a.txt", "a.txt"], "both copies, from their folders");
+
+        app.tabs.send_to_core(Event::SelectDuplicates {
+            tab: id.number(),
+            keep: dirfleet_core::app::Keep::First,
+        });
+        run(&mut app, &ctx, "selected", &|app| {
+            app.tabs
+                .get_tab_by_id(id)
+                .is_some_and(|tab| tab.selection.len() == 1)
+        });
+        let _ = std::fs::remove_dir_all(&here);
+        while COMMANDS_QUEUE.pop().is_some() {}
+    }
+
+    #[test]
+    fn two_panes_are_compared_and_copied_across_through_the_core() {
+        let _guard = egui_mev_test::snapshot_lock();
+        while COMMANDS_QUEUE.pop().is_some() {}
+        let left = folder("cmp_left", &["both.txt", "only_left.txt"]);
+        let right = folder("cmp_right", &["both.txt"]);
+        let mut tabs = Workspace::from_tabs(vec![TabData::from_path(&left)]);
+        let left_tab = tabs.get_current_index().expect("tab");
+        tabs.split_right(TabData::from_path(&right));
+        let mut app = App {
+            tabs,
+            ..Default::default()
+        };
+        let ctx = Context::default();
+        run(&mut app, &ctx, "listed", &|app| {
+            listed(app, &left, 2) && listed(app, &right, 1)
+        });
+        app.tabs.send_to_core(Event::ActivateTab {
+            tab: left_tab.number(),
+        });
+        app.run_core_command(Command::CompareFolders);
+        run(&mut app, &ctx, "compared", &|app| {
+            results_tab(app, 1).is_some()
+        });
+        let id = results_tab(&app, 1).expect("results");
+        let compare = app
+            .tabs
+            .get_tab_by_id(id)
+            .and_then(|tab| tab.results.clone())
+            .and_then(|results| results.compare)
+            .expect("a comparison");
+        assert_eq!(compare.differences, 1);
+        assert_eq!(compare.to_right.copies, 1);
+
+        app.tabs.send_to_core(Event::SyncSelection {
+            tab: id.number(),
+            to_left: false,
+        });
+        run(&mut app, &ctx, "copied", &|_| {
+            right.join("only_left.txt").is_file()
+        });
+        let _ = std::fs::remove_dir_all(&left);
+        let _ = std::fs::remove_dir_all(&right);
         while COMMANDS_QUEUE.pop().is_some() {}
     }
 }

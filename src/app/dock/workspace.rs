@@ -115,6 +115,10 @@ fn followable(tab: &dirfleet_core::app::TabViewModel) -> Option<CurrentPath> {
     if tab.in_trash {
         return Some(CurrentPath::Trash);
     }
+    // What a scan found is in no one folder.
+    if tab.results.is_some() {
+        return Some(CurrentPath::None);
+    }
     let location = dirfleet_core::Location::parse(&tab.path);
     location
         .as_local()
@@ -362,7 +366,10 @@ impl Workspace {
     /// last look, and those of tabs egui waits for, for egui to take.
     pub fn note_core_listings(&mut self) {
         // A search through subfolders is shown as it goes.
-        let searching = |tab: &TabViewModel| tab.search.as_ref().is_some_and(|s| s.searching);
+        let searching = |tab: &TabViewModel| {
+            tab.search.as_ref().is_some_and(|s| s.searching)
+                || tab.results.as_ref().is_some_and(|results| results.running)
+        };
         let finished: Vec<(TabId, CurrentPath, SharedListing, bool, Option<String>)> = self
             .core
             .view()
@@ -533,15 +540,16 @@ impl Workspace {
                     order_len: tab.shared.order.len(),
                 },
             );
-            groupings.push((id, tab.view.group));
+            groupings.push((id, tab.view.group, tab.results.clone()));
         }
         self.core_cells = cells;
         for tab in self.tabs.values_mut() {
             tab.view.group_by = None;
         }
-        for (id, group) in groupings {
+        for (id, group, results) in groupings {
             if let Some(tab) = self.tabs.get_mut(&id) {
                 tab.view.group_by = Some(group);
+                tab.results = results;
             }
         }
     }
@@ -686,6 +694,12 @@ impl Workspace {
             .iter()
             .flat_map(|window| window.tabs.iter().filter_map(|t| tab_id(t.id)))
             .collect();
+        // Tabs the core made itself (a scan's results) are egui's too.
+        for &id in &kept {
+            self.tabs
+                .entry(id)
+                .or_insert_with(|| TabData::from_core(id));
+        }
         let gone: Vec<TabId> = self
             .tabs
             .keys()

@@ -1299,6 +1299,8 @@ impl App {
         let path = tab.current_path.clone();
         let show_hidden = tab.show_hidden;
         let search = tab.search.clone();
+        // A scan's results are found again only when asked (Refresh).
+        let results = tab.results.is_some();
         let settings = ctx.data_get_path_or_persisted::<DirectoryViewSettings>(&path);
         // Waiting first, so whatever the core finishes from here on, even at
         // once, is shown with the next frame, as egui's own reads were.
@@ -1307,7 +1309,7 @@ impl App {
         let reordering = self.tabs.set_core_view(id, &settings.data, show_hidden)
             | self.tabs.set_core_search(id, search);
         // A refresh reads the folder again, unless the core already is.
-        if !reordering && !self.tabs.shown_in_core(id).is_some_and(|tab| tab.loading) {
+        if !reordering && !results && !self.tabs.shown_in_core(id).is_some_and(|tab| tab.loading) {
             self.tabs
                 .send_to_core(dirfleet_core::app::Event::Refresh { tab: id.number() });
         }
@@ -1540,7 +1542,9 @@ impl App {
             | Command::SwapPanes
             | Command::MirrorPane
             | Command::SelectByPattern
-            | Command::SelectSameExtension => self.run_core_command(command),
+            | Command::SelectSameExtension
+            | Command::FindDuplicates
+            | Command::CompareFolders => self.run_core_command(command),
             Command::Cut => self.copy_selection(crate::clipboard::Mode::Cut),
             Command::Copy => self.copy_selection(crate::clipboard::Mode::Copy),
             Command::Paste => {
@@ -1773,6 +1777,10 @@ impl eframe::App for App {
 /// from it, as deep as asked. Several folders, the Trash and a search that
 /// takes in other folders too are read by egui until they move to the core.
 fn core_lists(tab: &crate::app::dock::TabData) -> bool {
+    // A scan's results are the core's alone.
+    if tab.results.is_some() {
+        return true;
+    }
     matches!(tab.current_path, CurrentPath::One(_))
         && tab
             .search

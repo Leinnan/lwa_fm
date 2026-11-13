@@ -66,6 +66,10 @@ pub enum Command {
     SelectByPattern,
     /// Select every row with the extension of the selected ones.
     SelectSameExtension,
+    /// Look for files with the same bytes in the folder: a results tab.
+    FindDuplicates,
+    /// Compare the folders the window's two panes show: a results tab.
+    CompareFolders,
     #[cfg(feature = "profiling")]
     Profiler,
 }
@@ -110,6 +114,8 @@ impl Command {
             Self::MirrorPane => CommandId::MirrorPane,
             Self::SelectByPattern => CommandId::SelectByPattern,
             Self::SelectSameExtension => CommandId::SelectSameExtension,
+            Self::FindDuplicates => CommandId::FindDuplicates,
+            Self::CompareFolders => CommandId::CompareFolders,
             Self::NextTab | Self::PreviousTab | Self::MatchCase | Self::SelectTab(_) => {
                 return None;
             }
@@ -161,6 +167,8 @@ impl Command {
             Self::MirrorPane => "Show this folder in the other pane",
             Self::SelectByPattern => "Select by pattern…",
             Self::SelectSameExtension => "Select same extension",
+            Self::FindDuplicates => "Find duplicates",
+            Self::CompareFolders => "Compare the two panes",
             #[cfg(feature = "profiling")]
             Self::Profiler => "Profiler",
         }
@@ -247,7 +255,12 @@ pub const BINDINGS: &[Binding<Command>] = &[
 ];
 
 /// Commands without a shortcut of their own, which the palette still offers.
-pub const UNBOUND: &[Command] = &[Command::MirrorPane, Command::SelectSameExtension];
+pub const UNBOUND: &[Command] = &[
+    Command::MirrorPane,
+    Command::SelectSameExtension,
+    Command::FindDuplicates,
+    Command::CompareFolders,
+];
 
 /// Keys handled by the file view itself, listed in the shortcut overlay.
 pub const VIEW_KEYS: &[(&str, &str)] = &[

@@ -33,6 +33,7 @@ mod mirror;
 mod quick_look;
 mod workspace;
 
+mod results_bar;
 pub use columns::ListColumns;
 pub use columns::kind_label;
 #[cfg(test)]
@@ -286,6 +287,10 @@ pub struct TabData {
     /// shown, so tabs left in the background never touch the disk (nor make
     /// macOS ask for folder access) at launch.
     pub(crate) unloaded: bool,
+    /// What a scan the core runs found, when the tab shows that rather
+    /// than a folder: duplicates, or two folders compared. The core makes
+    /// such tabs and fills them.
+    pub results: Option<dirfleet_core::app::ResultsView>,
 }
 
 /// Whether a tab's listing is being read in the background.
@@ -705,10 +710,11 @@ impl TabData {
     }
 }
 
+/// The next tab id egui gives; ids the core gave are never given again.
+static NEXT_TAB_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
 fn next_tab_id() -> TabId {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static COUNTER: AtomicU32 = AtomicU32::new(1);
-    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let id = NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     TabId::new(std::num::NonZeroU32::new(id).expect("tab ids start at 1"))
 }
 
@@ -754,6 +760,18 @@ impl TabData {
         new
     }
 
+    /// A tab the core made itself (a scan's results), with the core's id.
+    pub fn from_core(id: TabId) -> Self {
+        NEXT_TAB_ID.fetch_max(
+            id.number().saturating_add(1),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Self {
+            id,
+            ..Self::blank(Path::new(""))
+        }
+    }
+
     /// A tab showing `path` that reads it only once it is first drawn.
     pub fn unloaded(path: &Path) -> Self {
         let mut tab = Self::blank(path);
@@ -795,6 +813,7 @@ impl TabData {
             quick_look: false,
             view: ViewState::default(),
             unloaded: false,
+            results: None,
         }
     }
 }
@@ -1098,6 +1117,10 @@ impl TabViewer for MyTabViewer<'_> {
         let Some(tab) = self.tabs.get(tab) else {
             return WidgetText::default();
         };
+        // What a scan found is named after it.
+        if let Some(results) = &tab.results {
+            return results.title.clone().into();
+        }
         if tab.is_searching() {
             tab.search
                 .as_ref()
@@ -1124,6 +1147,10 @@ impl TabViewer for MyTabViewer<'_> {
         };
         if std::mem::take(&mut data.unloaded) {
             TabAction::ChangePaths(data.current_path.clone()).schedule_tab(data.id);
+        }
+        if let Some(results) = &data.results {
+            results_bar::results_bar(ui, data.id, results);
+            ui.separator();
         }
         match data.display_type {
             DisplayType::List => self.list_view(ui, &mut data),

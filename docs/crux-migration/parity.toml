@@ -3153,36 +3153,42 @@ id = "results.tab"
 area = 26
 summary = "What a scan found shows in a tab of its own: a bar says how far the scan is and what it found, and the scan can be stopped and run again"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["duplicates_are_found_in_a_tab_of_their_own_and_selected_but_one", "two_panes_are_compared_and_copied_across_through_the_core", "the_bar_asks_the_core_to_stop_copy_across_and_answer"]
 windows = "done"
 events = ["StopResults"]
 core_test = ["looking_for_duplicates_opens_a_tab_that_shows_the_sets_found", "a_scan_is_stopped_started_over_and_ended_by_leaving", "a_file_found_is_previewed_by_its_own_path_and_its_tab_is_not_kept", "sets_stay_together_however_the_results_are_sorted_and_past_a_point_share_a_heading"]
 windows_test = ["a_folder_has_no_results_bar", "a_running_scan_says_how_far_it_is_and_can_only_be_stopped", "what_a_scan_found_is_opened_and_removed_but_not_renamed_or_copied"]
-notes = "Not in the egui app. A results tab has no folder (TabViewModel.path is empty, TabViewModel.results is set): its rows carry the whole of their folders, so they are selected, previewed, opened, moved and deleted like a search's, but nothing is made, renamed or copied there. Its view (sort, list or icons) is kept under one key for every such tab. Refresh runs the scan again; going to a folder ends it. The tab is not kept between launches. Windows: the bar under the filters (windows/src/results.rs)"
+notes = "Not in the egui app before the core. egui: egui adopts the tab the core makes (TabData::from_core, egui's ids kept past the core's) and draws its listing with the Folder column under a results bar (title, progress and Stop, or what was found); its sets are the list's group headings. A results tab has no folder (TabViewModel.path is empty, TabViewModel.results is set): its rows carry the whole of their folders, so they are selected, previewed, opened, moved and deleted like a search's, but nothing is made, renamed or copied there. Its view (sort, list or icons) is kept under one key for every such tab. Refresh runs the scan again; going to a folder ends it. The tab is not kept between launches. Windows: the bar under the filters (windows/src/results.rs)"
 
 [[feature]]
 id = "duplicates.find"
 area = 26
 summary = "Find the files that hold the same bytes, in a folder or in the folders selected, shown set by set with the set that wastes the most space first"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["duplicates_are_found_in_a_tab_of_their_own_and_selected_but_one"]
 windows = "done"
 events = ["FindDuplicates"]
 core_test = ["the_folders_selected_are_the_ones_searched_for_duplicates", "files_holding_the_same_bytes_are_found_whatever_they_are_called", "hidden_files_count_only_when_they_are_shown", "a_file_with_two_names_is_not_a_copy_of_itself", "a_stopped_scan_finds_nothing_and_says_how_far_a_running_one_is", "duplicates_are_found_set_by_set_and_leave_the_results_when_deleted"]
 windows_test = ["duplicates_are_looked_for_in_a_folder_of_this_machine_or_in_selected_folders"]
-notes = "Not in the egui app. Folders of this machine only. Files are told apart by size, then by their first 64 KB, then by a BLAKE3 of the whole file (crates/dirfleet_effects/src/duplicates.rs); empty files are no duplicates, links are not followed, a file with several names counts once, and files kept online are not fetched. Hidden files count only when the view shows them. Each set is a group under a heading with its size; within a set the tab's sort holds. At most 2000 sets have a heading of their own, the rest share one. Windows: Find Duplicates in the folder's menu, Find Duplicates in Selected Folders in the selection's"
+notes = "Not in the egui app before the core. egui: Find duplicates in the toolbar's More menu and the palette, and in selected folders from the item menu's More. Folders of this machine only. Files are told apart by size, then by their first 64 KB, then by a BLAKE3 of the whole file (crates/dirfleet_effects/src/duplicates.rs); empty files are no duplicates, links are not followed, a file with several names counts once, and files kept online are not fetched. Hidden files count only when the view shows them. Each set is a group under a heading with its size; within a set the tab's sort holds. At most 2000 sets have a heading of their own, the rest share one. Windows: Find Duplicates in the folder's menu, Find Duplicates in Selected Folders in the selection's"
 
 [[feature]]
 id = "duplicates.select_keep"
 area = 26
 summary = "Select every file of each set of duplicates but one: the newest, the oldest, or the one listed first"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["duplicates_are_found_in_a_tab_of_their_own_and_selected_but_one"]
 windows = "done"
 events = ["SelectDuplicates"]
 core_test = ["all_but_one_file_of_each_set_is_selected_and_whole_sets_are_counted"]
 windows_test = ["what_was_found_can_be_selected_all_but_one_and_scanned_again", "what_a_scan_found_is_opened_and_removed_but_not_renamed_or_copied"]
-notes = "Not in the egui app. Only the rows shown are selected, so a search within the results narrows it. Of files changed at the same time the one listed first stays. Windows: buttons on the results bar, and Select All But in the tab's menu"
+notes = "Not in the egui app before the core. egui: the bar's Select duplicates menu; the core's selection comes back into egui's. Only the rows shown are selected, so a search within the results narrows it. Of files changed at the same time the one listed first stays. Windows: buttons on the results bar, and Select All But in the tab's menu"
 
 [[feature]]
 id = "duplicates.trash"
@@ -3200,12 +3206,14 @@ id = "compare.run"
 area = 26
 summary = "Compare the two folders a window shows side by side: the files in one of them only, and the ones in both that are not alike, show in a tab of their own, each kind under its heading"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["two_panes_are_compared_and_copied_across_through_the_core"]
 windows = "done"
 events = ["CompareFolders"]
 core_test = ["two_folders_side_by_side_and_apart_are_what_a_window_compares", "comparing_two_panes_opens_a_tab_that_shows_what_differs_kind_by_kind", "folders_called_the_same_are_told_apart_by_their_paths", "files_are_told_apart_by_size_time_and_what_reading_them_said", "a_folder_is_not_compared_with_itself_or_one_inside_it", "files_in_one_folder_only_or_not_alike_are_what_differs", "names_written_in_another_case_are_one_file_where_disks_say_so", "a_stopped_comparison_finds_nothing_and_a_running_one_says_how_far_it_is", "two_folders_are_compared_and_brought_to_agree_by_copying"]
 windows_test = ["two_folders_side_by_side_are_compared_and_what_differs_is_copied", "compared_folders_are_copied_either_way_and_compared_again"]
-notes = "Not in the egui app. The folders are the one the focused pane shows and the next pane's, the pane further left being the left folder (WindowView.compare names them, None unless both are folders of this machine and neither is inside the other). A results tab like the duplicates' (results.tab), its view kept under a key of its own. Files are paired by their path below each folder, as written first, then without regard to case on Windows and macOS (crates/dirfleet_effects/src/compare.rs); links are not followed and folders are not rows, so a folder that holds no file does not show. A row is one path, shown by the file of one side: the left folder's where it is the only or the newer one, or as old as the other. Headings: only in the left, only in the right, newer in the left, newer in the right, different though changed at the same time (within two seconds). Folders called the same are named by their whole paths. Windows: Compare \u201ca\u201d with \u201cb\u201d in a folder's menu"
+notes = "Not in the egui app before the core. egui: Compare the two panes in the toolbar's More menu (with two panes) and the palette; refused with a toast when the panes can't be compared. The folders are the one the focused pane shows and the next pane's, the pane further left being the left folder (WindowView.compare names them, None unless both are folders of this machine and neither is inside the other). A results tab like the duplicates' (results.tab), its view kept under a key of its own. Files are paired by their path below each folder, as written first, then without regard to case on Windows and macOS (crates/dirfleet_effects/src/compare.rs); links are not followed and folders are not rows, so a folder that holds no file does not show. A row is one path, shown by the file of one side: the left folder's where it is the only or the newer one, or as old as the other. Headings: only in the left, only in the right, newer in the left, newer in the right, different though changed at the same time (within two seconds). Folders called the same are named by their whole paths. Windows: Compare \u201ca\u201d with \u201cb\u201d in a folder's menu"
 
 [[feature]]
 id = "compare.options"
@@ -3224,12 +3232,14 @@ id = "compare.sync"
 area = 26
 summary = "Copy the selected differences, or all of them, to the left folder or the right one as one operation; asked about first when files would be replaced, and what was copied leaves the results without a new comparison"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["two_panes_are_compared_and_copied_across_through_the_core", "the_bar_asks_the_core_to_stop_copy_across_and_answer"]
 windows = "done"
 events = ["SyncSelection", "AnswerSync"]
 core_test = ["files_are_copied_to_the_other_folder_and_it_is_asked_before_any_is_replaced", "what_was_copied_is_compared_again_and_leaves_once_the_folders_agree", "a_path_that_differs_again_comes_back_to_the_results", "paths_are_compared_again_as_they_are_now", "files_are_copied_each_to_its_own_place_as_one_step", "two_folders_are_compared_and_brought_to_agree_by_copying"]
 windows_test = ["replacing_files_between_compared_folders_is_asked_about", "folders_named_by_their_paths_are_copied_to_by_side", "compared_folders_are_copied_either_way_and_compared_again"]
-notes = "Not in the egui app. Nothing is deleted: a file only in the folder copied to stays. CompareView.to_left and to_right count what a copy would do (files copied, files replaced, replaced files that are newer) for the selection, or for every row when nothing is selected. A copy that replaces nothing starts at once; otherwise CompareView.asking is set until AnswerSync says to replace, to skip the files that would replace any, or to copy nothing. The copy is one operation (FileOp::CopyPairs: queue, pause, progress, verify), makes the folders it needs, and gives copies the time their originals were changed at. Undo takes back the new files and the folders made, not the files replaced. After any file operation the paths in the folders it touched, on either side, are compared again (the Recompare effect): a path that no longer differs leaves, and one that differs again comes back. Windows: Copy to buttons on the bar and in the menus; the question is a dialog with Replace, Skip Those and Cancel"
+notes = "Not in the egui app before the core. egui: Copy N to <folder> buttons on the bar, and the replace question with Replace, Skip those and Cancel. Nothing is deleted: a file only in the folder copied to stays. CompareView.to_left and to_right count what a copy would do (files copied, files replaced, replaced files that are newer) for the selection, or for every row when nothing is selected. A copy that replaces nothing starts at once; otherwise CompareView.asking is set until AnswerSync says to replace, to skip the files that would replace any, or to copy nothing. The copy is one operation (FileOp::CopyPairs: queue, pause, progress, verify), makes the folders it needs, and gives copies the time their originals were changed at. Undo takes back the new files and the folders made, not the files replaced. After any file operation the paths in the folders it touched, on either side, are compared again (the Recompare effect): a path that no longer differs leaves, and one that differs again comes back. Windows: Copy to buttons on the bar and in the menus; the question is a dialog with Replace, Skip Those and Cancel"
 
 
 # Two panes together, and selecting by pattern (areas 2, 4 and 9)
