@@ -382,6 +382,7 @@ impl App {
                     }
                     if subfolders {
                         let before = search.depth;
+                        let mut ignored_changed = false;
                         let selected = format!("{} levels deep", search.depth);
                         let depth = egui::ComboBox::from_id_salt(("search_depth", tab_id))
                             .selected_text(&selected)
@@ -393,10 +394,25 @@ impl App {
                                         format!("{depth} levels deep"),
                                     );
                                 }
+                                ui.separator();
+                                if ui
+                                    .checkbox(&mut search.skip_ignored, "Skip .gitignore'd items")
+                                    .on_hover_text(
+                                        "Leave out what a .gitignore file in the searched \
+                                         folders leaves out",
+                                    )
+                                    .changed()
+                                {
+                                    ignored_changed = true;
+                                }
                             })
                             .response
                             .on_hover_text("How many folder levels to search");
                         labelled_combo(&depth, "Search depth", &selected);
+                        if ignored_changed {
+                            out.rescan = true;
+                            out.commit = Some("search ignored items".to_owned());
+                        }
                         if before != search.depth {
                             out.rescan = true;
                             out.commit = Some("search depth".to_owned());

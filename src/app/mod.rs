@@ -490,6 +490,8 @@ impl App {
         self.tabs.sync_selections();
         self.follow_file_ops();
         keymap::follow_core(&self.tabs.core_view().commands);
+        let columns: crate::app::dock::ListColumns = ctx.data_get_persisted().unwrap_or_default();
+        self.tabs.sync_core_rows(&columns);
         let inspector = self.settings.inspector_visible || self.tabs.window().inspector_overlay;
         if self.tabs.core_view().inspector_shown != inspector {
             self.tabs

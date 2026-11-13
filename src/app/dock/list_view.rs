@@ -101,7 +101,16 @@ impl MyTabViewer<'_> {
         };
         let row_height = crate::app::ui::control_height(ui);
         let mut columns: ListColumns = ui.data_get_persisted().unwrap_or_default();
-        let layout = columns.layout(ui.available_width(), with_folder);
+        let core_cells = self.core_cells.get(&tab.id);
+        let mut layout = columns.layout(ui.available_width(), with_folder);
+        // A content search's matching lines follow the names (and folders).
+        if core_cells.is_some_and(|cells| cells.show_match) {
+            let at = 1 + usize::from(with_folder);
+            layout.insert(
+                at.min(layout.len()),
+                (Column::Match, columns.width(Column::Match)),
+            );
+        }
         let last_column = layout.len() - 1;
         let template: Vec<_> = layout
             .iter()
@@ -264,7 +273,14 @@ impl MyTabViewer<'_> {
                                                     if is_cut {
                                                         ui.multiply_opacity(0.5);
                                                     }
-                                                    self.list_cell(ui, column, &val, &cells);
+                                                    let core_row = core_cells.and_then(|core| {
+                                                        let entry =
+                                                            tab.visible_entries.get(row_index)?;
+                                                        core.rows.get(entry)
+                                                    });
+                                                    self.list_cell(
+                                                        ui, column, &val, &cells, core_row,
+                                                    );
                                                 });
                                             },
                                         )
@@ -492,6 +508,7 @@ impl MyTabViewer<'_> {
         column: Column,
         val: &EntryRef<'_>,
         cells: &CellContext<'_>,
+        core_row: Option<&crate::app::dock::CoreRow>,
     ) {
         match column {
             Column::Name => self.name_cell(ui, val, cells),
@@ -574,9 +591,11 @@ impl MyTabViewer<'_> {
                     }
                 }
             }
-            // Only the native apps search file contents and read what
-            // media files say of themselves.
-            Column::Match | Column::Dimensions | Column::Duration => {}
+            // The core searches file contents and reads what media files say
+            // of themselves, for the rows in view.
+            Column::Match | Column::Dimensions | Column::Duration => {
+                core_cell(ui, column, core_row, cells);
+            }
         }
     }
 
@@ -609,6 +628,34 @@ impl MyTabViewer<'_> {
                 ui.painter().galley(rect.min, galley, cells.text);
             }
         });
+    }
+}
+
+/// A cell only the core's rows fill: a content search's matching line, or
+/// what a media file says of itself.
+fn core_cell(
+    ui: &mut Ui,
+    column: Column,
+    row: Option<&crate::app::dock::CoreRow>,
+    cells: &CellContext<'_>,
+) {
+    let Some(row) = row else {
+        return;
+    };
+    let text = match column {
+        Column::Match => &row.matched,
+        Column::Dimensions => &row.dimensions,
+        _ => &row.duration,
+    };
+    if !text.is_empty() {
+        let galley = text_fit::label(
+            ui,
+            &("core_cell", column, text.as_str()),
+            || text.clone(),
+            &cells.font,
+            cells.weak,
+        );
+        paint_text(ui, galley, column.right_aligned(), cells.weak);
     }
 }
 
@@ -766,11 +813,7 @@ fn header_cell_background(
 /// The header's context menu: show or hide columns, reset their widths.
 fn header_menu(response: &egui::Response, columns: &ListColumns, events: &mut HeaderEvents) {
     response.context_menu(|ui| {
-        // Only the native apps fill these two.
-        let offered = Column::OPTIONAL
-            .into_iter()
-            .filter(|column| !matches!(column, Column::Dimensions | Column::Duration));
-        for column in offered {
+        for column in Column::OPTIONAL {
             let mut shown = columns.is_shown(column);
             if ui.checkbox(&mut shown, column.title(false)).clicked() {
                 events.toggle = Some(column);

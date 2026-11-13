@@ -37,7 +37,7 @@ pub use columns::ListColumns;
 pub use columns::kind_label;
 #[cfg(test)]
 pub use columns::{CELL_PADDING, Column};
-pub use workspace::{CoreListing, SavedWindow, WindowId, Workspace, viewport};
+pub use workspace::{CoreListing, CoreRow, SavedWindow, WindowId, Workspace, viewport};
 
 thread_local! {
     pub static TIME_POOL: RefCell<LruCache<ElapsedTime, Arc<Galley>>> =
@@ -783,6 +783,8 @@ pub struct MyTabViewer<'a> {
     tab_requests: TabRequests,
     /// Grid tooltips show full paths (search results can share names).
     show_full_paths: bool,
+    /// What the core's rows add to the entries of the tabs it shows.
+    core_cells: &'a std::collections::HashMap<TabId, workspace::CoreCells>,
 }
 
 /// Tab-bar actions that change the dock layout, which can't be done while

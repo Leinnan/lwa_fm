@@ -3026,21 +3026,25 @@ id = "search.content"
 area = 6
 summary = "content:text and content:/expression/ find files by what they contain, once Enter commits the term"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["egui_s_search_is_walked_and_searched_by_content_in_the_core"]
 windows = "done"
 core_test = ["file_contents_are_searched_once_the_term_is_committed_and_rows_show_the_matching_line", "a_content_term_is_typed_shown_and_typed_again_the_same"]
-notes = "Not in the egui app, which shows the chip but reads nothing. Folders on this machine only. Files over 64 MB and files that are not text are not read; UTF-16 with a byte order mark is. Every read of the folder reads the files again: nothing is kept between searches. Windows: a line under the box says to press Enter, then how many files were read"
+notes = "Not in the egui app before the core. egui: its search goes to the core (SetSearch) and the File contains chip has an editor; added by typing content:word, not from + Filter yet. Folders on this machine only. Files over 64 MB and files that are not text are not read; UTF-16 with a byte order mark is. Every read of the folder reads the files again: nothing is kept between searches. Windows: a line under the box says to press Enter, then how many files were read"
 
 [[feature]]
 id = "search.content.match_line"
 area = 6
 summary = "While file contents are searched, lists show a Match column: the first matching line with its number and the match in bold"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_core_fills_match_and_dimensions_for_the_rows_in_view"]
 windows = "done"
 core_test = ["file_contents_are_searched_once_the_term_is_committed_and_rows_show_the_matching_line"]
 windows_test = ["results_from_several_folders_show_the_folder_after_the_name"]
-notes = "Not in the egui app. Lists only: grid tiles show no line. The column has a fixed width on Windows"
+notes = "Not in the egui app before the core. egui: the list shows a Match column while the core says show_match, from the core's rows in view (ViewportChanged). Lists only: grid tiles show no line. The column has a fixed width on Windows"
 
 [[feature]]
 id = "search.gitignore"
@@ -3052,7 +3056,7 @@ windows = "done"
 events = ["SetSearchIgnored"]
 core_test = ["file_contents_are_searched_once_the_term_is_committed_and_rows_show_the_matching_line"]
 windows_test = ["switches_turn_what_is_on_off_and_back"]
-notes = "Not in the egui app. Holds for searches that read more than the folder itself, by name or by content. The .gitignore files from the folder up to the top of its repository count; .git/info/exclude and the user's global ignore file don't. Windows: Skip What Git Ignores in the search menu"
+notes = "Not in the egui app before the core. egui: a Skip .gitignore'd items box in the search depth menu; no egui test yet. Holds for searches that read more than the folder itself, by name or by content. The .gitignore files from the folder up to the top of its repository count; .git/info/exclude and the user's global ignore file don't. Windows: Skip What Git Ignores in the search menu"
 
 
 # 1. Listing (continued): folder sizes and what media files say of themselves
@@ -3072,10 +3076,12 @@ id = "listing.columns.dimensions"
 area = 1
 summary = "A Dimensions column: a picture's or video's size in pixels, read for the files in view"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_core_fills_match_and_dimensions_for_the_rows_in_view"]
 windows = "done"
 core_test = ["the_dimensions_and_duration_columns_ask_about_the_media_in_view"]
-notes = "Not in the egui app, whose header menu leaves the column out. No sort. Pictures by their headers; videos through FFprobe, as stored (a turned phone video is not turned). Folders on this machine only"
+notes = "Not in the egui app before the core. egui: offered in the header menu; the core shows the column (ToggleColumn) and fills it for the rows in view. No sort. Pictures by their headers; videos through FFprobe, as stored (a turned phone video is not turned). Folders on this machine only"
 
 [[feature]]
 id = "listing.columns.duration"
@@ -3085,7 +3091,7 @@ status = "open"
 egui = "open"
 windows = "done"
 core_test = ["the_dimensions_and_duration_columns_ask_about_the_media_in_view"]
-notes = "Not in the egui app, whose header menu leaves the column out. No sort. Needs FFmpeg's tools, which the app fetches; what could not be read is asked again once they arrive. GIFs show no duration"
+notes = "Not in the egui app before the core. egui: drawn the same way as Dimensions, but no egui test (it needs FFmpeg's tools). No sort. Needs FFmpeg's tools, which the app fetches; what could not be read is asked again once they arrive. GIFs show no duration"
 
 [[feature]]
 id = "inspector.media_info"

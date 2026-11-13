@@ -465,10 +465,7 @@ fn chip_editor(
         }
         Chip::Ext(exts) => extension_editor(ui, exts, editing, context.extensions),
         Chip::In(path) => folder_editor(ui, path, editing, context.folders),
-        Chip::Content { .. } => {
-            ui.weak("File contents are searched in the native apps only");
-            false
-        }
+        Chip::Content { pattern, kind } => content_editor(ui, pattern, kind, &mut editing.focus),
         Chip::Tag(_) => {
             ui.weak("Tags are given and searched for in the native apps only");
             false
@@ -524,6 +521,33 @@ fn name_editor(
     if let Some(error) = pattern_error(pattern, *kind) {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
+    enter
+}
+
+/// Editor for what files must contain: text or a regular expression.
+fn content_editor(
+    ui: &mut Ui,
+    pattern: &mut String,
+    kind: &mut SearchTermType,
+    focus: &mut bool,
+) -> bool {
+    let hint = match kind {
+        SearchTermType::Regex => "e.g. TODO\\(\\w+\\)",
+        SearchTermType::Plain | SearchTermType::Glob => "Text in the file",
+    };
+    let (_, enter) = editor_field(ui, "File contains", pattern, hint, focus);
+    ui.horizontal(|ui| {
+        for (value, label) in [
+            (SearchTermType::Plain, "Text"),
+            (SearchTermType::Regex, "Regex"),
+        ] {
+            ui.selectable_value(kind, value, label);
+        }
+    });
+    if let Some(error) = pattern_error(pattern, *kind) {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+    }
+    ui.weak("Matching lines show in the Match column.");
     enter
 }
 

@@ -12,6 +12,7 @@
 //! every folder it opens, and follows it when the core moves a tab itself
 //! (step 3 of `docs/crux-migration/workspace.md`).
 
+use super::columns::{Column, ListColumns};
 use super::mirror::{dock_from_flat, flat_from_dock, focused_tab};
 use super::{MyTabViewer, TabData, TabId, TabRequests, TabStore};
 use crate::app::assets::AssetManager;
@@ -148,6 +149,26 @@ fn positions(order: &[u32], entries: &[u32], len: usize) -> Vec<u32> {
         .collect()
 }
 
+/// What the core's rows say of the entries a tab shows that egui doesn't
+/// work out itself: a content search's matching line, and media facts.
+#[derive(Debug, Default)]
+pub struct CoreCells {
+    /// File contents are searched: the list shows the Match column.
+    pub show_match: bool,
+    /// By index into the tab's listing.
+    pub rows: std::collections::HashMap<u32, CoreRow>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct CoreRow {
+    /// The first line of the file the content search matched, or "".
+    pub matched: String,
+    /// "1920 × 1080", or "".
+    pub dimensions: String,
+    /// "3:07", or "".
+    pub duration: String,
+}
+
 /// A listing the core read for a tab egui shows.
 #[derive(Debug, Clone)]
 pub struct CoreListing {
@@ -181,6 +202,10 @@ pub struct Workspace {
     /// agreed, as sorted indices into the listing they share. They differ
     /// where egui's search hides some of the core's selection.
     selections: std::collections::HashMap<TabId, (Vec<u32>, Vec<u32>)>,
+    /// What the core's rows add to each shown tab's entries.
+    pub core_cells: std::collections::HashMap<TabId, CoreCells>,
+    /// The rows last said to be in view of each tab, `(first, count)`.
+    viewports: std::collections::HashMap<TabId, (u32, u32)>,
     /// The search last given to the core for each tab.
     core_searches: std::collections::HashMap<TabId, Option<crate::app::Search>>,
     current: WindowId,
@@ -218,6 +243,8 @@ impl Workspace {
             listings: Vec::new(),
             selections: std::collections::HashMap::new(),
             core_searches: std::collections::HashMap::new(),
+            core_cells: std::collections::HashMap::new(),
+            viewports: std::collections::HashMap::new(),
             follows: Vec::new(),
             current: WindowId::MAIN,
             retired: Vec::new(),
@@ -449,6 +476,113 @@ impl Workspace {
             .find(|tab| tab.id == id.number())
     }
 
+    /// Takes what the core's rows say of each shown tab's entries.
+    fn note_core_cells(&mut self) {
+        let view = self.core.view();
+        // Cells follow the optional columns the core shows, in their order.
+        let shown: Vec<Column> = view
+            .optional_columns
+            .iter()
+            .filter(|choice| choice.shown)
+            .map(|choice| choice.column)
+            .collect();
+        let at = |column: Column| shown.iter().position(|&c| c == column);
+        let (dimensions, duration) = (at(Column::Dimensions), at(Column::Duration));
+        let mut cells = std::collections::HashMap::new();
+        for tab in view
+            .windows
+            .iter()
+            .flat_map(|window| window.panes.iter().map(|pane| &pane.shown))
+        {
+            let Some(id) = tab_id(tab.id) else {
+                continue;
+            };
+            let cell = |row: &dirfleet_core::app::RowView, at: Option<usize>| {
+                at.and_then(|at| row.cells.get(at).cloned())
+                    .unwrap_or_default()
+            };
+            let rows = tab
+                .rows
+                .iter()
+                .filter_map(|row| {
+                    let entry = *tab.shared.order.get(row.index as usize)?;
+                    Some((
+                        entry,
+                        CoreRow {
+                            matched: row.matched.clone(),
+                            dimensions: cell(row, dimensions),
+                            duration: cell(row, duration),
+                        },
+                    ))
+                })
+                .collect();
+            cells.insert(
+                id,
+                CoreCells {
+                    show_match: tab.show_match,
+                    rows,
+                },
+            );
+        }
+        self.core_cells = cells;
+    }
+
+    /// Tells the core which rows of each shown tab are in view, and shows
+    /// the media columns there that egui shows, while egui shows something
+    /// only the core's rows fill: a content search's matches, dimensions or
+    /// durations. Otherwise nothing is said, so the core makes no
+    /// thumbnails egui makes too.
+    pub fn sync_core_rows(&mut self, columns: &ListColumns) {
+        for column in [Column::Dimensions, Column::Duration] {
+            let in_core = self
+                .core
+                .view()
+                .optional_columns
+                .iter()
+                .any(|choice| choice.column == column && choice.shown);
+            if in_core != columns.is_shown(column) {
+                self.send(Event::ToggleColumn { column });
+            }
+        }
+        let media = columns.is_shown(Column::Dimensions) || columns.is_shown(Column::Duration);
+        let mut wanted = Vec::new();
+        for (id, cells) in &self.core_cells {
+            if !(media || cells.show_match) {
+                continue;
+            }
+            let (Some(tab), Some(shown)) = (self.tabs.get(id), self.shown_in_core(*id)) else {
+                continue;
+            };
+            // Rows match the core's only while egui filters nothing more out.
+            if !Arc::ptr_eq(&tab.listing, &shown.shared.listing)
+                || tab.visible_entries.len() != shown.shared.order.len()
+                || tab.view.row_pitch <= 0.0
+            {
+                continue;
+            }
+            let per_row = tab.view.columns.max(1);
+            let first =
+                (tab.view.scroll_y / tab.view.row_pitch).floor().max(0.0) as usize * per_row;
+            let count =
+                ((tab.view.viewport_height / tab.view.row_pitch).ceil() as usize + 1) * per_row;
+            let viewport = (
+                u32::try_from(first).unwrap_or(u32::MAX),
+                u32::try_from(count).unwrap_or(u32::MAX),
+            );
+            if self.viewports.get(id) != Some(&viewport) {
+                wanted.push((*id, viewport));
+            }
+        }
+        for (id, (first_row, rows)) in wanted {
+            self.viewports.insert(id, (first_row, rows));
+            self.send(Event::ViewportChanged {
+                tab: id.number(),
+                first_row,
+                rows,
+            });
+        }
+    }
+
     /// Gives the core egui's search for tab `id`. Returns whether it changed,
     /// so the core's new results follow.
     pub fn set_core_search(&mut self, id: TabId, search: Option<crate::app::Search>) -> bool {
@@ -508,6 +642,7 @@ impl Workspace {
     /// and retires the tabs the core no longer has.
     fn sync(&mut self) {
         self.note_core_paths();
+        self.note_core_cells();
         let view = self.core.view();
         let mut old = std::mem::take(&mut self.windows);
         for window in &view.windows {
@@ -544,6 +679,8 @@ impl Workspace {
             self.core_listings.remove(&id);
             self.selections.remove(&id);
             self.core_searches.remove(&id);
+            self.core_cells.remove(&id);
+            self.viewports.remove(&id);
         }
         self.set_current_window(self.current);
     }
@@ -923,6 +1060,7 @@ impl Workspace {
             cut: Arc::clone(&self.cut),
             tab_requests: TabRequests::default(),
             show_full_paths: false,
+            core_cells: &self.core_cells,
         };
         ui.spacing_mut().item_spacing = [0.0, 0.0].into();
         DockArea::new(&mut window.dock_state)
@@ -1510,6 +1648,103 @@ mod tests {
                 })
             ),
             "the same search again changes nothing"
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+        drain();
+    }
+
+    #[test]
+    fn the_core_fills_match_and_dimensions_for_the_rows_in_view() {
+        use crate::app::{Search, SearchTermType};
+        use dirfleet_core::search::Chip;
+        let _guard = lock();
+        let folder =
+            std::env::temp_dir().join(format!("dirfleet_core_cells_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).expect("creates");
+        std::fs::write(folder.join("hay.txt"), "first\nhello there").expect("writes");
+        image::RgbImage::new(3, 2)
+            .save(folder.join("dot.png"))
+            .expect("writes a picture");
+        let mut workspace = Workspace::from_tabs(vec![tab(&folder.to_string_lossy())]);
+        let id = workspace.get_current_index().expect("a tab");
+        let show = |workspace: &mut Workspace, shared: &SharedListing| {
+            let data = workspace.get_tab_by_id(id).expect("tab");
+            data.set_listing(
+                Arc::clone(&shared.listing),
+                shared.order.to_vec(),
+                shared.order.to_vec(),
+            );
+            data.view.row_pitch = 20.0;
+            data.view.viewport_height = 200.0;
+        };
+        let shared = listed(&mut workspace, id);
+        show(&mut workspace, &shared);
+        let entry_of = |shared: &SharedListing, name: &str| {
+            (0..shared.listing.len())
+                .find(|&index| shared.listing.name(index) == name)
+                .and_then(|index| u32::try_from(index).ok())
+                .expect("listed")
+        };
+        let ctx = egui::Context::default();
+        let wait = |workspace: &mut Workspace, what: &str, done: &dyn Fn(&Workspace) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !done(workspace) {
+                assert!(std::time::Instant::now() < deadline, "never {what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                workspace.begin_frame(&ctx);
+            }
+        };
+
+        // Dimensions, once the column is shown.
+        let mut columns = ListColumns::default();
+        columns.toggle(Column::Dimensions);
+        workspace.sync_core_rows(&columns);
+        let dot = entry_of(&shared, "dot.png");
+        wait(&mut workspace, "measured", &|workspace| {
+            workspace
+                .core_cells
+                .get(&id)
+                .and_then(|cells| cells.rows.get(&dot))
+                .is_some_and(|row| !row.dimensions.is_empty())
+        });
+        assert_eq!(workspace.core_cells[&id].rows[&dot].dimensions, "3 × 2");
+
+        // The matching line, when the contents are searched.
+        workspace.set_core_search(
+            id,
+            Some(Search {
+                chips: vec![Chip::Content {
+                    pattern: "hello".into(),
+                    kind: SearchTermType::Plain,
+                }],
+                ..Search::default()
+            }),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let shared = loop {
+            let shared = listed(&mut workspace, id);
+            if names(&shared) == ["hay.txt"] {
+                break shared;
+            }
+            assert!(std::time::Instant::now() < deadline, "nothing matched");
+        };
+        show(&mut workspace, &shared);
+        workspace.sync_core_rows(&columns);
+        let hay = entry_of(&shared, "hay.txt");
+        wait(&mut workspace, "matched", &|workspace| {
+            workspace.core_cells.get(&id).is_some_and(|cells| {
+                cells.show_match
+                    && cells
+                        .rows
+                        .get(&hay)
+                        .is_some_and(|row| !row.matched.is_empty())
+            })
+        });
+        assert!(
+            workspace.core_cells[&id].rows[&hay]
+                .matched
+                .contains("hello there")
         );
         let _ = std::fs::remove_dir_all(&folder);
         drain();
