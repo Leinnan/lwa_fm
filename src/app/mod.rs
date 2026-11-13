@@ -512,7 +512,8 @@ impl App {
         self.follow_core_dialogs();
         keymap::follow_core(&self.tabs.core_view().commands);
         let columns: crate::app::dock::ListColumns = ctx.data_get_persisted().unwrap_or_default();
-        self.tabs.sync_core_rows(&columns);
+        self.tabs
+            .sync_core_rows(&columns, self.settings.folder_sizes);
         let inspector = self.settings.inspector_visible || self.tabs.window().inspector_overlay;
         if self.tabs.core_view().inspector_shown != inspector {
             self.tabs

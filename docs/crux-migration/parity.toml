@@ -2682,10 +2682,12 @@ id = "settings.browse_archives"
 area = 20
 summary = "Whether archives open as folders or in their app"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["queue_and_verify_settings_reach_the_core", "archives_are_made_browsed_extracted_and_kept_as_they_are"]
 windows = "done"
 core_test = ["archives_open_in_their_app_when_the_setting_says_so"]
-notes = "Not in the egui app. Windows: Settings > Files. Mac: no control yet"
+notes = "Not in the egui app before the core. egui: Settings > Files & folders > Archives and folders. Windows: Settings > Files. Mac: no control yet"
 
 [[feature]]
 id = "settings.queue_mode"
@@ -3078,10 +3080,12 @@ id = "listing.folder_sizes"
 area = 1
 summary = "With the setting on, the Size column shows each folder's size, added up for the folders in view, two at a time"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["folders_in_view_get_the_size_the_core_adds_up", "queue_and_verify_settings_reach_the_core"]
 windows = "done"
 core_test = ["with_the_setting_on_folders_in_view_are_added_up_two_at_a_time_for_the_size_column", "folders_scrolled_out_of_view_are_no_longer_added_up", "a_size_asked_for_in_the_inspector_is_not_stopped_and_file_operations_make_sizes_stale"]
-notes = "Not in the egui app. Off by default (Settings.folder_sizes). Lists only, folders on this machine only; sorting by size still leaves folders as they were. A size is added up again when the folder itself changed, when a file operation touched it, and once it is a quarter of an hour old; the old size shows meanwhile. Folders that leave the view are stopped. Windows: Settings > Appearance. Mac: no control yet, and the size is disk space there while a file's is its length"
+notes = "Not in the egui app before the core. egui: Show folder sizes under Settings > Files & folders; the list's Size column shows the core's size for folders in view. Off by default (Settings.folder_sizes). Lists only, folders on this machine only; sorting by size still leaves folders as they were. A size is added up again when the folder itself changed, when a file operation touched it, and once it is a quarter of an hour old; the old size shows meanwhile. Folders that leave the view are stopped. Windows: Settings > Appearance. Mac: no control yet, and the size is disk space there while a file's is its length"
 
 [[feature]]
 id = "listing.columns.dimensions"

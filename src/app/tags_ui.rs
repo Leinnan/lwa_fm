@@ -137,8 +137,11 @@ mod tests {
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one item's tag, from given to renamed"
+    )]
     #[test]
-    #[allow(clippy::too_many_lines, reason = "one item's tag, from given to renamed")]
     fn items_are_tagged_shown_with_their_colour_opened_by_tag_and_found_by_it() {
         let _guard = egui_mev_test::snapshot_lock();
         while COMMANDS_QUEUE.pop().is_some() {}

@@ -651,6 +651,10 @@ impl MyTabViewer<'_> {
                 }
             }
             Column::Size => {
+                // A folder's size is the core's, added up when the setting asks.
+                if !val.is_file() {
+                    core_cell(ui, column, core_row, cells);
+                }
                 // A package's own size is its directory record's, not its contents'.
                 if val.is_file() && !val.is_package() {
                     populate_sizes_pool(std::iter::once(val.meta.size), ui.ctx());
@@ -715,6 +719,7 @@ fn core_cell(
     let text = match column {
         Column::Match => &row.matched,
         Column::Dimensions => &row.dimensions,
+        Column::Size => &row.size,
         _ => &row.duration,
     };
     if !text.is_empty() {

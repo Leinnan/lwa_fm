@@ -140,6 +140,10 @@ pub struct ApplicationSettings {
     pub queue_mode: dirfleet_core::app::QueueMode,
     /// Read each copied file back and compare it with its original.
     pub verify_copies: bool,
+    /// Open archives as folders rather than in their app.
+    pub browse_archives: bool,
+    /// Add up the folders in view, for the Size column.
+    pub folder_sizes: bool,
     /// Each plugin's enabled state, approval, shortcuts and form values.
     pub plugins: crate::plugins::host::SettingsMap,
     /// The page shown when the dialog opens: the last one used.
@@ -187,6 +191,8 @@ impl Default for ApplicationSettings {
             ask_full_disk_access: true,
             queue_mode: dirfleet_core::app::QueueMode::default(),
             verify_copies: false,
+            browse_archives: true,
+            folder_sizes: false,
             plugins: crate::plugins::host::SettingsMap::new(),
             category: SettingsCategory::General,
             keyboard: crate::app::keyboard_ui::KeyboardCore::default(),
@@ -720,14 +726,31 @@ impl ApplicationSettings {
                 },
             );
         });
+        ui::settings_group(ui, "Archives and folders", |group| {
+            let title = "Open archives as folders";
+            group.row(title, Some("Zip, 7z, rar, tar and the like"), |ui| {
+                ui::toggle_switch(ui, &mut self.browse_archives, title);
+            });
+            let title = "Show folder sizes";
+            group.row(
+                title,
+                Some("Adds up the folders in view: every one is read to its last file"),
+                |ui| {
+                    ui::toggle_switch(ui, &mut self.folder_sizes, title);
+                },
+            );
+        });
     }
 
-    /// The core's settings with egui's choices for what the core does:
-    /// how file operations take turns and whether copies are checked.
+    /// The core's settings with egui's choices for what the core does: how
+    /// file operations take turns, whether copies are checked, archives
+    /// browsed and folders added up.
     pub fn for_core(&self, core: &dirfleet_core::app::Settings) -> dirfleet_core::app::Settings {
         dirfleet_core::app::Settings {
             queue_mode: self.queue_mode,
             verify_copies: self.verify_copies,
+            browse_archives: self.browse_archives,
+            folder_sizes: self.folder_sizes,
             ..core.clone()
         }
     }
@@ -831,6 +854,8 @@ impl ApplicationSettings {
                 self.track_open_history = defaults.track_open_history;
                 self.queue_mode = defaults.queue_mode;
                 self.verify_copies = defaults.verify_copies;
+                self.browse_archives = defaults.browse_archives;
+                self.folder_sizes = defaults.folder_sizes;
                 ui.data_set_persisted(DirectoryViewSettings::default());
                 ui.data_set_persisted(DirectoryShowHidden::default());
                 ActionToPerform::ViewSettingsChanged(crate::app::DataSource::Settings).schedule();

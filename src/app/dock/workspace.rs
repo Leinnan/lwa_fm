@@ -195,6 +195,8 @@ pub struct CoreRow {
     pub duration: String,
     /// The colours of the entry's tags, in the tags' order.
     pub tags: Vec<dirfleet_core::app::TagColor>,
+    /// A folder's size, added up by the core, or "".
+    pub size: String,
 }
 
 /// A listing the core read for a tab egui shows.
@@ -519,6 +521,7 @@ impl Workspace {
             .collect();
         let at = |column: Column| shown.iter().position(|&c| c == column);
         let (dimensions, duration) = (at(Column::Dimensions), at(Column::Duration));
+        let size = at(Column::Size);
         let mut cells = std::collections::HashMap::new();
         let mut groupings = Vec::new();
         for tab in view
@@ -545,6 +548,11 @@ impl Workspace {
                             dimensions: cell(row, dimensions),
                             duration: cell(row, duration),
                             tags: row.tags.clone(),
+                            size: if row.is_dir {
+                                cell(row, size)
+                            } else {
+                                String::new()
+                            },
                         },
                     ))
                 })
@@ -581,7 +589,7 @@ impl Workspace {
     /// only the core's rows fill: a content search's matches, dimensions or
     /// durations. Otherwise nothing is said, so the core makes no
     /// thumbnails egui makes too.
-    pub fn sync_core_rows(&mut self, columns: &ListColumns) {
+    pub fn sync_core_rows(&mut self, columns: &ListColumns, folder_sizes: bool) {
         for column in [Column::Dimensions, Column::Duration] {
             let in_core = self
                 .core
@@ -595,8 +603,11 @@ impl Workspace {
         }
         // Tag dots come from the core's rows too, while anything is tagged.
         let tagged = self.core.view().tags.iter().any(|tag| tag.count > 0);
-        let media =
-            tagged || columns.is_shown(Column::Dimensions) || columns.is_shown(Column::Duration);
+        // So do folder sizes, while the core adds them up.
+        let media = tagged
+            || (folder_sizes && columns.is_shown(Column::Size))
+            || columns.is_shown(Column::Dimensions)
+            || columns.is_shown(Column::Duration);
         let mut wanted = Vec::new();
         for (id, cells) in &self.core_cells {
             if !(media || cells.show_match) {
@@ -1764,7 +1775,7 @@ mod tests {
         // Dimensions, once the column is shown.
         let mut columns = ListColumns::default();
         columns.toggle(Column::Dimensions);
-        workspace.sync_core_rows(&columns);
+        workspace.sync_core_rows(&columns, false);
         let dot = entry_of(&shared, "dot.png");
         wait(&mut workspace, "measured", &|workspace| {
             workspace
@@ -1795,7 +1806,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "nothing matched");
         };
         show(&mut workspace, &shared);
-        workspace.sync_core_rows(&columns);
+        workspace.sync_core_rows(&columns, false);
         let hay = entry_of(&shared, "hay.txt");
         wait(&mut workspace, "matched", &|workspace| {
             workspace.core_cells.get(&id).is_some_and(|cells| {
@@ -1855,6 +1866,53 @@ mod tests {
         found(&mut workspace, &["keep.txt", "noise.log"]);
         workspace.set_core_search(id, Some(search(true)));
         found(&mut workspace, &["keep.txt"]);
+        let _ = std::fs::remove_dir_all(&folder);
+        drain();
+    }
+
+    #[test]
+    fn folders_in_view_get_the_size_the_core_adds_up() {
+        let _guard = lock();
+        let folder = std::env::temp_dir()
+            .canonicalize()
+            .expect("temp dir")
+            .join(format!("dirfleet_core_sizes_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("sub")).expect("creates");
+        std::fs::write(folder.join("sub/data.bin"), vec![7_u8; 4096]).expect("writes");
+        let mut workspace = Workspace::from_tabs(vec![tab(&folder.to_string_lossy())]);
+        let id = workspace.get_current_index().expect("a tab");
+        let settings = dirfleet_core::app::Settings {
+            folder_sizes: true,
+            ..workspace.core_view().settings.clone()
+        };
+        workspace.send_to_core(Event::ChangeSettings { settings });
+        let shared = listed(&mut workspace, id);
+        let data = workspace.get_tab_by_id(id).expect("tab");
+        data.set_listing(
+            Arc::clone(&shared.listing),
+            shared.order.to_vec(),
+            shared.order.to_vec(),
+        );
+        data.view.row_pitch = 20.0;
+        data.view.viewport_height = 200.0;
+        workspace.sync_core_rows(&ListColumns::default(), true);
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            workspace.begin_frame(&ctx);
+            let size = workspace
+                .core_cells
+                .get(&id)
+                .and_then(|cells| cells.rows.get(&0))
+                .map(|row| row.size.clone())
+                .unwrap_or_default();
+            if size.contains("KB") || size.contains("kB") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "no size: {size:?}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let _ = std::fs::remove_dir_all(&folder);
         drain();
     }

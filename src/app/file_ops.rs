@@ -1819,10 +1819,14 @@ mod tests {
         let ctx = Context::default();
         app.settings.queue_mode = dirfleet_core::app::QueueMode::OneAtATime;
         app.settings.verify_copies = true;
+        app.settings.browse_archives = false;
+        app.settings.folder_sizes = true;
         app.drain_command_queue(&ctx);
         let core = &app.tabs.core_view().settings;
         assert_eq!(core.queue_mode, dirfleet_core::app::QueueMode::OneAtATime);
         assert!(core.verify_copies);
+        assert!(!core.browse_archives);
+        assert!(core.folder_sizes);
         while COMMANDS_QUEUE.pop().is_some() {}
     }
 }
