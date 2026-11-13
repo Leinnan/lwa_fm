@@ -73,7 +73,8 @@ pub use archives::{
     SetArchivePassword, Unreadable, is_archive_name,
 };
 pub use batch::{
-    BATCH_PREVIEW, BatchCase, BatchFields, BatchItem, BatchRenameView, BatchScope, LocalOffsets,
+    BATCH_PREVIEW, BatchCase, BatchFields, BatchItem, BatchRenameView, BatchScope, BatchSource,
+    BatchSources, LocalOffsets,
 };
 pub use checksums::{
     Algorithm, ChecksumRow, ChecksumVerdict, ChecksumsView, HashFile, HashUpdate, ReadSidecar,
@@ -1479,6 +1480,14 @@ pub enum Event {
     #[serde(skip)]
     #[facet(skip)]
     UseOtherShortcuts,
+    /// Open batch rename for these items, which the shell names itself
+    /// (the egui app, whose tab may show what the core's doesn't).
+    #[serde(skip)]
+    #[facet(skip)]
+    StartBatchRenameOf {
+        tab: u32,
+        sources: BatchSources,
+    },
 }
 
 impl Event {
@@ -1785,6 +1794,7 @@ impl Event {
                 | Self::PasteInto { .. }
                 | Self::PastedInto { .. }
                 | Self::StartBatchRename { .. }
+                | Self::StartBatchRenameOf { .. }
                 | Self::SetBatchRename { .. }
                 | Self::ApplyBatchRename { .. }
                 | Self::CancelBatchRename { .. }

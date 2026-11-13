@@ -958,6 +958,7 @@ impl DirFleet {
         if matches!(
             event,
             Event::StartBatchRename { .. }
+                | Event::StartBatchRenameOf { .. }
                 | Event::SetBatchRename { .. }
                 | Event::ApplyBatchRename { .. }
                 | Event::CancelBatchRename { .. }

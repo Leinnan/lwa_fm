@@ -13053,3 +13053,53 @@ fn a_shell_can_take_the_other_systems_shortcuts_on_a_mac_too() {
         "the default given again is no customization"
     );
 }
+
+#[test]
+fn a_rust_shell_starts_batch_rename_of_the_items_it_names() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    let source = |path: &str| BatchSource {
+        path: PathBuf::from(path),
+        folder: false,
+        modified: 0,
+        created: 0,
+    };
+    let start = |model: &mut Model, items: Vec<BatchSource>| {
+        let _ = app.update(
+            Event::StartBatchRenameOf {
+                tab,
+                sources: BatchSources {
+                    items,
+                    taken: vec![PathBuf::from("/deep/a/x2.txt")],
+                },
+            },
+            model,
+        );
+    };
+    start(&mut model, vec![source("/deep/a/x.txt")]);
+    assert!(
+        shown(&app, &model).batch_rename.is_none(),
+        "one item: no batch"
+    );
+
+    // From two folders, as a search through subfolders finds them.
+    start(
+        &mut model,
+        vec![source("/deep/a/x.txt"), source("/deep/b/y.txt")],
+    );
+    assert_eq!(batch(&app, &model).total, 2);
+    let _ = app.update(
+        Event::SetBatchRename {
+            tab,
+            fields: BatchFields {
+                template: "{name}2{ext}".into(),
+                ..BatchFields::default()
+            },
+        },
+        &mut model,
+    );
+    let view = batch(&app, &model);
+    assert_eq!(view.changes, 2);
+    assert_eq!(view.problems, 1, "x2.txt is taken in its folder");
+}
