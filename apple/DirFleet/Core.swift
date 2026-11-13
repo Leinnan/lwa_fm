@@ -303,6 +303,20 @@ final class Core {
     @ObservationIgnored private let handler: EffectHandler
     @ObservationIgnored private let core: CoreFfi
     @ObservationIgnored private let picker: FolderPicker
+    /// Asks whether dropped items are moved (true) or copied (false); nil
+    /// drops nothing. Tests answer it themselves.
+    @ObservationIgnored var askMoveOrCopy: @MainActor (_ count: Int) -> Bool? = { count in
+        let alert = NSAlert()
+        alert.messageText = "Move or copy \(count == 1 ? "this item" : "these \(count) items")?"
+        alert.addButton(withTitle: "Move")
+        alert.addButton(withTitle: "Copy")
+        alert.addButton(withTitle: "Cancel")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return true
+        case .alertSecondButtonReturn: return false
+        default: return nil
+        }
+    }
     /// Windows waiting for the core to name them, oldest first.
     @ObservationIgnored private var adopters: [(UInt32) -> Void] = []
     /// Shows a window for a core window; set by the scene.
@@ -506,17 +520,9 @@ final class Core {
         var move = keys.contains(.command)
         let isApp = target?.hasSuffix(".app") ?? false
         if view.settings.confirmDrop && !copy && !move && !isApp {
-            let alert = NSAlert()
-            let items = paths.count == 1 ? "this item" : "these \(paths.count) items"
-            alert.messageText = "Move or copy \(items)?"
-            alert.addButton(withTitle: "Move")
-            alert.addButton(withTitle: "Copy")
-            alert.addButton(withTitle: "Cancel")
-            switch alert.runModal() {
-            case .alertFirstButtonReturn: move = true
-            case .alertSecondButtonReturn: copy = true
-            default: return false
-            }
+            guard let moving = askMoveOrCopy(paths.count) else { return false }
+            move = moving
+            copy = !moving
         }
         update(.dropItems(tab: tab, paths: paths, target: target, copy: copy, forceMove: move))
         return true
@@ -578,6 +584,29 @@ final class Core {
     }
 
     /// Asks for a name and saves the tab's search under it.
+    /// A line of text from the user, or nil when they cancel.
+    func ask(_ message: String, detail: String, button: String, text: String = "") -> String? {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.informativeText = detail
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = text
+        alert.accessoryView = field
+        alert.addButton(withTitle: button)
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        return field.stringValue.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Adds `term` (`ext:jpg`, `-draft`, `in:/path`) to the tab's search, as
+    /// if typed after what is there and committed with Return.
+    func addSearchTerm(tab id: UInt32, _ term: String) {
+        let typed = tab(id)?.search?.text.trimmingCharacters(in: .whitespaces) ?? ""
+        update(.setSearchText(tab: id, text: typed.isEmpty ? term : typed + " " + term))
+        update(.commitSearchText(tab: id))
+    }
+
     func saveSearch(tab id: UInt32) {
         guard let search = tab(id)?.search else { return }
         let alert = NSAlert()

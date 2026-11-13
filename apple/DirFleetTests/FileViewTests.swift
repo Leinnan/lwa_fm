@@ -147,6 +147,47 @@ final class FileViewTests: XCTestCase {
         XCTAssertEqual(drawnSelected(grid), [40], "the last tile was scrolled into sight")
     }
 
+    /// Grouped, each group starts a line with its heading in the first
+    /// cell; a press on the heading selects the group, and Up and Down keep
+    /// the column, stepping past headings.
+    func testTheGridDrawsGroupHeadingsAndStepsPastThem() async throws {
+        let (core, tab) = try await open(40, display: .icons)
+        core.update(.setGroupBy(tab: tab, group: .kind))
+        try await waitFor("two groups") { core.tab(tab)?.groups.count == 2 }
+        let grid = try grid()
+        try await waitFor("the grouped placement") { grid.placement.sections.count == 2 }
+        let groups = try XCTUnwrap(core.tab(tab)?.groups)
+        let placement = grid.placement
+        let columns = placement.columns
+        XCTAssertGreaterThan(columns, 2)
+        let second = groups[1]
+        // The second group's first entry sits beside its heading, on a line
+        // below the first group's last.
+        XCTAssertEqual(placement.position(of: second.firstRow).column, 1)
+        XCTAssertEqual(placement.position(of: second.firstRow).line, placement.position(of: second.firstRow - 1).line + 1)
+        let heading = placement.headingFrame(of: 1)
+        grid.mouseDown(with: try mouse(.leftMouseDown, at: NSPoint(x: heading.midX, y: heading.midY), in: grid))
+        try await waitFor("the group selected") { core.tab(tab)?.selectedCount == second.count }
+        XCTAssertEqual(selectedRows(core, tab).first, second.firstRow)
+
+        // Up from the second group's first entry goes to the line above, in
+        // the first group, past the heading's cell; Down comes back.
+        try click(second.firstRow, in: grid)
+        grid.keyDown(with: try key(126))
+        let (line, column) = placement.position(of: second.firstRow)
+        let above = try XCTUnwrap(placement.entry(line: line - 1, column: column))
+        XCTAssertLessThan(above, second.firstRow)
+        XCTAssertEqual(selectedRows(core, tab), [above])
+        grid.keyDown(with: try key(125))
+        XCTAssertEqual(selectedRows(core, tab), [second.firstRow])
+
+        // In the bigger group, Down keeps the column.
+        let big = try XCTUnwrap(groups.max { $0.count < $1.count })
+        try click(big.firstRow + 1, in: grid)
+        grid.keyDown(with: try key(125))
+        XCTAssertEqual(selectedRows(core, tab), [big.firstRow + 1 + columns])
+    }
+
     /// A right-click on a tile outside the selection selects it, and the
     /// menu is that row's; empty space has the folder's menu.
     func testTheGridBuildsItsMenusWhenTheyOpen() async throws {
@@ -246,6 +287,45 @@ final class FileViewTests: XCTestCase {
         table.selectAll(nil)
         XCTAssertEqual(core.tab(tab)?.selectedCount, 41)
         XCTAssertEqual(table.selectedRowIndexes, IndexSet(integersIn: 0..<41))
+    }
+
+    /// Grouped, each group's heading is a line of its own before its rows:
+    /// selections go between rows and lines, and a press on a heading
+    /// selects its group.
+    func testTheListDrawsGroupHeadingsOnLinesOfTheirOwn() async throws {
+        let (core, tab) = try await open(40, display: .list)
+        core.update(.setGroupBy(tab: tab, group: .kind))
+        try await waitFor("two groups") { core.tab(tab)?.groups.count == 2 }
+        let table = try table()
+        try await waitFor("the headings' lines") { table.numberOfRows == 43 }
+        let groups = try XCTUnwrap(core.tab(tab)?.groups)
+        let secondHeading = Int(groups[1].firstRow) + 1
+        XCTAssertNotNil(table.delegate?.tableView?(table, isGroupRow: 0))
+        XCTAssertEqual(table.delegate?.tableView?(table, isGroupRow: 0), true)
+        XCTAssertEqual(table.delegate?.tableView?(table, isGroupRow: secondHeading), true)
+        XCTAssertEqual(table.delegate?.tableView?(table, isGroupRow: 1), false)
+
+        core.click(tab: tab, row: groups[1].firstRow, command: false, shift: false)
+        XCTAssertEqual(table.selectedRowIndexes, IndexSet(integer: secondHeading + 1))
+        table.selectRowIndexes(IndexSet([1, secondHeading + 1, secondHeading + 2]), byExtendingSelection: false)
+        XCTAssertEqual(selectedRows(core, tab), [0, groups[1].firstRow, groups[1].firstRow + 1])
+
+        table.scrollRowToVisible(secondHeading)
+        let rect = table.rect(ofRow: secondHeading)
+        table.mouseDown(with: try mouse(.leftMouseDown, at: NSPoint(x: rect.midX, y: rect.midY), in: table))
+        try await waitFor("the group selected") { core.tab(tab)?.selectedCount == groups[1].count }
+        XCTAssertEqual(selectedRows(core, tab).first, groups[1].firstRow)
+    }
+
+    /// A row drags out as its file, as Finder and other apps take files.
+    func testARowDragsOutAsItsFile() async throws {
+        let (core, tab) = try await open(3, display: .list)
+        let table = try table()
+        let row = try XCTUnwrap(core.tab(tab)?.rows.first { $0.name == "file 0002.txt" }?.index)
+        let writer = table.dataSource?.tableView?(table, pasteboardWriterForRow: Int(row))
+        let url = try XCTUnwrap(writer as? NSURL)
+        XCTAssertEqual(url.lastPathComponent, "file 0002.txt")
+        XCTAssertTrue(url.isFileURL)
     }
 
     /// Clicking a header sorts in the core, and the header shows the

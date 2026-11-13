@@ -210,7 +210,9 @@ apple-run: apple-build
 [group('native')]
 [macos]
 apple-test: apple-generate
-    cd {{apple_dir}} && {{apple_xcodebuild}} test -only-testing:DirFleetTests
+    # A small SFTP server for the server tests (skipped without it).
+    cargo build -p dirfleet_remote --example sftp_server
+    cd {{apple_dir}} && TEST_RUNNER_DIRFLEET_SFTP_SERVER="{{justfile_directory()}}/target/debug/examples/sftp_server" {{apple_xcodebuild}} test -only-testing:DirFleetTests
 
 # Measure the native macOS shell on a folder shaped like a busy Desktop and on 10k and 100k files (Release); PERF lines show the numbers
 [group('native')]

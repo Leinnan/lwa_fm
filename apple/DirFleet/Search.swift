@@ -158,6 +158,29 @@ struct SearchOptions: View {
                     }
                 }
             }
+            Divider()
+            Button("Extension…") {
+                if let text = core.ask("Filter by Extension", detail: "Extensions, separated by commas: jpg, png", button: "Add") {
+                    let extensions = text.split(whereSeparator: { $0 == "," || $0 == " " })
+                        .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
+                        .filter { !$0.isEmpty }
+                    if !extensions.isEmpty { core.addSearchTerm(tab: tab.id, "ext:" + extensions.joined(separator: ",")) }
+                }
+            }
+            Button("Exclude a Word…") {
+                if let word = core.ask("Exclude a Word", detail: "Names with this word are left out.", button: "Exclude"),
+                   !word.isEmpty {
+                    core.addSearchTerm(tab: tab.id, "-" + quoted(word))
+                }
+            }
+            Button("Also Search a Folder…") {
+                Task {
+                    if let folder = await OpenPanelPicker().pick(title: "Also search") {
+                        core.addSearchTerm(tab: tab.id, "in:" + quoted(folder))
+                    }
+                }
+            }
+            .help("Search another folder together with this one")
         } label: {
             Label("Search options", systemImage: "line.3.horizontal.decrease.circle")
         }
@@ -195,4 +218,9 @@ struct SearchHelp: View {
             .padding()
         }
     }
+}
+
+/// A search term's value, in quotes when it has spaces.
+func quoted(_ value: String) -> String {
+    value.contains(" ") ? "\"\(value)\"" : value
 }

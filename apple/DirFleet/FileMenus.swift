@@ -72,6 +72,19 @@ enum FileMenus {
         if caps.writable, caps.realPaths, count > 0 {
             entries.append(.item("Compress…") { core.update(.startCompress(tab: id)) })
         }
+        let folders = tab.rows.filter { $0.selected && $0.isDir }
+        if caps.realPaths, !folders.isEmpty {
+            entries.append(.item("Find Duplicates in Selected Folders") {
+                core.update(.findDuplicates(tab: id, selected: true))
+            })
+        }
+        if count == 1, let folder = folders.first, caps.realPaths {
+            let path = tab.path(of: folder)
+            let favorite = core.view.favorites.contains(path)
+            entries.append(.item(favorite ? "Remove from Favorites" : "Add to Favorites") {
+                core.update(favorite ? .removeFavorite(path: path) : .addFavorite(path: path))
+            })
+        }
         if count == 1, let video = tab.rows.first(where: \.selected), video.thumbnailChoice != .none {
             entries.append(.item("Select Thumbnail…") { core.update(.selectThumbnail(tab: id, row: video.index)) })
             if video.thumbnailChoice == .chosen {

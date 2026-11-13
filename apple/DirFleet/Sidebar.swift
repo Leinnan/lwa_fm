@@ -291,6 +291,19 @@ struct SavedSearchEditor: View {
                 }
             }
             Toggle("Search the favorites, not the open folder", isOn: $favorites)
+            LabeledContent("Also search") {
+                Button("Add Folder…") {
+                    Task {
+                        if let folder = await OpenPanelPicker().pick(title: "Also search") {
+                            text = (text.trimmingCharacters(in: .whitespaces) + " in:" + quoted(folder))
+                                .trimmingCharacters(in: .whitespaces)
+                        }
+                    }
+                }
+            }
+            if !saved.summary.isEmpty {
+                Text(saved.summary).font(.caption).foregroundStyle(.secondary)
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { core.editingSavedSearch = nil }

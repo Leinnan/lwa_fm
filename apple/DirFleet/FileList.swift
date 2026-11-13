@@ -16,6 +16,8 @@ final class FileList: NSObject, FileSurface, NSTableViewDataSource, NSTableViewD
     private var kinds: [String: Column] = [:]
     private var cellIndex: [String: Int] = [:]
     private var sorts: [String: Sort] = [:]
+    /// The table's lines: the rows, and a heading before each group's.
+    private var lines = GroupLines(groups: [], total: 0)
     /// The table is being changed to show the core's view, not by the
     /// user: nothing is sent back.
     private var programmatic = false
@@ -83,16 +85,19 @@ final class FileList: NSObject, FileSurface, NSTableViewDataSource, NSTableViewD
         if columnsChanged || old?.view.sort != new.view.sort || old?.view.invert != new.view.invert {
             syncSort(new)
         }
-        if columnsChanged || old == nil || old?.id != new.id || old?.path != new.path {
+        let newLines = GroupLines(groups: new.groups, total: new.totalRows)
+        let regrouped = newLines.headed != lines.headed || (newLines.headed && newLines != lines)
+        lines = newLines
+        if columnsChanged || regrouped || old == nil || old?.id != new.id || old?.path != new.path {
             table.reloadData()
         } else if let old {
-            if Int(new.totalRows) != table.numberOfRows {
+            if lines.lineCount != table.numberOfRows {
                 table.noteNumberOfRowsChanged()
             }
             // Only the rows drawn, and of those only the ones that differ.
             let renamed = old.renaming?.row != new.renaming?.row
-            table.enumerateAvailableRowViews { view, row in
-                let index = UInt32(row)
+            table.enumerateAvailableRowViews { view, line in
+                guard let index = self.lines.row(at: line) else { return }
                 let shown = new.row(at: index)
                 if !renamed, shown == old.row(at: index) { return }
                 for column in 0..<view.numberOfColumns {
@@ -200,10 +205,11 @@ final class FileList: NSObject, FileSurface, NSTableViewDataSource, NSTableViewD
 
     /// Selects the core's selection, which comes as ranges.
     private func syncSelection(_ tab: TabViewModel) {
-        var rows = IndexSet()
+        var selected = IndexSet()
         for range in tab.selection where range.start < range.end {
-            rows.insert(integersIn: Int(range.start)..<Int(range.end))
+            selected.insert(integersIn: Int(range.start)..<Int(range.end))
         }
+        let rows = lines.lines(of: selected)
         if rows != table.selectedRowIndexes {
             table.selectRowIndexes(rows, byExtendingSelection: false)
         }
@@ -211,13 +217,15 @@ final class FileList: NSObject, FileSurface, NSTableViewDataSource, NSTableViewD
 
     private func reportViewport() {
         guard tab != nil, table.numberOfRows > 0 else { return }
-        let rows = table.rows(in: table.visibleRect)
-        guard rows.length > 0 else { return }
-        owner.rowsInSight(first: UInt32(rows.location), count: UInt32(rows.length))
+        let shown = table.rows(in: table.visibleRect)
+        guard shown.length > 0 else { return }
+        let rows = lines.rows(of: IndexSet(integersIn: shown.location ..< shown.location + shown.length))
+        guard let first = rows.first, let last = rows.last else { return }
+        owner.rowsInSight(first: UInt32(first), count: UInt32(last - first + 1))
     }
 
     func nameFrame(of row: UInt32) -> NSRect? {
-        let index = Int(row)
+        let index = lines.line(of: row)
         guard index < table.numberOfRows, table.numberOfColumns > 0,
               table.rows(in: table.visibleRect).contains(index) else { return nil }
         var frame = table.frameOfCell(atColumn: 0, row: index)
@@ -226,24 +234,47 @@ final class FileList: NSObject, FileSurface, NSTableViewDataSource, NSTableViewD
         return frame.insetBy(dx: 0, dy: 1)
     }
 
-    func scroll(toTop row: UInt32) {
-        guard Int(row) < table.numberOfRows else { return }
+    func scroll(toTop entry: UInt32) {
+        // A group's first row shows its heading above it.
+        let line = lines.line(of: entry)
+        let row = lines.heading(at: line - 1) != nil ? line - 1 : line
+        guard row < table.numberOfRows else { return }
         let clip = scrollView.contentView
         let top = scrollView.contentInsets.top
         let bottom = max(-top, table.frame.height - clip.bounds.height + scrollView.contentInsets.bottom)
-        let y = min(table.rect(ofRow: Int(row)).minY - top, bottom)
+        let y = min(table.rect(ofRow: row).minY - top, bottom)
         clip.scroll(to: NSPoint(x: clip.bounds.minX, y: y))
         scrollView.reflectScrolledClipView(clip)
     }
 
     // MARK: Rows and cells
 
+    fileprivate var shownTab: UInt32? { tab?.id }
+
     func numberOfRows(in _: NSTableView) -> Int {
-        Int(tab?.totalRows ?? 0)
+        lines.lineCount
+    }
+
+    /// Headings are group rows: across every column, kept at the top while
+    /// their group scrolls, and not selected.
+    func tableView(_: NSTableView, isGroupRow row: Int) -> Bool {
+        lines.heading(at: row) != nil
+    }
+
+    func tableView(_: NSTableView, shouldSelectRow row: Int) -> Bool {
+        lines.heading(at: row) == nil
     }
 
     func tableView(_ tableView: NSTableView, viewFor column: NSTableColumn?, row: Int) -> NSView? {
-        guard let tab, let column else { return nil }
+        guard let tab else { return nil }
+        if let group = lines.heading(at: row) {
+            guard column == nil, group < tab.groups.count else { return nil }
+            let id = NSUserInterfaceItemIdentifier("heading")
+            let cell = tableView.makeView(withIdentifier: id, owner: nil) as? HeadingCell ?? HeadingCell(identifier: id)
+            cell.show(tab.groups[group])
+            return cell
+        }
+        guard let column, let entry = lines.row(at: row) else { return nil }
         let id = column.identifier
         let cell: NSView
         if let reused = tableView.makeView(withIdentifier: id, owner: nil) {
@@ -253,8 +284,18 @@ final class FileList: NSObject, FileSurface, NSTableViewDataSource, NSTableViewD
         } else {
             cell = TextCell(identifier: id, column: kinds[id.rawValue] ?? .kind)
         }
-        fill(cell, row: tab.row(at: UInt32(row)), in: tab)
+        fill(cell, row: tab.row(at: entry), in: tab)
         return cell
+    }
+
+    /// The core's row on the table's line `line`; nil for a heading.
+    fileprivate func entry(atLine line: Int) -> UInt32? {
+        line >= 0 ? lines.row(at: line) : nil
+    }
+
+    /// The group whose heading is on `line`.
+    fileprivate func group(atLine line: Int) -> Int? {
+        lines.heading(at: line)
     }
 
     private func fill(_ cell: NSView?, row: RowView?, in tab: TabViewModel) {
@@ -279,7 +320,7 @@ final class FileList: NSObject, FileSurface, NSTableViewDataSource, NSTableViewD
 
     func tableViewSelectionDidChange(_: Notification) {
         guard !programmatic, let tab else { return }
-        owner.core.update(.setSelection(tab: tab.id, rows: table.selectedRowIndexes.map { UInt32($0) }))
+        owner.core.update(.setSelection(tab: tab.id, rows: lines.rows(of: table.selectedRowIndexes).map { UInt32($0) }))
         // Now, so the core's selection and the table's never differ when a
         // later view comes.
         owner.core.refreshNow()
@@ -309,9 +350,8 @@ final class FileList: NSObject, FileSurface, NSTableViewDataSource, NSTableViewD
     }
 
     @objc private func doubleClicked() {
-        let row = table.clickedRow
-        guard row >= 0 else { return }
-        owner.open(row: UInt32(row), command: NSEvent.modifierFlags.contains(.command))
+        guard let row = entry(atLine: table.clickedRow) else { return }
+        owner.open(row: row, command: NSEvent.modifierFlags.contains(.command))
     }
 
     /// The rows' menu and the header's are built when they open.
@@ -327,8 +367,7 @@ final class FileList: NSObject, FileSurface, NSTableViewDataSource, NSTableViewD
             }
             return
         }
-        let row = table.clickedRow
-        guard let built = owner.menu(forRow: row >= 0 ? UInt32(row) : nil) else { return }
+        guard let built = owner.menu(forRow: entry(atLine: table.clickedRow)) else { return }
         for item in built.items {
             built.removeItem(item)
             menu.addItem(item)
@@ -344,17 +383,17 @@ final class FileList: NSObject, FileSurface, NSTableViewDataSource, NSTableViewD
     // MARK: Drag and drop
 
     func tableView(_: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
-        owner.dragItem(row: UInt32(row))
+        entry(atLine: row).flatMap { owner.dragItem(row: $0) }
     }
 
     func tableView(
         _ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int,
         proposedDropOperation operation: NSTableView.DropOperation
     ) -> NSDragOperation {
-        let over: UInt32? = operation == .on && row >= 0 && row < tableView.numberOfRows ? UInt32(row) : nil
+        let over: UInt32? = operation == .on ? entry(atLine: row) : nil
         let target = owner.dropTarget(info, row: over)
         // Onto a folder's row, or into the folder shown: never between rows.
-        tableView.setDropRow(target.row.map { Int($0) } ?? -1, dropOperation: .on)
+        tableView.setDropRow(target.row.map { lines.line(of: $0) } ?? -1, dropOperation: .on)
         owner.showFolderDrop(target.row == nil && !target.operation.isEmpty)
         return target.operation
     }
@@ -364,7 +403,7 @@ final class FileList: NSObject, FileSurface, NSTableViewDataSource, NSTableViewD
         dropOperation operation: NSTableView.DropOperation
     ) -> Bool {
         owner.showFolderDrop(false)
-        let over: UInt32? = operation == .on && row >= 0 && row < tableView.numberOfRows ? UInt32(row) : nil
+        let over: UInt32? = operation == .on ? entry(atLine: row) : nil
         return owner.drop(info, row: over)
     }
 }
@@ -381,6 +420,14 @@ final class FileTableView: NSTableView {
 
     override func mouseDown(with event: NSEvent) {
         list?.owner.activate()
+        // A plain press on a group's heading selects the group.
+        let line = row(at: convert(event.locationInWindow, from: nil))
+        if let list, let group = list.group(atLine: line), !event.modifierFlags.contains(.control),
+           let tab = list.shownTab {
+            list.owner.core.update(.selectGroup(tab: tab, group: UInt32(group)))
+            list.owner.core.refreshNow()
+            return
+        }
         super.mouseDown(with: event)
     }
 
@@ -584,4 +631,42 @@ func highlighted(_ name: String, _ ranges: [NameRange], font: NSFont, attributes
         )
     }
     return text
+}
+
+/// A group's heading: its name and how many items it has.
+private final class HeadingCell: NSTableCellView {
+    private let label = NSTextField(labelWithString: "")
+    private let count = NSTextField(labelWithString: "")
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        label.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
+        count.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+        count.textColor = .secondaryLabelColor
+        for field in [label, count] {
+            field.lineBreakMode = .byTruncatingTail
+            addSubview(field)
+        }
+        textField = label
+    }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) { fatalError("made in code") }
+
+    func show(_ group: GroupView) {
+        label.stringValue = group.label
+        count.stringValue = group.count == 1 ? "1 item" : "\(group.count) items"
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        label.sizeToFit()
+        count.sizeToFit()
+        let y = { (field: NSTextField) in ((self.bounds.height - field.frame.height) / 2).rounded() }
+        label.frame.origin = NSPoint(x: 8, y: y(label))
+        label.frame.size.width = min(label.frame.width, max(0, bounds.width - count.frame.width - 24))
+        count.frame.origin = NSPoint(x: label.frame.maxX + 8, y: y(count))
+    }
 }
