@@ -232,6 +232,8 @@ pub struct Workspace {
     /// agreed, as sorted indices into the listing they share. They differ
     /// where egui's search hides some of the core's selection.
     selections: std::collections::HashMap<TabId, (Vec<u32>, Vec<u32>)>,
+    /// The core's requests for a folder, waiting for the system's panel.
+    folder_picks: Vec<crux_core::Request<dirfleet_core::app::PickFolder>>,
     /// What the core's rows add to each shown tab's entries.
     pub core_cells: std::collections::HashMap<TabId, CoreCells>,
     /// The rows last said to be in view of each tab, `(first, count)`.
@@ -274,6 +276,7 @@ impl Workspace {
             selections: std::collections::HashMap::new(),
             core_searches: std::collections::HashMap::new(),
             core_cells: std::collections::HashMap::new(),
+            folder_picks: Vec::new(),
             viewports: std::collections::HashMap::new(),
             follows: Vec::new(),
             current: WindowId::MAIN,
@@ -291,19 +294,44 @@ impl Workspace {
     /// the window the core opened for it, if any.
     fn send(&mut self, event: Event) -> Option<WindowId> {
         self.core.send(event);
-        let opened = self
-            .core
-            .take_shell_effects()
-            .into_iter()
-            .find_map(|effect| match effect {
-                Effect::OpenWindow(request) => {
-                    NonZeroU32::new(request.operation.window).map(WindowId::new)
-                }
-                // The shell's own requests come with the features that make them.
-                _ => None,
-            });
+        let opened = self.take_shell_effects();
         self.sync();
         opened
+    }
+
+    /// Takes what the core asks of the shell: a window it opened (returned)
+    /// and folders to pick (kept for [`Self::answer_folder_picks`]).
+    fn take_shell_effects(&mut self) -> Option<WindowId> {
+        let mut opened = None;
+        for effect in self.core.take_shell_effects() {
+            match effect {
+                Effect::OpenWindow(request) => {
+                    opened = NonZeroU32::new(request.operation.window).map(WindowId::new);
+                }
+                Effect::PickFolder(request) => self.folder_picks.push(request),
+                // The shell's other requests come with the features that make them.
+                _ => {}
+            }
+        }
+        opened
+    }
+
+    /// Answers the core's requests for a folder with what `pick` chose (the
+    /// system's folder panel in the app), given the panel's title.
+    pub fn answer_folder_picks(&mut self, mut pick: impl FnMut(&str) -> Option<PathBuf>) {
+        for mut request in std::mem::take(&mut self.folder_picks) {
+            let output = pick(&request.operation.title).map_or(
+                dirfleet_core::app::PickFolderOutput::Cancelled,
+                |path| {
+                    dirfleet_core::app::PickFolderOutput::Picked(
+                        path.to_string_lossy().into_owned(),
+                    )
+                },
+            );
+            self.core.answer_folder(&mut request, output);
+            drop(self.core.take_shell_effects());
+            self.sync();
+        }
     }
 
     const fn view(&self) -> &ViewModel {
@@ -314,7 +342,7 @@ impl Workspace {
     /// did since the last one.
     pub fn begin_frame(&mut self, ctx: &egui::Context) {
         if self.core.begin_frame(ctx) {
-            drop(self.core.take_shell_effects());
+            self.take_shell_effects();
             self.sync();
         }
     }
@@ -1914,6 +1942,37 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let _ = std::fs::remove_dir_all(&folder);
+        drain();
+    }
+
+    #[test]
+    fn open_folder_asks_for_a_folder_and_the_tab_goes_there() {
+        let _guard = lock();
+        let here = std::env::current_dir().expect("cwd");
+        let mut workspace = Workspace::from_tabs(vec![tab(&here.join("src").to_string_lossy())]);
+        let id = workspace.get_current_index().expect("a tab");
+        // As the toolbar's Open folder… does.
+        workspace.send_to_core(Event::OpenFolder { tab: id.number() });
+        let mut asked = Vec::new();
+        let picked = here.join("src/app");
+        workspace.answer_folder_picks(|title| {
+            asked.push(title.to_owned());
+            Some(picked.clone())
+        });
+        assert_eq!(
+            asked,
+            ["Open folder"],
+            "the system's panel, titled by the core"
+        );
+        assert_eq!(
+            workspace.take_follows(),
+            vec![(id, CurrentPath::One(picked))],
+            "the tab follows where the core went"
+        );
+        // Given up: nothing moves.
+        workspace.send_to_core(Event::OpenFolder { tab: id.number() });
+        workspace.answer_folder_picks(|_| None);
+        assert_eq!(workspace.take_follows(), Vec::new());
         drain();
     }
 

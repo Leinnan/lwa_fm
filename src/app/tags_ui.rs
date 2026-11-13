@@ -29,8 +29,8 @@ pub fn paint_tag_dots(ui: &Ui, rect: egui::Rect, colors: &[TagColor]) {
     let painter = ui.painter_at(rect);
     for (index, &color) in colors.iter().take(3).enumerate() {
         // Each dot one width and a gap left of the one before.
-        const STEP: f32 = RADIUS * 2.0 + 2.0;
-        let x = (index as f32).mul_add(-STEP, rect.right() - RADIUS - 2.0);
+        let step = RADIUS.mul_add(2.0, 2.0);
+        let x = (index as f32).mul_add(-step, rect.right() - RADIUS - 2.0);
         painter.circle_filled(egui::pos2(x, rect.center().y), RADIUS, tag_color(color));
         painter.circle_stroke(
             egui::pos2(x, rect.center().y),

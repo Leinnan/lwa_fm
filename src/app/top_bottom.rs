@@ -790,6 +790,13 @@ fn more_menu(ui: &mut Ui, tab: &TabData, more: MoreMenu<'_>) {
         }
         keymap::menu_button(ui, Command::Refresh);
         keymap::menu_button(ui, Command::FocusAddress);
+        if ui.button("Open folder…").clicked() {
+            ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::OpenFolder {
+                tab: tab.id.number(),
+            }))
+            .schedule();
+            ui.close();
+        }
         keymap::menu_button(ui, Command::NewFolder);
         keymap::menu_button(ui, Command::SelectByPattern);
         if tab.current_path.single_path().is_some() {

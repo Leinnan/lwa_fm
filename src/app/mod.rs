@@ -511,6 +511,10 @@ impl App {
         self.follow_file_ops();
         self.follow_core_toasts();
         self.follow_core_dialogs();
+        // The system's folder panel, on this (the UI) thread as macOS wants.
+        #[cfg(not(test))]
+        self.tabs
+            .answer_folder_picks(|title| rfd::FileDialog::new().set_title(title).pick_folder());
         keymap::follow_core(&self.tabs.core_view().commands);
         let columns: crate::app::dock::ListColumns = ctx.data_get_persisted().unwrap_or_default();
         self.tabs

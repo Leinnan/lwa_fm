@@ -817,11 +817,13 @@ id = "nav.open_folder_dialog"
 area = 4
 summary = "File ▸ Open Folder… picks a folder with the system panel (Mac addition)"
 status = "done"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["open_folder_asks_for_a_folder_and_the_tab_goes_there"]
 events = ["OpenFolder"]
 core_test = ["opening_a_folder_asks_the_shell_and_shows_the_answer", "a_cancelled_pick_changes_nothing"]
 swift_test = ["testOpenFolderShowsThePickedFolder", "testCancelledPickChangesNothing"]
-notes = "Not in the egui app"
+notes = "Not in the egui app before the core. egui: Open folder… in the toolbar's More menu sends OpenFolder; the core's PickFolder is answered with the system's folder panel (rfd: the XDG portal on Linux, not GTK) on the UI thread, and the tab follows"
 
 
 # 5. Path bar

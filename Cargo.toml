@@ -125,6 +125,9 @@ foldhash = "0.2"
 fixedbitset = "0.5"
 jpeg-decoder = { version = "0.3", default-features = false }
 raw-window-handle = "0.6"
+# The system's folder panel (File > Open Folder…). Its default backend on Linux is the
+# XDG portal, not GTK.
+rfd = "0.18"
 # Shared with other egui apps. Every egui_mev_* crate must use the same rev: two revs
 # compile two copies, and their types do not match.
 egui_mev_app = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "039b0f9d062772e82dd990fb5a23b73fad5d9994", features = ["chrome", "wgpu"] }

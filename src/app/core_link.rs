@@ -138,6 +138,23 @@ impl CoreLink {
         self.view = self.router.view();
     }
 
+    /// Answers the core's request for a folder (`PickFolder`), and takes its
+    /// view model at once.
+    pub fn answer_folder(
+        &mut self,
+        request: &mut crux_core::Request<dirfleet_core::app::PickFolder>,
+        output: dirfleet_core::app::PickFolderOutput,
+    ) {
+        if self.router.resolve(request, output).is_ok() {
+            self.router
+                .routes
+                .repaint
+                .stale
+                .store(false, Ordering::SeqCst);
+            self.view = self.router.view();
+        }
+    }
+
     /// Takes the effects the handlers left to the shell, oldest first.
     pub fn take_shell_effects(&self) -> Vec<Effect> {
         self.router
