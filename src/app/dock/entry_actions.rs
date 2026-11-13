@@ -18,6 +18,16 @@ use egui::Vec2;
 use itertools::Itertools as _;
 use std::path::{Path, PathBuf};
 
+/// Whether what the tab shows can be changed: not the inside of an
+/// archive, where the core would refuse.
+fn writable(tab: &TabData) -> bool {
+    tab.current_path.single_path().is_none_or(|path| {
+        dirfleet_core::Location::parse(&path.to_string_lossy())
+            .default_caps()
+            .writable
+    })
+}
+
 /// What the entry menu's sections act on.
 struct EntryMenu<'a, 'e> {
     tab: &'a TabData,
@@ -76,14 +86,17 @@ impl EntryMenu<'_, '_> {
 
     /// The everyday edits, which also have shortcuts.
     fn clipboard_section(&self, ui: &mut Ui) {
-        keymap::menu_button(ui, Command::Cut);
+        let writable = writable(self.tab);
+        ui.add_enabled_ui(writable, |ui| keymap::menu_button(ui, Command::Cut));
         keymap::menu_button(ui, Command::Copy);
-        if self.single && self.is_dir && ui.button("Paste into folder").clicked() {
-            ActionToPerform::PasteInto(self.entry.get_path()).schedule();
-            ui.close();
-        }
-        keymap::menu_button(ui, Command::Rename);
-        keymap::menu_button(ui, Command::Delete);
+        ui.add_enabled_ui(writable, |ui| {
+            if self.single && self.is_dir && ui.button("Paste into folder").clicked() {
+                ActionToPerform::PasteInto(self.entry.get_path()).schedule();
+                ui.close();
+            }
+            keymap::menu_button(ui, Command::Rename);
+            keymap::menu_button(ui, Command::Delete);
+        });
     }
 
     /// The rarer actions, kept in submenus.
@@ -114,7 +127,9 @@ impl EntryMenu<'_, '_> {
             }
         }
         ui.menu_button("More", |ui| {
-            ui.menu_button("Move to", |ui| transfer_menu(ui, targets, self.paths, true));
+            ui.add_enabled_ui(writable(self.tab), |ui| {
+                ui.menu_button("Move to", |ui| transfer_menu(ui, targets, self.paths, true));
+            });
             ui.menu_button("Copy to", |ui| {
                 transfer_menu(ui, targets, self.paths, false);
             });
@@ -122,9 +137,12 @@ impl EntryMenu<'_, '_> {
                 keymap::menu_button(ui, Command::CopyToOtherPane);
                 keymap::menu_button(ui, Command::MoveToOtherPane);
             }
-            keymap::menu_button(ui, Command::Duplicate);
+            let writable = writable(self.tab);
+            ui.add_enabled_ui(writable, |ui| keymap::menu_button(ui, Command::Duplicate));
             keymap::menu_button(ui, Command::CopyAsPath);
-            keymap::menu_button(ui, Command::DeletePermanently);
+            ui.add_enabled_ui(writable, |ui| {
+                keymap::menu_button(ui, Command::DeletePermanently);
+            });
             keymap::menu_button(ui, Command::SelectSameExtension);
             if let Some(cells) = self.archive {
                 let tab = self.tab.id.number();
@@ -321,8 +339,9 @@ impl MyTabViewer<'_> {
                 }
                 return;
             }
-            keymap::menu_button(ui, Command::Paste);
-            ui.add_enabled_ui(tab.current_path.single_path().is_some(), |ui| {
+            let writable = writable(tab);
+            ui.add_enabled_ui(writable, |ui| keymap::menu_button(ui, Command::Paste));
+            ui.add_enabled_ui(tab.current_path.single_path().is_some() && writable, |ui| {
                 ui.menu_button("New", |ui| {
                     keymap::menu_button(ui, Command::NewFolder);
                     if ui.button("Text document").clicked() {
@@ -510,4 +529,21 @@ fn transfer_menu(ui: &mut Ui, targets: &[PathBuf], paths: &[PathBuf], moving: bo
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::writable;
+    use crate::app::dock::{CurrentPath, TabData};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn nothing_inside_an_archive_is_offered_for_changing() {
+        let mut tab = TabData::unloaded(Path::new("/x"));
+        assert!(writable(&tab), "a folder of this machine");
+        tab.current_path = CurrentPath::One(PathBuf::from("archive:/x/pack.zip!/inner"));
+        assert!(!writable(&tab), "inside an archive");
+        tab.current_path = CurrentPath::Trash;
+        assert!(writable(&tab), "the Trash has menus of its own");
+    }
 }
