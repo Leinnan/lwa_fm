@@ -9906,7 +9906,7 @@ fn sizes_asked(cmd: &mut Command<Effect, Event>) -> (Vec<Request<FolderSize>>, V
     for effect in cmd.effects() {
         match effect {
             Effect::FolderSize(request) => asked.push(request),
-            Effect::StopFolderSize(request) => stopped.push(request.operation.path.clone()),
+            Effect::StopFolderSize(request) => stopped.push(request.operation.path),
             _ => {}
         }
     }
