@@ -27,6 +27,7 @@ pub mod command_palette;
 pub mod commands;
 mod core_link;
 pub use core_link::{core_state_file, use_core_state_file};
+mod archives_ui;
 pub mod database;
 pub mod dir_handling;
 pub mod directory_path_info;
@@ -155,6 +156,9 @@ pub struct App {
     pub settings: ApplicationSettings,
     #[serde(skip)]
     display_modal: Option<ModalWindow>,
+    /// The id of the latest of the core's toasts looked at.
+    #[serde(skip)]
+    core_toasts_seen: u64,
     /// The window showing the open dialog; the others wait behind it.
     #[serde(skip)]
     modal_window: Option<WindowId>,
@@ -237,6 +241,8 @@ impl App {
                 ModalWindow::EditSavedSearch => self.saved_search_editor_ui(ctx),
                 ModalWindow::BatchRename => self.batch_rename_ui(ctx),
                 ModalWindow::SelectPattern => self.select_pattern_ui(ctx),
+                ModalWindow::Compress => self.compress_ui(ctx),
+                ModalWindow::ArchivePassword => self.archive_password_ui(ctx),
                 ModalWindow::ConfirmEject => self.confirm_eject_ui(ctx),
                 ModalWindow::PluginForm => {
                     if self.plugins.form_ui(ctx) {
@@ -493,6 +499,8 @@ impl App {
         self.follow_core(ctx);
         self.tabs.sync_selections();
         self.follow_file_ops();
+        self.follow_core_toasts();
+        self.follow_core_dialogs();
         keymap::follow_core(&self.tabs.core_view().commands);
         let columns: crate::app::dock::ListColumns = ctx.data_get_persisted().unwrap_or_default();
         self.tabs.sync_core_rows(&columns);
@@ -556,6 +564,7 @@ impl Default for App {
             window_focused: true,
             settings: ApplicationSettings::default(),
             display_modal: None,
+            core_toasts_seen: 0,
             modal_window: None,
             focused_window: WindowId::MAIN,
             command_palette,

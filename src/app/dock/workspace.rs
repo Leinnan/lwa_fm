@@ -120,10 +120,17 @@ fn followable(tab: &dirfleet_core::app::TabViewModel) -> Option<CurrentPath> {
         return Some(CurrentPath::None);
     }
     let location = dirfleet_core::Location::parse(&tab.path);
-    location
-        .as_local()
-        .filter(|path| !path.is_empty())
-        .map(|path| CurrentPath::One(PathBuf::from(path)))
+    match location.kind() {
+        // A place inside an archive is egui's too, written as the core
+        // writes it ("archive:/a.zip!/inner"); the core lists it.
+        dirfleet_core::location::LocationKind::Archive => {
+            Some(CurrentPath::One(PathBuf::from(&tab.path)))
+        }
+        _ => location
+            .as_local()
+            .filter(|path| !path.is_empty())
+            .map(|path| CurrentPath::One(PathBuf::from(path))),
+    }
 }
 
 fn adopted(tab: &TabData) -> AdoptedTab {
@@ -165,6 +172,11 @@ pub struct CoreCells {
     pub groups: Vec<dirfleet_core::app::GroupView>,
     /// The tags every selected item has.
     pub selection_tags: Vec<u32>,
+    /// Extract has something to take: archives are selected, or the tab
+    /// is inside one.
+    pub can_extract: bool,
+    /// What the tab shows can be changed (not the inside of an archive).
+    pub writable: bool,
     /// The listing and how many rows the core shows of it: the groups'
     /// rows are egui's while egui shows the same.
     pub listing: Arc<crate::data::files::Listing>,
@@ -542,6 +554,8 @@ impl Workspace {
                     rows,
                     groups: tab.groups.clone(),
                     selection_tags: tab.selection_tags.clone(),
+                    can_extract: tab.can_extract,
+                    writable: tab.location.caps.writable,
                     listing: Arc::clone(&tab.shared.listing),
                     order_len: tab.shared.order.len(),
                 },

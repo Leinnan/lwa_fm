@@ -2869,11 +2869,13 @@ id = "archive.browse"
 area = 24
 summary = "An archive (zip, 7z, rar, tar and its compressed forms, cab, cpio) opens as a folder; its crumb leads to its top and Up leaves it"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["archives_are_made_browsed_extracted_and_kept_as_they_are"]
 windows = "done"
 core_test = ["an_archive_opens_as_a_folder_and_up_leaves_it"]
 windows_test = ["inside_an_archive_entries_only_open_and_nothing_is_made"]
-notes = "Not in the egui app. Read by crates/dirfleet_archive, a copy of uunpack's core; an archive inside an archive opens too. A password-protected list says so and stops there: there is no password prompt yet. Mac: nothing drawn yet"
+notes = "Not in the egui app before the core. egui: opening an archive (double click, Enter) goes to the core (OpenSelection) and the tab follows inside, its path written as the core writes it; the path bar shows that text split at slashes, not the core's crumbs, yet. Read by crates/dirfleet_archive, a copy of uunpack's core; an archive inside an archive opens too. A password-protected list says so and stops there: there is no password prompt yet. Mac: nothing drawn yet"
 
 [[feature]]
 id = "archive.open_member"
@@ -2894,19 +2896,21 @@ egui = "open"
 windows = "done"
 core_test = ["nothing_is_changed_or_handed_to_other_programs_inside_an_archive"]
 windows_test = ["inside_an_archive_entries_only_open_and_nothing_is_made"]
-notes = "Not in the egui app. Windows: entries there can't be dragged out, and their menu only opens them"
+notes = "Not in the egui app before the core. egui: the core refuses changes and egui shows its reason as a toast; menus don't grey the changes out yet. Windows: entries there can't be dragged out, and their menu only opens them"
 
 [[feature]]
 id = "archive.extract"
 area = 24
 summary = "Extract Here and Extract To: selected archives whole, or inside an archive the selection or the folder shown, with progress, Stop and undo"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["archives_are_made_browsed_extracted_and_kept_as_they_are"]
 windows = "done"
 events = ["ExtractHere", "ExtractTo"]
 core_test = ["selected_archives_are_extracted_beside_them_or_where_asked", "inside_an_archive_the_selection_or_the_folder_shown_is_extracted"]
 windows_test = ["inside_an_archive_entries_only_open_and_nothing_is_made"]
-notes = "Not in the egui app. A whole archive with several items at its top goes into a folder named after it; existing names are kept and the new ones numbered. An extraction waits its turn like a copy but can't be paused. Windows: in the selection's menu and, inside an archive, the folder's. Mac: nothing drawn yet"
+notes = "Not in the egui app before the core. egui: Extract here in the item menu's More; no Extract to yet. A whole archive with several items at its top goes into a folder named after it; existing names are kept and the new ones numbered. An extraction waits its turn like a copy but can't be paused. Windows: in the selection's menu and, inside an archive, the folder's. Mac: nothing drawn yet"
 
 [[feature]]
 id = "archive.password"
@@ -2924,11 +2928,13 @@ id = "archive.create"
 area = 24
 summary = "Compress: the selection becomes a zip, 7z or compressed tar beside it, named in a dialog, with progress, pause, Stop and undo"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["archives_are_made_browsed_extracted_and_kept_as_they_are"]
 windows = "done"
 events = ["StartCompress", "SetCompress", "ApplyCompress", "CancelCompress"]
 core_test = ["the_selection_is_compressed_into_an_archive_named_in_a_dialog"]
-notes = "Not in the egui app. One item gives the archive its name, several the folder's; a name already there is refused in the dialog. Links are left out. A zip keeps times in UTC, as zips have no time zone. Windows: Compress… in the selection's menu. Mac: nothing drawn yet"
+notes = "Not in the egui app before the core. egui: Compress… in the item menu's More and the core's dialog. One item gives the archive its name, several the folder's; a name already there is refused in the dialog. Links are left out. A zip keeps times in UTC, as zips have no time zone. Windows: Compress… in the selection's menu. Mac: nothing drawn yet"
 
 
 # 25. Remote locations

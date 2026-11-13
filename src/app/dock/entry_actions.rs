@@ -33,6 +33,8 @@ struct EntryMenu<'a, 'e> {
     /// core doesn't list what the tab shows.
     tags: &'a [dirfleet_core::app::TagView],
     selection_tags: Option<&'a [u32]>,
+    /// `(can extract, can compress)` where the core lists the folder.
+    archive: Option<(bool, bool)>,
 }
 
 impl EntryMenu<'_, '_> {
@@ -124,6 +126,23 @@ impl EntryMenu<'_, '_> {
             keymap::menu_button(ui, Command::CopyAsPath);
             keymap::menu_button(ui, Command::DeletePermanently);
             keymap::menu_button(ui, Command::SelectSameExtension);
+            if let Some(cells) = self.archive {
+                let tab = self.tab.id.number();
+                if cells.0 && ui.button("Extract here").clicked() {
+                    ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::ExtractHere {
+                        tab,
+                    }))
+                    .schedule();
+                    ui.close();
+                }
+                if cells.1 && ui.button("Compress…").clicked() {
+                    ActionToPerform::CoreEvent(Box::new(
+                        dirfleet_core::app::Event::StartCompress { tab },
+                    ))
+                    .schedule();
+                    ui.close();
+                }
+            }
             if self.is_dir && ui.button("Find duplicates in selected folders").clicked() {
                 ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::FindDuplicates {
                     tab: self.tab.id.number(),
@@ -229,6 +248,11 @@ impl MyTabViewer<'_> {
                         .get(&tab.id)
                         .filter(|cells| std::sync::Arc::ptr_eq(&cells.listing, &tab.listing))
                         .map(|cells| cells.selection_tags.as_slice()),
+                    archive: self
+                        .core_cells
+                        .get(&tab.id)
+                        .filter(|cells| std::sync::Arc::ptr_eq(&cells.listing, &tab.listing))
+                        .map(|cells| (cells.can_extract, cells.writable)),
                 };
                 let current = tab.current_path.single_path();
                 let targets = self.transfer_targets(favorites, current.as_deref());
@@ -337,7 +361,28 @@ impl MyTabViewer<'_> {
         }
     }
 
+    /// [`Self::activate_entry`], for tests elsewhere in the app.
+    #[cfg(test)]
+    pub(crate) fn activate_entry_for_test(entry: &crate::data::files::DirEntry, tab: u32) {
+        let id = TabId::new(std::num::NonZeroU32::new(tab).expect("a tab id"));
+        Self::activate_entry(&entry.entry_ref(), id, false);
+    }
+
     pub(super) fn activate_entry(entry: &EntryRef<'_>, tab_id: TabId, open_in_new_tab: bool) {
+        // Inside an archive, and an archive itself, the core opens: it
+        // browses into archives (when the setting says so) and copies out
+        // what opens in its app. It acts on the selection, which egui has
+        // given it by then.
+        let path = entry.full_path_string();
+        if path.starts_with("archive:")
+            || (entry.is_file() && dirfleet_core::app::is_archive_name(entry.file_name))
+        {
+            ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::OpenSelection {
+                tab: tab_id.number(),
+            }))
+            .schedule();
+            return;
+        }
         if entry.is_file() {
             ActionToPerform::SystemOpen(entry.full_path_string().into()).schedule();
         } else if let Ok(path) = std::fs::canonicalize(entry.get_path()) {

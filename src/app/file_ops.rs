@@ -73,9 +73,24 @@ pub struct FileOps {
     submitted: HashMap<u64, Submitted>,
     /// The id of the latest outcome followed up.
     seen: u64,
+    /// The errors of the latest operations, as egui's toasts said them, so
+    /// the core's toast of the same is not shown again.
+    said: std::collections::VecDeque<String>,
 }
 
 impl FileOps {
+    /// Whether egui's own toast already said `text` of an operation.
+    pub fn said_error(&self, text: &str) -> bool {
+        self.said.iter().any(|said| said == text)
+    }
+
+    fn say_error(&mut self, text: String) {
+        self.said.push_back(text);
+        if self.said.len() > 10 {
+            self.said.pop_front();
+        }
+    }
+
     /// Queues `op` in the core. Returns its id, or `None` when the core
     /// refused it (nothing can be written inside an archive; it says why).
     fn submit(
@@ -842,11 +857,13 @@ impl App {
 
         if let Some(first) = outcome.errors.first() {
             let more = outcome.errors.len() - 1;
-            if more == 0 {
-                toast!(Error, "{first}");
+            let text = if more == 0 {
+                first.clone()
             } else {
-                toast!(Error, "{first} (and {more} more)");
-            }
+                format!("{first} (and {more} more)")
+            };
+            toast!(Error, "{text}");
+            self.file_ops.say_error(text);
         } else if outcome.cancelled {
             toast!(Info, "Cancelled: {}", outcome.description);
         } else if let Some(submitted) = &submitted
