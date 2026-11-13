@@ -2046,11 +2046,13 @@ id = "inspector.checksums"
 area = 15
 summary = "A file's CRC32, MD5, SHA-1, SHA-256 or BLAKE3, worked out on request with progress and Stop, and copied as text"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_inspector_shows_the_core_s_checksums_of_the_selected_file", "the_checksums_section_asks_the_core_for_what_is_clicked"]
 windows = "done"
 events = ["ComputeChecksum", "CancelChecksum", "CopyChecksum"]
 core_test = ["a_file_s_checksum_is_worked_out_on_request_and_copied", "reading_a_file_for_its_checksums_can_be_stopped_and_can_fail", "checksums_of_an_earlier_version_of_a_file_are_not_shown"]
-notes = "Not in the egui app. Windows: a Checksums block under the inspector's facts. Mac: nothing drawn yet"
+notes = "Not in the egui app before the core. egui: a Checksums block under the inspector's Information, for a file the core's tab shows (one folder). Windows: a Checksums block under the inspector's facts. Mac: nothing drawn yet"
 
 [[feature]]
 id = "inspector.checksums.verify"
@@ -2069,11 +2071,13 @@ id = "inspector.checksums.sidecar"
 area = 15
 summary = "Compare a file with the checksum a checksum file beside it holds (name.sha256, SHA256SUMS, .sfv and the like)"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_checksums_section_asks_the_core_for_what_is_clicked"]
 windows = "done"
 events = ["VerifySidecar"]
 core_test = ["a_checksum_file_beside_a_file_is_offered_and_compared_with"]
-notes = "Not in the egui app. Checking every file a checksum list names at once is not built. Mac: nothing drawn yet"
+notes = "Not in the egui app before the core. egui: a Compare with <file> button for each checksum file. Checking every file a checksum list names at once is not built. Mac: nothing drawn yet"
 
 
 # 16. Previews & thumbnails

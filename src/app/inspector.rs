@@ -36,6 +36,7 @@ impl App {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn inspector_ui(&mut self, ui: &mut Ui) {
         let view = self.inspector_view(ui.ctx());
+        let mut events = Vec::new();
         ui.heading("File details");
         ui.separator();
         egui::ScrollArea::vertical()
@@ -58,6 +59,12 @@ impl App {
                 let Some(entry) = view.entry else {
                     return;
                 };
+                // The core describes the item too, when its tab shows it.
+                let core_item = self
+                    .tabs
+                    .shown_in_core(view.tab_id)
+                    .and_then(|tab| tab.inspector.as_ref()?.item.clone())
+                    .filter(|item| item.path == entry.full_path_string());
                 ui.add_space(8.0);
                 let width = ui.available_width();
                 ui::card(ui).show(ui, |ui| {
@@ -96,7 +103,23 @@ impl App {
                         let times = if record.count == 1 { "time" } else { "times" };
                         detail(ui, "Opened here", &format!("{} {times}", record.count));
                     }
+                    if let Some(item) = &core_item {
+                        if !item.dimensions.is_empty() {
+                            detail(ui, "Dimensions", &item.dimensions);
+                        }
+                        if !item.duration.is_empty() {
+                            detail(ui, "Duration", &item.duration);
+                        }
+                    }
                 });
+                if let Some(checksums) = core_item.as_ref().and_then(|item| {
+                    item.checksums
+                        .as_ref()
+                        .map(|sums| (item.path.clone(), sums))
+                }) {
+                    let (path, checksums) = checksums;
+                    events.extend(checksums_ui(ui, &path, checksums));
+                }
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     if ui.button("Open").clicked() {
@@ -115,6 +138,9 @@ impl App {
                 });
                 self.plugin_inspector_ui(ui);
             });
+        for event in events {
+            self.tabs.send_to_core(event);
+        }
     }
     pub(crate) fn panel_overlays(&mut self, ctx: &Context) {
         if ctx.content_rect().width() >= 800.0 {
@@ -204,6 +230,97 @@ pub(super) fn render_preview(
             });
         }
     }
+}
+
+/// A file's checksums as the core has them: each worked out on request,
+/// copied, or compared with a pasted one or a checksum file beside it.
+/// Returns the events to send.
+fn checksums_ui(
+    ui: &mut Ui,
+    path: &str,
+    checksums: &dirfleet_core::app::ChecksumsView,
+) -> Vec<dirfleet_core::app::Event> {
+    use dirfleet_core::app::{ChecksumVerdict, Event};
+    let mut events = Vec::new();
+    ui::section(ui, "Checksums");
+    ui::card(ui).show(ui, |ui| {
+        for row in &checksums.rows {
+            ui.horizontal(|ui| {
+                ui.weak(&row.label);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !row.value.is_empty() {
+                        if ui::icon_button(ui, lucide_icons::Icon::Copy, "Copy checksum", false)
+                            .clicked()
+                        {
+                            events.push(Event::CopyChecksum {
+                                path: path.to_owned(),
+                                algorithm: row.algorithm,
+                            });
+                        }
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&row.value).monospace())
+                                .truncate(),
+                        )
+                        .on_hover_text(&row.value);
+                    } else if row.computing {
+                        ui.spinner();
+                    } else if ui.small_button("Compute").clicked() {
+                        events.push(Event::ComputeChecksum {
+                            path: path.to_owned(),
+                            algorithm: row.algorithm,
+                        });
+                    }
+                });
+            });
+        }
+        if let Some(progress) = checksums.progress {
+            ui.horizontal(|ui| {
+                ui.add(egui::ProgressBar::new(f32::from(progress) / 1000.0).desired_width(120.0));
+                if ui.small_button("Stop").clicked() {
+                    events.push(Event::CancelChecksum {
+                        path: path.to_owned(),
+                    });
+                }
+            });
+        }
+        ui.separator();
+        let id = egui::Id::unique(("checksum_expected", path));
+        let mut expected = ui
+            .data(|data| data.get_temp::<String>(id))
+            .unwrap_or_else(|| checksums.expected.clone());
+        let label = ui.weak("Compare with");
+        let field = ui
+            .add(ui::text_field(ui, &mut expected).hint_text("Paste a checksum"))
+            .labelled_by(label.id);
+        if field.changed() {
+            events.push(Event::VerifyChecksum {
+                path: path.to_owned(),
+                expected: expected.clone(),
+            });
+        }
+        ui.data_mut(|data| data.insert_temp(id, expected));
+        for sidecar in &checksums.sidecars {
+            let name = std::path::Path::new(sidecar).file_name().map_or_else(
+                || sidecar.clone(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            if ui.small_button(format!("Compare with {name}")).clicked() {
+                events.push(Event::VerifySidecar {
+                    path: path.to_owned(),
+                    sidecar: sidecar.clone(),
+                });
+            }
+        }
+        if !checksums.message.is_empty() {
+            let color = match checksums.verdict {
+                ChecksumVerdict::Match => Palette::of(ui).accent,
+                ChecksumVerdict::Mismatch | ChecksumVerdict::Unknown => ui.visuals().error_fg_color,
+                ChecksumVerdict::None | ChecksumVerdict::Checking => ui.visuals().weak_text_color(),
+            };
+            ui.colored_label(color, &checksums.message);
+        }
+    });
+    events
 }
 
 fn detail(ui: &mut Ui, label: &str, value: &str) {
@@ -397,5 +514,131 @@ mod tests {
     fn size_is_readable() {
         assert_eq!(format_size(512), "512 bytes");
         assert_eq!(format_size(2048), "2.0 KB");
+    }
+
+    #[test]
+    fn the_inspector_shows_the_core_s_checksums_of_the_selected_file() {
+        use crate::app::commands::COMMANDS_QUEUE;
+        use dirfleet_core::app::{Algorithm, Event};
+        let _guard = egui_mev_test::snapshot_lock();
+        while COMMANDS_QUEUE.pop().is_some() {}
+        let folder =
+            std::env::temp_dir().join(format!("dirfleet_egui_checksums_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).expect("creates");
+        std::fs::write(folder.join("a.txt"), "abc").expect("writes");
+        let mut app = App {
+            tabs: crate::app::dock::Workspace::from_tabs(vec![
+                crate::app::dock::TabData::from_path(&folder),
+            ]),
+            ..Default::default()
+        };
+        app.settings.inspector_visible = true;
+        let ctx = Context::default();
+        let path = folder.join("a.txt").to_string_lossy().into_owned();
+        let item = |app: &App| {
+            let id = app.tabs.window().tab_ids().next()?;
+            app.tabs
+                .shown_in_core(id)?
+                .inspector
+                .as_ref()?
+                .item
+                .clone()
+                .filter(|item| item.path == path)
+        };
+        let run = |app: &mut App, what: &str, done: &dyn Fn(&mut App) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !done(app) {
+                assert!(std::time::Instant::now() < deadline, "never {what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                app.drain_command_queue(&ctx);
+            }
+        };
+        run(&mut app, "listed", &|app| {
+            app.tabs
+                .get_current_tab()
+                .is_some_and(|tab| tab.visible_entries.len() == 1)
+        });
+        app.tabs
+            .get_current_tab()
+            .expect("tab")
+            .selection
+            .set_rows([0]);
+        run(&mut app, "described", &|app| item(app).is_some());
+        assert!(item(&app).expect("item").checksums.is_some());
+
+        app.tabs.send_to_core(Event::ComputeChecksum {
+            path: path.clone(),
+            algorithm: Algorithm::Sha256,
+        });
+        let sha256 = |app: &App| {
+            item(app)
+                .and_then(|item| item.checksums)
+                .and_then(|sums| {
+                    sums.rows
+                        .into_iter()
+                        .find(|row| row.algorithm == Algorithm::Sha256)
+                })
+                .map(|row| row.value)
+                .unwrap_or_default()
+        };
+        run(&mut app, "hashed", &|app| !sha256(app).is_empty());
+        assert_eq!(
+            sha256(&app),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+        while COMMANDS_QUEUE.pop().is_some() {}
+    }
+
+    #[test]
+    fn the_checksums_section_asks_the_core_for_what_is_clicked() {
+        use dirfleet_core::app::{Algorithm, ChecksumRow, ChecksumVerdict, ChecksumsView, Event};
+        use egui_kittest::{Harness, kittest::Queryable as _};
+        let row = |algorithm, value: &str| ChecksumRow {
+            algorithm,
+            label: format!("{algorithm:?}"),
+            value: value.into(),
+            computing: false,
+        };
+        let view = ChecksumsView {
+            rows: vec![row(Algorithm::Md5, ""), row(Algorithm::Sha1, "a9993e")],
+            progress: None,
+            expected: String::new(),
+            verdict: ChecksumVerdict::None,
+            message: String::new(),
+            sidecars: vec!["/x/SHA1SUMS".into()],
+        };
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let into = std::rc::Rc::clone(&sent);
+        let mut harness = Harness::builder().build_ui(move |ui| {
+            crate::app::ui::configure_test(ui.ctx(), false);
+            into.borrow_mut()
+                .extend(checksums_ui(ui, "/x/a.txt", &view));
+        });
+        harness.get_by_label("Compute").click();
+        harness.run();
+        harness.get_by_label("Copy checksum").click();
+        harness.run();
+        harness.get_by_label("Compare with SHA1SUMS").click();
+        harness.run();
+        let path = || "/x/a.txt".to_owned();
+        assert_eq!(
+            *sent.borrow(),
+            [
+                Event::ComputeChecksum {
+                    path: path(),
+                    algorithm: Algorithm::Md5
+                },
+                Event::CopyChecksum {
+                    path: path(),
+                    algorithm: Algorithm::Sha1
+                },
+                Event::VerifySidecar {
+                    path: path(),
+                    sidecar: "/x/SHA1SUMS".into()
+                },
+            ]
+        );
     }
 }

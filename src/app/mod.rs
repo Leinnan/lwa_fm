@@ -490,6 +490,11 @@ impl App {
         self.tabs.sync_selections();
         self.follow_file_ops();
         keymap::follow_core(&self.tabs.core_view().commands);
+        let inspector = self.settings.inspector_visible || self.tabs.window().inspector_overlay;
+        if self.tabs.core_view().inspector_shown != inspector {
+            self.tabs
+                .send_to_core(dirfleet_core::app::Event::SetInspector { shown: inspector });
+        }
         let settings = self.settings.for_core(&self.tabs.core_view().settings);
         if settings != self.tabs.core_view().settings {
             self.tabs
