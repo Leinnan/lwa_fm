@@ -1526,7 +1526,8 @@ impl DirFleet {
     fn follow_renames(model: &Model, outcome: &Outcome) -> Command<Effect, Event> {
         let text = |path: &Path| path.to_string_lossy().into_owned();
         let renamed: Vec<(String, String)> = match &outcome.undo {
-            Some(Undo::Rename { from, to }) => vec![(text(from), text(to))],
+            // The undo renames back: from the new name to the old one.
+            Some(Undo::Rename { from, to }) => vec![(text(to), text(from))],
             Some(Undo::Moves(pairs)) => pairs
                 .iter()
                 .map(|(now, was)| (text(was), text(now)))

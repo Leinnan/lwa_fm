@@ -7676,9 +7676,10 @@ fn renamed_and_moved_items_keep_their_open_counts_and_chosen_thumbnails() {
         &mut model,
         &mut cmd,
         crate::fileops::Outcome {
+            // As the worker reports it: the rename back.
             undo: Some(crate::fileops::Undo::Rename {
-                from: PathBuf::from("/x/a.mp4"),
-                to: PathBuf::from("/x/b.mp4"),
+                from: PathBuf::from("/x/b.mp4"),
+                to: PathBuf::from("/x/a.mp4"),
             }),
             ..outcome(0, crate::fileops::Origin::User)
         },
@@ -12957,9 +12958,10 @@ fn tags_follow_what_is_renamed_and_are_searched_for_by_name() {
         &mut model,
         &mut cmd,
         crate::fileops::Outcome {
+            // As the worker reports it: the rename back.
             undo: Some(crate::fileops::Undo::Rename {
-                from: PathBuf::from("/x/a.mp4"),
-                to: PathBuf::from("/x/z.mp4"),
+                from: PathBuf::from("/x/z.mp4"),
+                to: PathBuf::from("/x/a.mp4"),
             }),
             ..outcome(0, crate::fileops::Origin::User)
         },
