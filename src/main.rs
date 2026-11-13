@@ -45,6 +45,11 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> anyhow::Result<()> {
     paths::migrate_legacy_paths();
+    // The shared core keeps its state (keymap, tags, folder views…) beside
+    // the app's own settings.
+    if let Some(dirs) = paths::project_dirs() {
+        app::use_core_state_file(dirs.data_dir.join("state.json"));
+    }
     // Before any listing is read: names sort in the device's language.
     dirfleet_effects::listing_io::init_locale();
 
