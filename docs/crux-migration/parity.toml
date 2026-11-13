@@ -1509,7 +1509,7 @@ egui_on_core = true
 core_test = ["a_new_folder_is_made_selected_and_renamed_once_listed", "trash_delete_and_duplicate_act_on_the_selection_but_not_in_the_trash", "a_rust_shells_own_operation_is_queued_and_its_outcome_shared"]
 swift_test = ["testCopiesToAnotherDriveTakeTurnsPauseAndAreVerified"]
 egui_test = ["file_operations_run_in_the_core_s_queue_and_undo_through_it"]
-notes = "Core and a progress bar with Stop beside the path are in; no Swift test watches a long copy. egui: its operations run in the core's queue (RunOperation); progress and Cancel come from the core's view"
+notes = "Core and a progress bar with Stop beside the path; the Swift test watches a copy to a disk image. egui: its operations run in the core's queue (RunOperation); progress and Cancel come from the core's view"
 
 [[feature]]
 id = "fileops.activity"
@@ -1648,7 +1648,7 @@ status = "done"
 windows = "done"
 core_test = ["the_trash_blocks_rename_copy_and_sending_items"]
 swift_test = ["testTheTrashOffersNoEdits"]
-notes = "The core ignores rename, copy, cut, Copy/Move To and new items in the Trash, and Mac menus are disabled there; no Swift test, since the real Trash may need Full Disk Access. Mac: rename, copy, cut, Move/Copy To and new items are disabled in the Trash's menus"
+notes = "The core ignores rename, copy, cut, Copy/Move To and new items in the Trash. Mac: those are disabled in the Trash's menus"
 
 
 # 11. Clipboard & cut
@@ -1663,7 +1663,7 @@ windows = "done"
 events = ["CopySelection", "CutSelection", "Paste"]
 core_test = ["cut_items_are_dimmed_and_pasting_moves_them"]
 swift_test = ["testCopyCutPasteAndCopyAsPathnameGoThroughTheClipboard"]
-notes = "Core, effects (the egui clipboard code, moved) and Edit ▸ Copy/Cut/Paste on rows are in; no Swift test touches the user's clipboard. Mac: Edit > Copy/Cut/Paste on rows. The Swift test writes the clipboard and puts back what was there"
+notes = "Core, effects (the egui clipboard code, moved) and Edit ▸ Copy/Cut/Paste on rows. The Swift test writes the clipboard and puts back what was there"
 
 [[feature]]
 id = "clipboard.paste_into"
@@ -1675,7 +1675,7 @@ windows = "done"
 events = ["PasteInto"]
 core_test = ["pasting_into_a_folder_sends_the_clipboard_there"]
 swift_test = ["testCopyCutPasteAndCopyAsPathnameGoThroughTheClipboard"]
-notes = "Paste Into Folder in the folder menus (crumbs, sidebar, folder); no Swift test, since it reads the user's clipboard. Mac: Paste Into Folder in the folder menus (crumbs, sidebar, folder)"
+notes = "Paste Into Folder in the folder menus (crumbs, sidebar, folder)"
 
 [[feature]]
 id = "clipboard.copy_path"
@@ -1687,7 +1687,7 @@ windows = "done"
 events = ["CopyPaths"]
 core_test = ["reveal_info_terminal_and_copy_act_on_the_selection_or_the_folder"]
 swift_test = ["testCopyCutPasteAndCopyAsPathnameGoThroughTheClipboard"]
-notes = "Core, effects (NSPasteboard; arboard elsewhere) and Edit ▸ Copy as Pathname (⌥⌘C, Finder's key) are in; no Swift test writes the clipboard. Mac: Edit > Copy as Pathname (⌥⌘C, Finder's key)"
+notes = "Core, effects (NSPasteboard; arboard elsewhere) and Edit ▸ Copy as Pathname (⌥⌘C, Finder's key)"
 
 [[feature]]
 id = "clipboard.cut_dimmed"
@@ -1698,7 +1698,7 @@ status = "done"
 windows = "done"
 core_test = ["cut_items_are_dimmed_and_pasting_moves_them", "coming_back_to_a_window_reads_folders_sorted_by_opening_and_forgets_a_replaced_cut"]
 swift_test = ["testCopyCutPasteAndCopyAsPathnameGoThroughTheClipboard"]
-notes = "Cut rows are dimmed until pasted, or until another app replaces them on the clipboard (its change count, checked when a window comes to the front); no Swift test writes the user's clipboard. Mac: cut rows are dimmed until pasted, or until another app replaces them on the clipboard (its change count, checked when a window comes to the front)"
+notes = "Cut rows are dimmed until pasted, or until another app replaces them on the clipboard (its change count, checked when a window comes to the front)"
 
 [[feature]]
 id = "clipboard.status"
@@ -1709,7 +1709,7 @@ status = "done"
 windows = "done"
 core_test = ["finished_operations_are_listed_newest_first_and_cut_items_counted"]
 swift_test = ["testCopyCutPasteAndCopyAsPathnameGoThroughTheClipboard"]
-notes = "'N cut · paste to move them' beside the path; no Swift test writes the clipboard. Mac: 'N cut · paste to move them' beside the path, from ViewModel.cut_count"
+notes = "'N cut · paste to move them' beside the path, from ViewModel.cut_count"
 
 
 # 12. Drag & drop
@@ -1757,7 +1757,7 @@ status = "done"
 windows = "done"
 core_test = ["drops_move_within_a_drive_copy_across_and_keys_decide"]
 swift_test = ["testADropAsksWhetherToMoveOrCopyWhenTheSettingSaysSo"]
-notes = "The setting and the Mac's Move/Copy/Cancel question are in; no Swift test answers it. Mac: Move/Copy/Cancel (Core.askMoveOrCopy, which the Swift test answers)"
+notes = "The setting and the Mac's Move/Copy/Cancel question (Core.askMoveOrCopy, which the Swift test answers)"
 
 [[feature]]
 id = "dnd.badge"
@@ -1787,7 +1787,7 @@ windows = "done"
 core_test = ["a_listing_shows_its_rows", "searching_subfolders_walks_them_and_rows_say_where_they_are"]
 swift_test = ["testARowDragsOutAsItsFile"]
 windows_test = ["a_pressed_entry_is_dragged_once_it_has_moved_far_enough", "a_press_let_go_or_made_with_another_button_drags_nothing"]
-notes = "Rows and tiles drag out as file URLs, a selection of several together; no automated test drags to another app, and the AppKit views' drags weren't tried by hand yet. Mac: rows and tiles drag out as file URLs, a selection of several together; inside archives and on servers they don't"
+notes = "Rows and tiles drag out as file URLs, a selection of several together; inside archives and on servers they don't. No test drags to another app"
 
 [[feature]]
 id = "dnd.in"
@@ -2134,7 +2134,7 @@ status = "done"
 windows = "done"
 core_test = ["a_video_tile_plays_once_the_pointer_rests_on_it", "the_inspector_plays_a_selected_video"]
 swift_test = ["testVideosGetADurationDimensionsAndAPoster"]
-notes = "Posters and animated frames come from the shared FFmpeg code; checked by hand on the Mac (tile on hover, inspector); no Swift test, since CI may lack FFmpeg. Mac: tiles play on hover, posters in rows and the inspector; the Swift test needs FFmpeg in /opt/homebrew/bin and skips without it"
+notes = "Posters and animated frames come from the shared FFmpeg code (tile on hover, inspector). The Swift test needs FFmpeg in /opt/homebrew/bin and skips without it"
 
 [[feature]]
 id = "previews.hover"
@@ -2448,7 +2448,7 @@ status = "done"
 windows = "done"
 core_test = ["deleting_trashed_items_for_good_lists_the_trash_again", "emptying_the_trash_asks_the_effects_and_folders_cannot_be_purged"]
 swift_test = ["testRowFolderAndTrashMenusHoldTheirItems"]
-notes = "List and grid Trash rows: Put Back (where possible), Delete Immediately…, Show in Finder, Copy as Pathname; no Swift test opens menus"
+notes = "List and grid Trash rows: Put Back (where possible), Delete Immediately…, Show in Finder, Copy as Pathname"
 
 [[feature]]
 id = "menu.folder_rows"
@@ -2466,9 +2466,11 @@ area = 18
 summary = "Toolbar More menu"
 egui_ref = "src/app/top_bottom.rs:701"
 egui_test = ["top_bar_names_hidden_folders_and_marks_the_shown_panels"]
-status = "open"
+status = "done"
 windows = "done"
-notes = "Toolbar More menu: view options, inspector, Refresh, Go to Folder, Open in Terminal, New Folder / Text Document, Commands, Keyboard Shortcuts, Settings; no Swift test opens menus"
+core_test = ["reveal_info_terminal_and_copy_act_on_the_selection_or_the_folder", "a_new_folder_is_made_selected_and_renamed_once_listed"]
+swift_test = ["testRowFolderAndTrashMenusHoldTheirItems"]
+notes = "Toolbar More menu (FileMenus.more): view options, inspector, Refresh, Go to Folder, Open in Terminal, New Folder / Text Document, servers, Commands, Keyboard Shortcuts, then Settings"
 
 [[feature]]
 id = "menu.scroll"

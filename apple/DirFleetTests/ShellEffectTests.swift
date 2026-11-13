@@ -1567,6 +1567,12 @@ final class ShellEffectTests: XCTestCase {
         for wanted in ["Delete Immediately…", "Show in Finder", "Copy as Pathname"] {
             XCTAssertTrue(trash.contains(wanted), "the Trash row menu has \(wanted): \(trash)")
         }
+        // The toolbar's More menu.
+        let more = titles(FileMenus.more(core: core, tab: try XCTUnwrap(active())))
+        for wanted in ["Sort by", "Group by", "Show Inspector", "Refresh", "Go to Folder…", "Open in Terminal",
+                       "New Folder", "New Text Document", "Connect to Server…", "Commands…", "Keyboard Shortcuts"] {
+            XCTAssertTrue(more.contains(wanted), "the More menu has \(wanted): \(more)")
+        }
         // The system's icons, for folders and by extension.
         XCTAssertGreaterThan(FileIcons.icon(for: dir.path, isDir: true).size.width, 0)
         XCTAssertGreaterThan(FileIcons.icon(for: dir.appendingPathComponent("a.txt").path, isDir: false).size.width, 0)

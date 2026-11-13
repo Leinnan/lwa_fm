@@ -167,6 +167,38 @@ enum FileMenus {
         return entries
     }
 
+    /// The toolbar's More menu, Settings… aside (a SwiftUI link): view
+    /// options, the inspector, the folder's commands, servers, commands and
+    /// shortcuts.
+    static func more(core: Core, tab: TabViewModel) -> [MenuEntry] {
+        let id = tab.id
+        let caps = tab.location.caps
+        var entries = viewOptions(core: core, tab: tab)
+        entries += [
+            .separator,
+            .item(core.view.inspectorShown ? "Hide Inspector" : "Show Inspector") {
+                core.update(.setInspector(shown: !core.view.inspectorShown))
+            },
+            .separator,
+            .item("Refresh") { core.update(.refresh(tab: id)) },
+            .item("Go to Folder…") { core.update(.openGoTo(tab: id)) },
+            .item("Open in Terminal", enabled: !tab.path.isEmpty && caps.realPaths) { core.update(.openInTerminal(tab: id)) },
+            .item("New Folder", enabled: !tab.path.isEmpty && caps.writable) { core.update(.newFolder(tab: id)) },
+            .item("New Text Document", enabled: !tab.path.isEmpty && caps.writable) { core.update(.newTextFile(tab: id)) },
+            .separator,
+            .item("Connect to Server…") { core.update(.openConnect(tab: id, edit: nil)) },
+        ]
+        if let server = tab.connection {
+            entries.append(.item("Edit This Server…") { core.update(.openConnect(tab: id, edit: server)) })
+        }
+        entries += [
+            .separator,
+            .item("Commands…") { core.update(.setPaletteText(text: "")) },
+            .item("Keyboard Shortcuts") { core.showingShortcuts = true },
+        ]
+        return entries
+    }
+
     /// Move To or Copy To: other tabs' folders, favorites and drives, then a
     /// folder picker, as egui's submenu. `selected` says the tab has a
     /// selection to send.

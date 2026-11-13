@@ -317,28 +317,7 @@ private struct MoreMenu: View, Equatable {
 
     var body: some View {
         Menu {
-            ViewOptions(core: core, tab: tab)
-            Divider()
-            Button(core.view.inspectorShown ? "Hide Inspector" : "Show Inspector") {
-                core.update(.setInspector(shown: !core.view.inspectorShown))
-            }
-            Divider()
-            Button("Refresh") { core.update(.refresh(tab: tab.id)) }
-            Button("Go to Folder…") { core.update(.openGoTo(tab: tab.id)) }
-            Button("Open in Terminal") { core.update(.openInTerminal(tab: tab.id)) }
-                .disabled(tab.path.isEmpty || !tab.location.caps.realPaths)
-            Button("New Folder") { core.update(.newFolder(tab: tab.id)) }
-                .disabled(tab.path.isEmpty || !tab.location.caps.writable)
-            Button("New Text Document") { core.update(.newTextFile(tab: tab.id)) }
-                .disabled(tab.path.isEmpty || !tab.location.caps.writable)
-            Divider()
-            Button("Connect to Server…") { core.update(.openConnect(tab: tab.id, edit: nil)) }
-            if let server = tab.connection {
-                Button("Edit This Server…") { core.update(.openConnect(tab: tab.id, edit: server)) }
-            }
-            Divider()
-            Button("Commands…") { core.update(.setPaletteText(text: "")) }
-            Button("Keyboard Shortcuts") { core.showingShortcuts = true }
+            EntryMenu(entries: FileMenus.more(core: core, tab: tab))
             SettingsLink { Text("Settings…") }
         } label: {
             Label("More", systemImage: "ellipsis.circle")
