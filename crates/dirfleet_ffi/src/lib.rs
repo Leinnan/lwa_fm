@@ -6,6 +6,9 @@
 #![allow(clippy::unsafe_derive_deserialize)]
 // `boltffi::export` generates and uses underscore-prefixed items.
 #![allow(clippy::used_underscore_items)]
+// `boltffi::scaffolding!` declares an enum with no variants (clippy 1.100's
+// `empty_enums`).
+#![allow(clippy::empty_enums)]
 
 boltffi::scaffolding!();
 
