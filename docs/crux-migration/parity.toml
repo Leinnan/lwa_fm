@@ -3235,60 +3235,70 @@ id = "fileops.to_other_pane"
 area = 9
 summary = "Copy or move the selection into the folder the window's other pane shows"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["copying_to_the_other_pane_and_swapping_go_through_the_core"]
 windows = "done"
 events = ["CopyToOtherPane", "MoveToOtherPane"]
 core_test = ["the_selection_is_copied_or_moved_into_the_folder_the_other_pane_shows", "a_window_of_one_pane_has_no_other_pane_to_act_with", "no_two_commands_share_a_shortcut_and_each_has_a_name"]
 windows_test = ["the_other_pane_is_copied_and_moved_to_by_name_and_swapped_with"]
-notes = "Not in the egui app. The other pane is the one after the focused pane, the first again after the last (WindowView.other_pane: its tab, title, folder, whether files can be put there, and why not when they can't). The copy or move is CopyTo's and MoveTo's, so names that clash are asked about and the operation queues, shows progress and undoes as theirs do; servers are copied to and from as well. With one pane, or a pane that shows an archive, the Recycle Bin or a list of results, nothing is done and a message says why. Commands CopyToOtherPane (Shift+F5) and MoveToOtherPane (Shift+F6), no keys on the Mac yet; FindDuplicates and CompareFolders became commands too. Windows: Copy to and Move to with the folder's name in the selection's menu"
+notes = "Not in the egui app before the core. egui: Copy/Move to other pane in the item menu's More (with two panes), Shift+F5 and Shift+F6, refused with the reason in a toast. The other pane is the one after the focused pane, the first again after the last (WindowView.other_pane: its tab, title, folder, whether files can be put there, and why not when they can't). The copy or move is CopyTo's and MoveTo's, so names that clash are asked about and the operation queues, shows progress and undoes as theirs do; servers are copied to and from as well. With one pane, or a pane that shows an archive, the Recycle Bin or a list of results, nothing is done and a message says why. Commands CopyToOtherPane (Shift+F5) and MoveToOtherPane (Shift+F6), no keys on the Mac yet; FindDuplicates and CompareFolders became commands too. Windows: Copy to and Move to with the folder's name in the selection's menu"
 
 [[feature]]
 id = "workspace.swap_panes"
 area = 4
 summary = "Have the focused pane and the other pane change places, each with all its tabs"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["copying_to_the_other_pane_and_swapping_go_through_the_core"]
 windows = "done"
 events = ["SwapPanes"]
 core_test = ["panes_change_places_and_a_folder_is_shown_in_the_other_pane_too", "two_panes_change_places_with_all_their_tabs", "a_window_of_one_pane_has_no_other_pane_to_act_with"]
 windows_test = ["the_other_pane_is_copied_and_moved_to_by_name_and_swapped_with"]
-notes = "Not in the egui app. The split and its share stay; the focus stays with its tab, now on the other side. Nothing is read again. Command SwapPanes (Ctrl+U). Windows: in the folder's menu and the More menu"
+notes = "Not in the egui app before the core. egui: Swap panes in the toolbar's More menu (with two panes) and Ctrl+U. The split and its share stay; the focus stays with its tab, now on the other side. Nothing is read again. Command SwapPanes (Ctrl+U). Windows: in the folder's menu and the More menu"
 
 [[feature]]
 id = "workspace.mirror_pane"
 area = 4
 summary = "Show the focused pane's folder in the other pane too"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["copying_to_the_other_pane_and_swapping_go_through_the_core"]
 windows = "done"
 events = ["MirrorToOtherPane"]
 core_test = ["panes_change_places_and_a_folder_is_shown_in_the_other_pane_too"]
 windows_test = ["the_other_pane_is_copied_and_moved_to_by_name_and_swapped_with"]
-notes = "Not in the egui app. The other pane's shown tab goes there like after any visit, so Back returns; the focus stays. Nothing happens when it shows that folder already, or when the focused tab shows no folder. Command MirrorPane, without a key. Windows: Show This Folder in Other Pane in the folder's menu"
+notes = "Not in the egui app before the core. egui: Show this folder in the other pane in the toolbar's More menu and the palette; egui follows the other tab. The other pane's shown tab goes there like after any visit, so Back returns; the focus stays. Nothing happens when it shows that folder already, or when the focused tab shows no folder. Command MirrorPane, without a key. Windows: Show This Folder in Other Pane in the folder's menu"
 
 [[feature]]
 id = "selection.by_pattern"
 area = 2
 summary = "Select or deselect the rows a pattern matches, written as a search is"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["rows_are_selected_by_pattern_and_by_extension_in_the_core"]
 windows = "done"
 events = ["OpenSelectPattern", "SetSelectPattern", "ApplySelectPattern", "CloseSelectPattern"]
 core_test = ["rows_are_selected_and_deselected_by_a_pattern_written_as_a_search_is"]
 windows_test = ["the_pattern_dialog_says_what_matches_or_what_is_wrong", "the_other_pane_is_copied_and_moved_to_by_name_and_swapped_with"]
-notes = "Not in the egui app. A dialog of the tab (TabViewModel.select_pattern: the text, how many rows match, what is wrong with it). The pattern is read as the search field's text is: words of the name, globs, /regex/, ext:, kind:, size:, modified:, opened:, a leading - to leave names out; case does not count. Applying adds what matches to the selection or takes it out, and closes the dialog; the pattern used last is offered again, in any tab, until the app quits. Command SelectByPattern (Ctrl+Shift+A). Windows: a dialog with Select, Deselect and Cancel; Select by Pattern in the folder's menu"
+notes = "Not in the egui app before the core. egui: a dialog drawn from TabViewModel.select_pattern, from the toolbar's More menu and Ctrl+Shift+A; the core's selection comes back into egui's. A dialog of the tab (TabViewModel.select_pattern: the text, how many rows match, what is wrong with it). The pattern is read as the search field's text is: words of the name, globs, /regex/, ext:, kind:, size:, modified:, opened:, a leading - to leave names out; case does not count. Applying adds what matches to the selection or takes it out, and closes the dialog; the pattern used last is offered again, in any tab, until the app quits. Command SelectByPattern (Ctrl+Shift+A). Windows: a dialog with Select, Deselect and Cancel; Select by Pattern in the folder's menu"
 
 [[feature]]
 id = "selection.same_extension"
 area = 2
 summary = "Select every row that ends as one of the selected rows does"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["rows_are_selected_by_pattern_and_by_extension_in_the_core"]
 windows = "done"
 events = ["SelectSameExtension"]
 core_test = ["rows_that_end_as_the_selected_ones_do_are_selected", "a_name_ends_with_what_follows_its_last_dot"]
 windows_test = ["the_other_pane_is_copied_and_moved_to_by_name_and_swapped_with"]
-notes = "Not in the egui app. Goes by the selected rows, or the cursor's when none is selected: files by what follows their last dot, whatever its case; files without such an ending with their like; folders with folders. Command SelectSameExtension, without a key. Windows: in the selection's menu"
+notes = "Not in the egui app before the core. egui: in the item menu's More and the palette. Goes by the selected rows, or the cursor's when none is selected: files by what follows their last dot, whatever its case; files without such an ending with their like; folders with folders. Command SelectSameExtension, without a key. Windows: in the selection's menu"
 
 
 # Batch rename's steps (area 9)

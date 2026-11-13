@@ -176,6 +176,11 @@ impl App {
         let window = self.tabs.window();
         let sidebar = layout.sidebar || window.sidebar_overlay;
         let inspector = layout.inspector || window.inspector_overlay;
+        let other_pane = self
+            .tabs
+            .core_view()
+            .window(window.id.number())
+            .is_some_and(|window| window.other_pane.is_some());
         let undo = self
             .file_ops
             .undo
@@ -264,6 +269,7 @@ impl App {
                                 with_view: !with_view,
                                 sidebar,
                                 inspector,
+                                other_pane,
                             },
                         );
                         if with_view {
@@ -704,6 +710,10 @@ fn view_menu_items(ui: &mut Ui, tab: &TabData) {
 
 /// What the More menu shows besides its fixed entries.
 #[derive(Clone, Copy)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "what the menu shows, entry by entry"
+)]
 struct MoreMenu<'a> {
     undo: Option<&'a str>,
     redo: Option<&'a str>,
@@ -712,6 +722,8 @@ struct MoreMenu<'a> {
     /// Whether the sidebar and the inspector are on screen.
     sidebar: bool,
     inspector: bool,
+    /// The window has a second pane, for the two-pane commands.
+    other_pane: bool,
 }
 
 fn more_menu(ui: &mut Ui, tab: &TabData, more: MoreMenu<'_>) {
@@ -721,6 +733,7 @@ fn more_menu(ui: &mut Ui, tab: &TabData, more: MoreMenu<'_>) {
         with_view,
         sidebar,
         inspector,
+        other_pane,
     } = more;
     ui::icon_menu_button(ui, Icon::Ellipsis, "More actions", |ui| {
         if with_view {
@@ -747,6 +760,11 @@ fn more_menu(ui: &mut Ui, tab: &TabData, more: MoreMenu<'_>) {
         keymap::menu_button(ui, Command::Refresh);
         keymap::menu_button(ui, Command::FocusAddress);
         keymap::menu_button(ui, Command::NewFolder);
+        keymap::menu_button(ui, Command::SelectByPattern);
+        if other_pane {
+            keymap::menu_button(ui, Command::SwapPanes);
+            keymap::menu_button(ui, Command::MirrorPane);
+        }
         keymap::menu_button_labeled(
             ui,
             Command::Undo,

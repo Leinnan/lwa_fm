@@ -35,6 +35,7 @@ mod disk_access;
 pub mod dock;
 mod drives_ui;
 pub mod file_ops;
+mod two_pane;
 pub use dirfleet_core::history;
 mod inspector;
 pub mod keymap;
@@ -233,6 +234,7 @@ impl App {
                 ModalWindow::ChooseFolder => self.choose_folder_ui(ctx),
                 ModalWindow::EditSavedSearch => self.saved_search_editor_ui(ctx),
                 ModalWindow::BatchRename => self.batch_rename_ui(ctx),
+                ModalWindow::SelectPattern => self.select_pattern_ui(ctx),
                 ModalWindow::ConfirmEject => self.confirm_eject_ui(ctx),
                 ModalWindow::PluginForm => {
                     if self.plugins.form_ui(ctx) {
@@ -1533,6 +1535,12 @@ impl App {
             Command::Rename => self.rename_selection(),
             Command::NewFolder => self.new_item(ctx, true),
             Command::Duplicate => self.duplicate_selection(ctx),
+            Command::CopyToOtherPane
+            | Command::MoveToOtherPane
+            | Command::SwapPanes
+            | Command::MirrorPane
+            | Command::SelectByPattern
+            | Command::SelectSameExtension => self.run_core_command(command),
             Command::Cut => self.copy_selection(crate::clipboard::Mode::Cut),
             Command::Copy => self.copy_selection(crate::clipboard::Mode::Copy),
             Command::Paste => {

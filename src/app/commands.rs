@@ -71,6 +71,8 @@ pub enum ModalWindow {
     PluginResults,
     /// Choose which overview frame is a video's thumbnail.
     SelectThumbnail,
+    /// Select the rows a name pattern matches (the core's dialog).
+    SelectPattern,
 }
 impl Display for ModalWindow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -89,6 +91,7 @@ impl Display for ModalWindow {
             Self::EditSavedSearch => write!(f, "Saved search"),
             Self::BatchRename => write!(f, "Rename items"),
             Self::SelectThumbnail => write!(f, "Select thumbnail"),
+            Self::SelectPattern => write!(f, "Select by pattern"),
         }
     }
 }

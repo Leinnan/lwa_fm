@@ -27,6 +27,8 @@ struct EntryMenu<'a, 'e> {
     paths: &'a [PathBuf],
     single: bool,
     is_dir: bool,
+    /// The window has a second pane, for the two-pane commands.
+    other_pane: bool,
 }
 
 impl EntryMenu<'_, '_> {
@@ -110,9 +112,14 @@ impl EntryMenu<'_, '_> {
             ui.menu_button("Copy to", |ui| {
                 transfer_menu(ui, targets, self.paths, false);
             });
+            if self.other_pane {
+                keymap::menu_button(ui, Command::CopyToOtherPane);
+                keymap::menu_button(ui, Command::MoveToOtherPane);
+            }
             keymap::menu_button(ui, Command::Duplicate);
             keymap::menu_button(ui, Command::CopyAsPath);
             keymap::menu_button(ui, Command::DeletePermanently);
+            keymap::menu_button(ui, Command::SelectSameExtension);
             if self
                 .paths
                 .iter()
@@ -199,6 +206,7 @@ impl MyTabViewer<'_> {
                     single: paths.len() == 1,
                     is_dir: !val.is_file(),
                     paths: &paths,
+                    other_pane: self.other_pane,
                 };
                 let current = tab.current_path.single_path();
                 let targets = self.transfer_targets(favorites, current.as_deref());

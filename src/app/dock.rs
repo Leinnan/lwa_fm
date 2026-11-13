@@ -785,6 +785,8 @@ pub struct MyTabViewer<'a> {
     show_full_paths: bool,
     /// What the core's rows add to the entries of the tabs it shows.
     core_cells: &'a std::collections::HashMap<TabId, workspace::CoreCells>,
+    /// The window has a second pane, for the two-pane commands.
+    other_pane: bool,
 }
 
 /// Tab-bar actions that change the dock layout, which can't be done while

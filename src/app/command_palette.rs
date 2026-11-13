@@ -134,6 +134,14 @@ pub fn app_commands(ctx: &egui::Context) -> Vec<ValidAction> {
             enabled: true,
         });
     }
+    for &command in crate::app::keymap::UNBOUND {
+        commands.push(ValidAction {
+            action: ActionToPerform::RunCommand(command),
+            name: Cow::Borrowed(command.label()),
+            shortcut: crate::app::keymap::shortcut_text(ctx, command),
+            enabled: true,
+        });
+    }
     commands
 }
 

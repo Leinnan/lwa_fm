@@ -55,6 +55,17 @@ pub enum Command {
     /// Ctrl+1..8 select that tab; Ctrl+9 the last one.
     SelectTab(u8),
     ReopenClosedTab,
+    /// Copy the selection into the folder the window's other pane shows.
+    CopyToOtherPane,
+    MoveToOtherPane,
+    /// The focused pane and the other pane change places.
+    SwapPanes,
+    /// The other pane shows the focused tab's folder too.
+    MirrorPane,
+    /// Select the rows a name pattern matches.
+    SelectByPattern,
+    /// Select every row with the extension of the selected ones.
+    SelectSameExtension,
     #[cfg(feature = "profiling")]
     Profiler,
 }
@@ -93,6 +104,12 @@ impl Command {
             Self::Paste => CommandId::Paste,
             Self::CopyAsPath => CommandId::CopyAsPath,
             Self::SaveSearch => CommandId::SaveSearch,
+            Self::CopyToOtherPane => CommandId::CopyToOtherPane,
+            Self::MoveToOtherPane => CommandId::MoveToOtherPane,
+            Self::SwapPanes => CommandId::SwapPanes,
+            Self::MirrorPane => CommandId::MirrorPane,
+            Self::SelectByPattern => CommandId::SelectByPattern,
+            Self::SelectSameExtension => CommandId::SelectSameExtension,
             Self::NextTab | Self::PreviousTab | Self::MatchCase | Self::SelectTab(_) => {
                 return None;
             }
@@ -138,6 +155,12 @@ impl Command {
             Self::SelectTab(9) => "Go to the last tab",
             Self::SelectTab(_) => "Go to tab 1–8",
             Self::ReopenClosedTab => "Reopen closed tab",
+            Self::CopyToOtherPane => "Copy to other pane",
+            Self::MoveToOtherPane => "Move to other pane",
+            Self::SwapPanes => "Swap panes",
+            Self::MirrorPane => "Show this folder in the other pane",
+            Self::SelectByPattern => "Select by pattern…",
+            Self::SelectSameExtension => "Select same extension",
             #[cfg(feature = "profiling")]
             Self::Profiler => "Profiler",
         }
@@ -215,9 +238,16 @@ pub const BINDINGS: &[Binding<Command>] = &[
     bind(CMD, Key::Num9, Command::SelectTab(9), true),
     bind(NONE, Key::F1, Command::ShortcutHelp, true),
     bind(CMD, Key::Slash, Command::ShortcutHelp, false),
+    bind(Modifiers::SHIFT, Key::F5, Command::CopyToOtherPane, false),
+    bind(Modifiers::SHIFT, Key::F6, Command::MoveToOtherPane, false),
+    bind(CMD, Key::U, Command::SwapPanes, false),
+    bind(CMD_SHIFT, Key::A, Command::SelectByPattern, false),
     #[cfg(feature = "profiling")]
     bind(CMD_ALT, Key::F12, Command::Profiler, true),
 ];
+
+/// Commands without a shortcut of their own, which the palette still offers.
+pub const UNBOUND: &[Command] = &[Command::MirrorPane, Command::SelectSameExtension];
 
 /// Keys handled by the file view itself, listed in the shortcut overlay.
 pub const VIEW_KEYS: &[(&str, &str)] = &[

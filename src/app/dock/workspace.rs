@@ -1044,6 +1044,11 @@ impl Workspace {
         let Some(active_tab) = self.get_current_index() else {
             return;
         };
+        let other_pane = self
+            .core
+            .view()
+            .window(self.current.number())
+            .is_some_and(|window| window.other_pane.is_some());
         let index = self.window_index(self.current).unwrap_or(0);
         let window = &mut self.windows[index];
         let tabs_len = window.tab_count();
@@ -1061,6 +1066,7 @@ impl Workspace {
             tab_requests: TabRequests::default(),
             show_full_paths: false,
             core_cells: &self.core_cells,
+            other_pane,
         };
         ui.spacing_mut().item_spacing = [0.0, 0.0].into();
         DockArea::new(&mut window.dock_state)
