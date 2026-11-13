@@ -62,17 +62,119 @@ pub fn tags_menu(ui: &mut Ui, tab: u32, tags: &[TagView], selected: &[u32]) {
                 ui.close();
             }
         }
-        if !selected.is_empty() {
-            ui.separator();
-            if ui.button("Remove all tags").clicked() {
-                send(Event::ClearTags { tab });
-                ui.close();
-            }
+        ui.separator();
+        if !selected.is_empty() && ui.button("Remove all tags").clicked() {
+            send(Event::ClearTags { tab });
+            ui.close();
+        }
+        if ui.button("New tag…").clicked() {
+            send(Event::EditTag { tag: None });
+            ui.close();
         }
     });
 }
 
+/// A tag's sidebar menu: change it, move it among the tags, or delete it.
+fn tag_menu(ui: &mut Ui, tag: &TagView, index: usize, count: usize) {
+    if ui.button("Edit tag…").clicked() {
+        send(Event::EditTag { tag: Some(tag.id) });
+        ui.close();
+    }
+    let to = |place: usize| u32::try_from(place).unwrap_or(u32::MAX);
+    if index > 0 && ui.button("Move up").clicked() {
+        send(Event::MoveTag {
+            tag: tag.id,
+            to: to(index - 1),
+        });
+        ui.close();
+    }
+    if index + 1 < count && ui.button("Move down").clicked() {
+        send(Event::MoveTag {
+            tag: tag.id,
+            to: to(index + 1),
+        });
+        ui.close();
+    }
+    if ui.button("Delete tag").clicked() {
+        send(Event::DeleteTag { tag: tag.id });
+        ui.close();
+    }
+}
+
 impl App {
+    /// Draws the core's tag editor: a tag's name and colour.
+    pub(crate) fn tag_editor_ui(&mut self, ctx: &egui::Context) {
+        let Some(draft) = self.tabs.core_view().tag_draft.clone() else {
+            ActionToPerform::CloseActiveModalWindow.schedule();
+            return;
+        };
+        let mut name = draft.name.clone();
+        let mut color = draft.color;
+        let mut events = Vec::new();
+        let mut ends = false;
+        let modal = egui::Modal::new(egui::Id::unique(super::commands::ModalWindow::TagEditor))
+            .frame(super::ui::dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 64.0).clamp(280.0, 400.0));
+                ui.heading(if draft.id.is_some() {
+                    "Edit tag"
+                } else {
+                    "New tag"
+                });
+                let label = ui.label("Name");
+                let field = ui
+                    .add(super::ui::text_field(ui, &mut name))
+                    .labelled_by(label.id);
+                if ui.memory(|memory| memory.focused().is_none()) {
+                    field.request_focus();
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for choice in TagColor::ALL {
+                        let text = egui::RichText::new(choice.label()).color(tag_color(choice));
+                        ui.selectable_value(&mut color, choice, text);
+                    }
+                });
+                if field.changed() || color != draft.color {
+                    events.push(Event::SetTagDraft {
+                        name: name.clone(),
+                        color,
+                    });
+                }
+                if !draft.problem.is_empty() {
+                    ui.colored_label(ui.visuals().error_fg_color, &draft.problem);
+                }
+                match super::ui::dialog_buttons(
+                    ui,
+                    false,
+                    &[
+                        super::ui::DialogButton::primary("Save").enabled(draft.problem.is_empty()),
+                        super::ui::DialogButton::plain("Cancel"),
+                    ],
+                ) {
+                    Some(0) => {
+                        events.push(Event::ApplyTagDraft);
+                        ends = true;
+                    }
+                    Some(_) => {
+                        events.push(Event::CancelTagDraft);
+                        ends = true;
+                    }
+                    None => {}
+                }
+            });
+        if !ends && (modal.should_close() || super::file_ops::escape_pressed(ctx)) {
+            events.push(Event::CancelTagDraft);
+            ends = true;
+        }
+        for event in events {
+            self.tabs.send_to_core(event);
+        }
+        // The core keeps the editor open while the name can't be kept.
+        if ends && self.tabs.core_view().tag_draft.is_none() {
+            ActionToPerform::CloseActiveModalWindow.schedule();
+        }
+    }
+
     /// The sidebar's Tags: each tag some item has, which opens a tab of
     /// its items wherever they are.
     pub(crate) fn tags_sidebar(&mut self, ui: &mut Ui) {
@@ -80,11 +182,13 @@ impl App {
         if !view.settings.show_tags {
             return;
         }
-        let tags: Vec<TagView> = view
+        let all = view.tags.len();
+        let tags: Vec<(usize, TagView)> = view
             .tags
             .iter()
-            .filter(|tag| tag.count > 0)
-            .cloned()
+            .enumerate()
+            .filter(|(_, tag)| tag.count > 0)
+            .map(|(index, tag)| (index, tag.clone()))
             .collect();
         if tags.is_empty() {
             return;
@@ -97,7 +201,7 @@ impl App {
             return;
         };
         super::ui::section(ui, "Tags");
-        for tag in tags {
+        for (index, tag) in tags {
             let response = super::ui::nav_row(
                 ui,
                 lucide_icons::Icon::Tag,
@@ -117,6 +221,7 @@ impl App {
                     tag: tag.id,
                 });
             }
+            response.context_menu(|ui| tag_menu(ui, &tag, index, all));
         }
     }
 }
@@ -318,5 +423,53 @@ mod tests {
                 Event::ClearTags { tab: 5 },
             ]
         );
+    }
+
+    #[test]
+    fn tags_are_made_moved_and_deleted_in_the_core_s_editor() {
+        let _guard = egui_mev_test::snapshot_lock();
+        while COMMANDS_QUEUE.pop().is_some() {}
+        let mut app = App {
+            tabs: Workspace::from_tabs(vec![TabData::from_path(&std::env::temp_dir())]),
+            ..Default::default()
+        };
+        let ctx = Context::default();
+        app.drain_command_queue(&ctx);
+        let names = |app: &App| -> Vec<String> {
+            app.tabs
+                .core_view()
+                .tags
+                .iter()
+                .map(|tag| tag.name.clone())
+                .collect()
+        };
+        let before = names(&app).len();
+
+        // As the Tags submenu's New tag… does.
+        send(Event::EditTag { tag: None });
+        run(&mut app, &ctx, "asked", &|app| {
+            app.display_modal == Some(super::super::commands::ModalWindow::TagEditor)
+        });
+        app.tabs.send_to_core(Event::SetTagDraft {
+            name: "Work".into(),
+            color: TagColor::Blue,
+        });
+        app.tabs.send_to_core(Event::ApplyTagDraft);
+        assert_eq!(names(&app).len(), before + 1);
+        let work = app
+            .tabs
+            .core_view()
+            .tags
+            .iter()
+            .find(|tag| tag.name == "Work")
+            .map(|tag| tag.id)
+            .expect("made");
+
+        // As a tag's sidebar menu does.
+        app.tabs.send_to_core(Event::MoveTag { tag: work, to: 0 });
+        assert_eq!(names(&app)[0], "Work");
+        app.tabs.send_to_core(Event::DeleteTag { tag: work });
+        assert!(!names(&app).contains(&"Work".to_owned()));
+        while COMMANDS_QUEUE.pop().is_some() {}
     }
 }

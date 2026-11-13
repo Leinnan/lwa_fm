@@ -252,6 +252,7 @@ impl App {
                 ModalWindow::ArchivePassword => self.archive_password_ui(ctx),
                 ModalWindow::Connect => self.connect_ui(ctx),
                 ModalWindow::HostKey => self.host_key_ui(ctx),
+                ModalWindow::TagEditor => self.tag_editor_ui(ctx),
                 ModalWindow::ConfirmEject => self.confirm_eject_ui(ctx),
                 ModalWindow::PluginForm => {
                     if self.plugins.form_ui(ctx) {

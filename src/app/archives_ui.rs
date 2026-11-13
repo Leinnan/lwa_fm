@@ -24,6 +24,8 @@ impl App {
             self.display_modal = Some(ModalWindow::ArchivePassword);
         } else if view.connect.is_some() {
             self.display_modal = Some(ModalWindow::Connect);
+        } else if view.tag_draft.is_some() {
+            self.display_modal = Some(ModalWindow::TagEditor);
         } else if self.compressing().is_some() {
             self.display_modal = Some(ModalWindow::Compress);
         }

@@ -81,6 +81,8 @@ pub enum ModalWindow {
     Connect,
     /// Is a server's key the right one?
     HostKey,
+    /// A tag's name and colour (the core's editor).
+    TagEditor,
 }
 impl Display for ModalWindow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -104,6 +106,7 @@ impl Display for ModalWindow {
             Self::ArchivePassword => write!(f, "Archive password"),
             Self::Connect => write!(f, "Connect to server"),
             Self::HostKey => write!(f, "Server key"),
+            Self::TagEditor => write!(f, "Tag"),
         }
     }
 }

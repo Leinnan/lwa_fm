@@ -3456,12 +3456,14 @@ id = "tags.manage"
 area = 27
 summary = "Tags are made, renamed, recoloured, reordered and deleted; they are kept with the app's state"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["tags_are_made_moved_and_deleted_in_the_core_s_editor"]
 windows = "done"
 events = ["EditTag", "SetTagDraft", "ApplyTagDraft", "CancelTagDraft", "DeleteTag", "MoveTag"]
 core_test = ["tags_are_made_renamed_recoloured_moved_deleted_and_kept"]
 windows_test = ["tags_are_given_from_the_selection_s_menu_and_kept_from_the_sidebar_s"]
-notes = "Not in the egui app. Seven tags to start with, one of each colour (TagColor); PersistedState.tags, where None (a state from before tags) leaves those seven. A tag's id is never given to another. The editor is the core's (ViewModel.tag_draft, with why the tag can't be kept: no name, a name of more than one word, a name another tag has). Deleting a tag takes it from every item. Windows: a dialog with the name and the colours; Edit, Move Up, Move Down, Delete Tag and New Tag in a tag's sidebar menu, New Tag in the Tags submenu"
+notes = "Not in the egui app before the core. egui: New tag… in the Tags submenu, and Edit tag…, Move up, Move down and Delete tag in a tag's sidebar menu, with the core's editor (name, colour, why it can't be kept). Seven tags to start with, one of each colour (TagColor); PersistedState.tags, where None (a state from before tags) leaves those seven. A tag's id is never given to another. The editor is the core's (ViewModel.tag_draft, with why the tag can't be kept: no name, a name of more than one word, a name another tag has). Deleting a tag takes it from every item. Windows: a dialog with the name and the colours; Edit, Move Up, Move Down, Delete Tag and New Tag in a tag's sidebar menu, New Tag in the Tags submenu"
 
 [[feature]]
 id = "tags.rows"
