@@ -139,6 +139,8 @@ impl MyTabViewer<'_> {
             })
             .unwrap_or_default();
         tab.view.headings = headings.iter().map(|(row, _)| *row).collect();
+        // A grid's layout is the grid's; the list goes by its lines.
+        tab.view.grid_layout = None;
         let heading_rows = tab.view.headings.clone();
         let line_of = |row: usize| crate::app::dock::line_of(&heading_rows, row);
         let at_line = |line: usize| crate::app::dock::row_or_heading(&heading_rows, line);

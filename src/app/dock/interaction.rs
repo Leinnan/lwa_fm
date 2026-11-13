@@ -215,8 +215,20 @@ impl MyTabViewer<'_> {
         if let Some(key) = key {
             let mods = select_mods(modifiers);
             let current = tab.selection.cursor().filter(|&row| row < len);
+            // A grouped grid goes by its lines: up and down keep the cell.
+            let layout = tab.view.grid_layout.clone().filter(|_| columns > 1);
+            let lines = |delta: usize, down: bool| -> Option<usize> {
+                let layout = layout.as_ref()?;
+                let delta = isize::try_from(delta).unwrap_or(isize::MAX);
+                Some(if down { delta } else { -delta })
+                    .map(|delta| layout.step(current.unwrap_or(0), delta))
+            };
             let target = |from: usize| -> Option<usize> {
                 Some(match key {
+                    Key::ArrowDown if layout.is_some() => lines(1, true)?,
+                    Key::ArrowUp if layout.is_some() => lines(1, false)?,
+                    Key::PageDown if layout.is_some() => lines(page_rows.max(1), true)?,
+                    Key::PageUp if layout.is_some() => lines(page_rows.max(1), false)?,
                     Key::ArrowDown => from.saturating_add(columns).min(last),
                     Key::ArrowUp => from.saturating_sub(columns),
                     Key::ArrowLeft if columns > 1 => from.saturating_sub(1),
@@ -382,7 +394,16 @@ fn rows_in(view: &ViewState, rect: Rect, len: usize) -> Vec<usize> {
             row
         };
         for column in 0..columns {
-            let index = row * columns + column;
+            // A grouped grid's cell may hold a heading, or nothing.
+            let index = match &view.grid_layout {
+                Some(layout) => match layout.lines.get(row).and_then(|line| line.get(column)) {
+                    Some(&crate::app::dock::GridCell::Entry(index)) => index,
+                    None if row >= layout.lines.len() => return rows,
+                    // A heading's cell, or past a short line's end.
+                    _ => continue,
+                },
+                None => row * columns + column,
+            };
             if index >= len {
                 return rows;
             }

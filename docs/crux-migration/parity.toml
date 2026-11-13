@@ -3160,11 +3160,13 @@ id = "listing.group.grid_keys"
 area = 1
 summary = "Arrow and page keys pass over headings: up and down keep the column or go as near as the line has, left and right run across groups"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["a_grouped_grid_starts_each_group_on_a_line_under_its_heading", "the_grid_puts_each_group_on_lines_of_its_own_and_arrows_keep_the_column", "group_headings_take_lines_of_their_own_before_their_rows"]
 windows = "done"
 core_test = ["a_folder_s_entries_are_put_into_groups_selected_by_group_and_ungrouped_again"]
 windows_test = ["arrows_pass_over_headings_in_the_list", "in_the_grid_a_heading_takes_the_first_cell_of_its_group", "a_group_s_first_entry_brings_its_heading_into_sight"]
-notes = "Not in the egui app. The shell's own geometry (windows/src/files/layout.rs); the core only moves the cursor to the row it is told"
+notes = "Not in the egui app before the core. egui: dock::GridLayout starts each group on a line, its heading in the first cell (clicked, it selects the group); up, down and the page keys keep the cell or go as near as the line has, past a heading; left and right run across groups; drag selection and scrolling to the cursor go by the same lines. The list draws headings on lines of their own. The shell's own geometry (windows/src/files/layout.rs); the core only moves the cursor to the row it is told"
 
 
 # 26. Results

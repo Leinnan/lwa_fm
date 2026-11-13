@@ -84,6 +84,37 @@ struct TileState {
 /// Scrolls the grid as little as possible to show `row`, drawn or not. Runs
 /// inside `show_rows`, the only place egui applies the request; `first` is
 /// the first row drawn there.
+/// A group's heading, in the cell before its first tile: clicked, it
+/// selects the group (the core does; egui takes the selection back).
+fn heading_tile(
+    ui: &mut Ui,
+    tab: crate::app::dock::TabId,
+    group: usize,
+    label: &str,
+    metrics: &GridMetrics,
+) {
+    let (rect, response) = ui.allocate_exact_size(metrics.tile, egui::Sense::click());
+    let color = ui.visuals().weak_text_color();
+    let galley = ui.painter().layout(
+        label.to_owned(),
+        egui::FontId::proportional(14.0),
+        color,
+        rect.width() - 8.0,
+    );
+    let at = egui::pos2(rect.left() + 4.0, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, color);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    if response.on_hover_text("Select this group").clicked() {
+        crate::app::commands::ActionToPerform::CoreEvent(Box::new(
+            dirfleet_core::app::Event::SelectGroup {
+                tab: tab.number(),
+                group: u32::try_from(group).unwrap_or(u32::MAX),
+            },
+        ))
+        .schedule();
+    }
+}
+
 fn scroll_to_grid_row(ui: &Ui, row: usize, first: usize, pitch: f32, height: f32) {
     let content_top = (first as f32).mul_add(-pitch, ui.max_rect().top());
     let top = (row as f32).mul_add(pitch, content_top);
@@ -98,11 +129,36 @@ impl MyTabViewer<'_> {
     // Keep the virtualized tile layout together, as in the list view.
     #[allow(clippy::too_many_lines)]
     pub(super) fn grid_view(&mut self, ui: &mut Ui, tab: &mut TabData) {
-        // Tiles take no group headings (yet): what the list drew goes.
-        tab.view.headings.clear();
         super::ensure_text_cache_style(ui);
         let metrics = GridMetrics::new(ui, self.assets.icon_size(), ui.available_width());
         let columns = metrics.columns;
+        // The core's groups, while the rows are the core's own: each starts
+        // a line, its heading in the first cell.
+        tab.view.headings.clear();
+        let groups: Vec<(usize, String)> = self
+            .core_cells
+            .get(&tab.id)
+            .filter(|cells| {
+                std::sync::Arc::ptr_eq(&cells.listing, &tab.listing)
+                    && cells.order_len == tab.visible_entries.len()
+            })
+            .map(|cells| {
+                cells
+                    .groups
+                    .iter()
+                    .map(|group| (group.first_row as usize, group.label.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let layout = (!groups.is_empty()).then(|| {
+            let starts: Vec<usize> = groups.iter().map(|(row, _)| *row).collect();
+            std::sync::Arc::new(crate::app::dock::GridLayout::new(
+                &starts,
+                tab.visible_entries.len(),
+                columns,
+            ))
+        });
+        tab.view.grid_layout.clone_from(&layout);
         // Keys first, so the moved cursor is drawn and scrolled to this frame.
         self.handle_keyboard_navigation(ui, tab, columns, tab.view.page_rows);
         let Some(header) = Self::begin_view(ui, tab) else {
@@ -110,7 +166,10 @@ impl MyTabViewer<'_> {
         };
         self.show_full_paths = tab.is_searching() || tab.deep_or_multiple_paths();
         let entries_len = tab.visible_entries.len();
-        let row_count = entries_len.div_ceil(columns);
+        let row_count = layout.as_ref().map_or_else(
+            || entries_len.div_ceil(columns),
+            |layout| layout.lines.len(),
+        );
         // `show_rows` puts each row `item_spacing.y` below the previous one.
         let row_pitch = metrics.tile.y + TILE_GAP;
         let ring_row = self.cursor_ring_row(tab);
@@ -141,7 +200,13 @@ impl MyTabViewer<'_> {
         let mut cursor_row = None;
         match header.scroll {
             Some(ScrollRequest::Offset(offset)) => area = area.vertical_scroll_offset(offset),
-            Some(ScrollRequest::Cursor(cursor)) => cursor_row = Some(cursor / columns),
+            Some(ScrollRequest::Cursor(cursor)) => {
+                cursor_row = Some(
+                    layout
+                        .as_ref()
+                        .map_or(cursor / columns, |layout| layout.line_of(cursor)),
+                );
+            }
             None => {}
         }
         let mut grid_left = None;
@@ -158,11 +223,23 @@ impl MyTabViewer<'_> {
                             ui.add_space(GRID_VIEW_PADDING);
                             grid_left.get_or_insert_with(|| ui.cursor().left());
 
-                            for col in 0..columns {
-                                let row_index = row * columns + col;
-                                if row_index >= entries_len {
-                                    break;
-                                }
+                            let cells: Vec<crate::app::dock::GridCell> =
+                                layout.as_ref().map_or_else(
+                                    || {
+                                        (row * columns..((row + 1) * columns).min(entries_len))
+                                            .map(crate::app::dock::GridCell::Entry)
+                                            .collect()
+                                    },
+                                    |layout| layout.lines[row].clone(),
+                                );
+                            for cell in cells {
+                                let row_index = match cell {
+                                    crate::app::dock::GridCell::Entry(row) => row,
+                                    crate::app::dock::GridCell::Heading(group) => {
+                                        heading_tile(ui, tab.id, group, &groups[group].1, &metrics);
+                                        continue;
+                                    }
+                                };
 
                                 let Some(val) = tab.entry_at(row_index) else {
                                     continue;

@@ -374,6 +374,9 @@ pub struct ViewState {
     pub tiles: Option<GridGeometry>,
     /// How the core groups the folder, while it lists it; `None` otherwise.
     pub group_by: Option<dirfleet_core::GroupBy>,
+    /// How a grouped grid was laid out when last drawn: each group on lines
+    /// of its own, its heading in the first cell. `None` when ungrouped.
+    pub grid_layout: Option<std::sync::Arc<GridLayout>>,
     /// The list's group headings, as of the last draw: each is drawn on a
     /// line of its own before the row (a position in `visible_entries`)
     /// that starts its group. Ascending; empty when nothing is grouped.
@@ -407,6 +410,88 @@ struct PopupOpened(pub Id, pub usize);
 impl Default for PopupOpened {
     fn default() -> Self {
         Self(Id::unique(0), usize::MAX)
+    }
+}
+
+/// What a cell of a grouped grid holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridCell {
+    /// The heading of the group at this place among the groups.
+    Heading(usize),
+    /// The row (a position in `visible_entries`).
+    Entry(usize),
+}
+
+/// A grouped grid: each group starts a line, its heading in the first cell,
+/// its rows after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridLayout {
+    pub lines: Vec<Vec<GridCell>>,
+    /// Where each row is: `(line, cell)`.
+    at: Vec<(usize, usize)>,
+}
+
+impl GridLayout {
+    /// The layout of `len` rows in `columns` columns, groups starting at the
+    /// rows in `headings` (ascending). Rows before the first heading go
+    /// first, without one.
+    pub fn new(headings: &[usize], len: usize, columns: usize) -> Self {
+        let columns = columns.max(1);
+        let mut lines: Vec<Vec<GridCell>> = Vec::new();
+        let mut at = vec![(0, 0); len];
+        let mut starts: Vec<(Option<usize>, usize)> = Vec::new();
+        if headings.first().is_none_or(|&first| first > 0) {
+            starts.push((None, 0));
+        }
+        starts.extend(
+            headings
+                .iter()
+                .enumerate()
+                .map(|(group, &row)| (Some(group), row)),
+        );
+        for (index, &(group, start)) in starts.iter().enumerate() {
+            let end = starts
+                .get(index + 1)
+                .map_or(len, |&(_, next)| next)
+                .min(len);
+            let mut line: Vec<GridCell> = group.map(GridCell::Heading).into_iter().collect();
+            for (row, place) in at.iter_mut().enumerate().take(end).skip(start) {
+                if line.len() == columns {
+                    lines.push(std::mem::take(&mut line));
+                }
+                *place = (lines.len(), line.len());
+                line.push(GridCell::Entry(row));
+            }
+            if !line.is_empty() {
+                lines.push(line);
+            }
+        }
+        Self { lines, at }
+    }
+
+    /// The line row `row` is on.
+    pub fn line_of(&self, row: usize) -> usize {
+        self.at.get(row).map_or(0, |&(line, _)| line)
+    }
+
+    /// The row `lines` lines down (up when negative) from `from`, in the
+    /// same cell or as near as that line has, past a heading.
+    pub fn step(&self, from: usize, lines: isize) -> usize {
+        let Some(&(line, cell)) = self.at.get(from) else {
+            return from;
+        };
+        let last = self.lines.len().saturating_sub(1);
+        let target = line.saturating_add_signed(lines).min(last);
+        let cells = &self.lines[target];
+        let cell = cell.min(cells.len().saturating_sub(1));
+        match cells.get(cell) {
+            Some(&GridCell::Entry(row)) => row,
+            // A heading's cell: the group's first row beside it.
+            _ => match cells.get(cell + 1) {
+                Some(&GridCell::Entry(row)) => row,
+                _ => from,
+            },
+        }
     }
 }
 
@@ -1849,7 +1934,56 @@ pub mod tests {
 
 #[cfg(test)]
 mod heading_tests {
-    use super::{line_of, row_or_heading};
+    use super::{GridCell, GridLayout, line_of, row_or_heading};
+
+    #[test]
+    fn a_grouped_grid_starts_each_group_on_a_line_under_its_heading() {
+        use GridCell::{Entry as E, Heading as H};
+        // Groups of 4 rows (0..4) and 2 rows (4..6), three columns.
+        let layout = GridLayout::new(&[0, 4], 6, 3);
+        assert_eq!(
+            layout.lines,
+            [
+                vec![H(0), E(0), E(1)],
+                vec![E(2), E(3)],
+                vec![H(1), E(4), E(5)],
+            ]
+        );
+        // Down keeps the cell, past the heading, or as near as the line has.
+        assert_eq!(
+            layout.step(0, 1),
+            3,
+            "row 0 is in the second cell, as row 3 is"
+        );
+        assert_eq!(
+            layout.step(1, 1),
+            3,
+            "row 1's cell is past row 3's line: its last"
+        );
+        assert_eq!(
+            layout.step(2, 1),
+            4,
+            "under row 2 is the heading: the row beside it"
+        );
+        assert_eq!(
+            layout.step(5, -1),
+            3,
+            "row 3's line is short: its last cell"
+        );
+        assert_eq!(layout.step(0, -1), 0, "nothing above the first line");
+        assert_eq!(
+            layout.step(3, 5),
+            4,
+            "down past the end: the same cell of the last line"
+        );
+        assert_eq!(layout.line_of(4), 2);
+        // Rows before the first heading go first, under none.
+        let layout = GridLayout::new(&[2], 4, 2);
+        assert_eq!(
+            layout.lines,
+            [vec![E(0), E(1)], vec![H(0), E(2)], vec![E(3)]]
+        );
+    }
 
     #[test]
     fn group_headings_take_lines_of_their_own_before_their_rows() {
