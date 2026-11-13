@@ -145,6 +145,12 @@ pub struct ApplicationSettings {
     /// The page shown when the dialog opens: the last one used.
     #[serde(skip)]
     category: SettingsCategory,
+    /// The core's commands and keyboard settings, while the dialog is open.
+    #[serde(skip)]
+    pub keyboard: crate::app::keyboard_ui::KeyboardCore,
+    /// The command whose shortcut the Keyboard page is changing.
+    #[serde(skip)]
+    shortcut_choice: Option<dirfleet_core::app::CommandId>,
     /// "Restore defaults" was clicked once on this page at this time and
     /// waits for the confirming click.
     #[serde(skip)]
@@ -183,6 +189,8 @@ impl Default for ApplicationSettings {
             verify_copies: false,
             plugins: crate::plugins::host::SettingsMap::new(),
             category: SettingsCategory::General,
+            keyboard: crate::app::keyboard_ui::KeyboardCore::default(),
+            shortcut_choice: None,
             restore_armed: None,
             clear_history_armed: None,
         }
@@ -446,7 +454,14 @@ impl ApplicationSettings {
                             SettingsCategory::Appearance => self.appearance_page(ui),
                             SettingsCategory::Files => self.files_page(ui),
                             SettingsCategory::Previews => self.previews_page(ui),
-                            SettingsCategory::Keyboard => crate::app::keymap::shortcut_rows(ui),
+                            SettingsCategory::Keyboard => {
+                                crate::app::keymap::shortcut_rows(ui);
+                                crate::app::keyboard_ui::editor(
+                                    ui,
+                                    &self.keyboard,
+                                    &mut self.shortcut_choice,
+                                );
+                            }
                             SettingsCategory::Plugins => {
                                 crate::plugins::ui::settings_page(ui, plugins, &mut self.plugins);
                             }

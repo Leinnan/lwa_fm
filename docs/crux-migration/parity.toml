@@ -3384,12 +3384,14 @@ id = "commands.rebind"
 area = 19
 summary = "Every command's shortcut can be changed, taken away or reset; what the user chose is kept between launches"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["a_shortcut_is_recorded_removed_and_given_away_through_the_core", "only_commands_egui_binds_can_be_changed", "a_shortcut_the_user_gave_in_the_core_replaces_the_command_s_own", "what_the_core_keeps_comes_back_in_the_next_run_without_its_windows"]
 windows = "done"
 events = ["EditShortcut", "SetShortcut", "ResetShortcut", "ResetAllShortcuts"]
 core_test = ["a_command_is_given_another_shortcut_which_is_kept_or_taken_away_or_reset", "a_shortcut_that_cannot_be_taken_is_refused_with_the_reason", "every_command_s_shortcut_reads_back_as_it_is_shown", "keys_that_move_and_the_system_s_own_are_refused", "shortcuts_are_read_back_as_the_app_shows_them", "a_command_may_have_a_key_that_types_nothing_but_not_one_that_types"]
 windows_test = ["a_chord_finds_its_command", "every_key_the_recorder_names_is_bound_by_that_name"]
-notes = "Not in the egui app. CommandView.shortcut is the shortcut a command has now, with key (a key and its modifiers, for binding), default_shortcut, customized and category; menus, the palette and plugin checks all use it. The app's own shortcuts are still the two tables of text (CommandId::mac_shortcut, other_shortcut), read by crate::shortcut::parse_shown; the user's are kept as PersistedState.keymap, by the command's name, written as Ctrl+Alt+K where Ctrl is Cmd on a Mac and Control the Mac's Control key, with an empty text for a shortcut taken away. What is kept and no longer reads, or names no command, is dropped on loading. Refused with a reason (KeymapView.error), recording going on: a key that types (letters and digits without Ctrl or Alt), the keys that move through lists and dialogs, the system's own combinations, and off the Mac plain Enter and Backspace. Shortcuts moved from plugins to crate::shortcut. Windows binds Chord::of(CommandView.key)"
+notes = "Not in the egui app before the core. egui: a Change shortcuts group under Settings > Keyboard (command, Record…, Remove, Reset, Reset all, the core's refusal and its question when another command has the keys), for the commands egui binds; shortcuts are shown as egui writes them, from CommandView.key. CommandView.shortcut is the shortcut a command has now, with key (a key and its modifiers, for binding), default_shortcut, customized and category; menus, the palette and plugin checks all use it. The app's own shortcuts are still the two tables of text (CommandId::mac_shortcut, other_shortcut), read by crate::shortcut::parse_shown; the user's are kept as PersistedState.keymap, by the command's name, written as Ctrl+Alt+K where Ctrl is Cmd on a Mac and Control the Mac's Control key, with an empty text for a shortcut taken away. What is kept and no longer reads, or names no command, is dropped on loading. Refused with a reason (KeymapView.error), recording going on: a key that types (letters and digits without Ctrl or Alt), the keys that move through lists and dialogs, the system's own combinations, and off the Mac plain Enter and Backspace. Shortcuts moved from plugins to crate::shortcut. Windows binds Chord::of(CommandView.key)"
 
 [[feature]]
 id = "commands.rebind_conflicts"

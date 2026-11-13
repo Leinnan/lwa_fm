@@ -37,6 +37,7 @@ mod disk_access;
 pub mod dock;
 mod drives_ui;
 pub mod file_ops;
+mod keyboard_ui;
 mod remote_ui;
 mod tags_ui;
 mod two_pane;
@@ -224,6 +225,11 @@ impl App {
         if let Some(modal) = &self.display_modal {
             match modal {
                 ModalWindow::Settings => {
+                    let view = self.tabs.core_view();
+                    self.settings.keyboard = keyboard_ui::KeyboardCore {
+                        commands: view.commands.clone(),
+                        keymap: view.keymap.clone(),
+                    };
                     self.settings.display(ctx, &mut self.plugins);
                 }
                 ModalWindow::Commands => {

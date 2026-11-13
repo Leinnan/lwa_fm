@@ -262,6 +262,23 @@ pub const UNBOUND: &[Command] = &[
     Command::CompareFolders,
 ];
 
+/// The core's commands egui binds: those whose shortcut can be changed here.
+pub fn rebindable() -> Vec<CommandId> {
+    let mut ids: Vec<CommandId> = Vec::new();
+    for command in BINDINGS
+        .iter()
+        .map(|binding| binding.command)
+        .chain(UNBOUND.iter().copied())
+    {
+        if let Some(id) = command.core_id()
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
 /// Keys handled by the file view itself, listed in the shortcut overlay.
 pub const VIEW_KEYS: &[(&str, &str)] = &[
     ("↑ ↓ ← →, Home, End, PgUp, PgDn", "Move between items"),
@@ -310,7 +327,7 @@ pub fn follow_core(commands: &[CommandView]) {
 }
 
 /// The core's key as an egui shortcut.
-fn shortcut_of(key: &dirfleet_core::app::KeyView) -> Option<egui::KeyboardShortcut> {
+pub fn shortcut_of(key: &dirfleet_core::app::KeyView) -> Option<egui::KeyboardShortcut> {
     let mut modifiers = Modifiers::NONE;
     if key.command {
         modifiers = modifiers.plus(Modifiers::COMMAND);
