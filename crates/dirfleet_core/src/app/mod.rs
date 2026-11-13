@@ -1474,6 +1474,11 @@ pub enum Event {
         tab: Option<u32>,
         operation: ShellOperation,
     },
+    /// The shell takes the shortcuts written for other systems on a Mac
+    /// too, with Cmd for Ctrl (the egui app). Sent once, at the start.
+    #[serde(skip)]
+    #[facet(skip)]
+    UseOtherShortcuts,
 }
 
 impl Event {
@@ -1557,6 +1562,7 @@ impl Event {
                 | Self::ResetAllShortcuts
                 | Self::ConfirmShortcut
                 | Self::CancelShortcut
+                | Self::UseOtherShortcuts
         )
     }
 
@@ -3025,7 +3031,8 @@ impl DirFleet {
             | Event::ResetShortcut { .. }
             | Event::ResetAllShortcuts
             | Event::ConfirmShortcut
-            | Event::CancelShortcut => Self::keymap_event(model, event),
+            | Event::CancelShortcut
+            | Event::UseOtherShortcuts => Self::keymap_event(model, event),
             Event::OpenDiskAccessSettings
             | Event::DismissDiskAccess { .. }
             | Event::RestartApp

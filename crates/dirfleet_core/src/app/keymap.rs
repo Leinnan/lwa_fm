@@ -13,7 +13,7 @@ use facet::Facet;
 use serde::{Deserialize, Serialize};
 
 use super::{CommandId, DirFleet, Effect, Event, Model};
-use crate::shortcut::{NAVIGATION_KEYS, Shortcut, parse_command};
+use crate::shortcut::{NAVIGATION_KEYS, Shortcut, parse_command, parse_shown};
 
 /// A shortcut's key and modifiers, for shells to bind without reading the
 /// text shown.
@@ -94,6 +94,9 @@ pub(super) struct Keymap {
     recording: Option<CommandId>,
     error: String,
     pending: Option<Pending>,
+    /// The shell takes the shortcuts written for other systems on a Mac
+    /// too, with Cmd for Ctrl: the egui app's own way.
+    other_keys: bool,
 }
 
 fn name_of(command: CommandId) -> String {
@@ -145,12 +148,42 @@ fn refused(shortcut: &Shortcut, mac: bool) -> Option<String> {
 }
 
 impl Keymap {
+    /// The app's shortcuts are the Mac's.
+    const fn mac(&self) -> bool {
+        cfg!(target_os = "macos") && !self.other_keys
+    }
+
+    /// The shortcut the app gives `command`.
+    pub(super) fn default_of(&self, command: CommandId) -> Option<Shortcut> {
+        parse_shown(if self.mac() {
+            command.mac_shortcut()
+        } else {
+            command.other_shortcut()
+        })
+    }
+
+    /// That shortcut as the app shows shortcuts; "" for none.
+    pub(super) fn default_shown(&self, command: CommandId) -> String {
+        if self.other_keys {
+            self.default_of(command)
+                .map(|shortcut| shortcut.display())
+                .unwrap_or_default()
+        } else {
+            command.shortcut().to_owned()
+        }
+    }
+
+    /// Takes the shortcuts written for other systems on a Mac too.
+    pub(super) const fn use_other_keys(&mut self) {
+        self.other_keys = true;
+    }
+
     /// The shortcut `command` has now: the user's, or the app's own.
     pub(super) fn shortcut(&self, command: CommandId) -> Option<Shortcut> {
         match self.overrides.get(&name_of(command)) {
             Some(text) if text.is_empty() => None,
             Some(text) => parse_command(text).ok(),
-            None => command.default_shortcut(),
+            None => self.default_of(command),
         }
     }
 
@@ -192,7 +225,7 @@ impl Keymap {
     /// Gives `command` the shortcut, or none: kept only when it is not
     /// what the app gives it anyway.
     fn give(&mut self, command: CommandId, shortcut: Option<Shortcut>) {
-        if shortcut == command.default_shortcut() {
+        if shortcut == self.default_of(command) {
             self.overrides.remove(&name_of(command));
         } else {
             self.overrides.insert(
@@ -248,10 +281,14 @@ impl DirFleet {
             }
             Event::ResetShortcut { command } => {
                 keymap.pending = None;
-                Self::bind(model, command, command.default_shortcut())
+                let default = keymap.default_of(command);
+                Self::bind(model, command, default)
             }
             Event::ResetAllShortcuts => {
-                *keymap = Keymap::default();
+                *keymap = Keymap {
+                    other_keys: keymap.other_keys,
+                    ..Keymap::default()
+                };
                 Self::keymap_changed(model)
             }
             Event::ConfirmShortcut => {
@@ -279,6 +316,10 @@ impl DirFleet {
                 model.keymap.give(pending.command, Some(pending.shortcut));
                 freed.and(Self::keymap_changed(model))
             }
+            Event::UseOtherShortcuts => {
+                keymap.use_other_keys();
+                Self::keymap_changed(model)
+            }
             Event::CancelShortcut => {
                 keymap.recording = None;
                 keymap.pending = None;
@@ -297,7 +338,7 @@ impl DirFleet {
         shortcut: Option<Shortcut>,
     ) -> Command<Effect, Event> {
         if let Some(shortcut) = shortcut {
-            if let Some(reason) = refused(&shortcut, cfg!(target_os = "macos")) {
+            if let Some(reason) = refused(&shortcut, model.keymap.mac()) {
                 model.keymap.error = reason;
                 return render();
             }
@@ -344,7 +385,6 @@ impl DirFleet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shortcut::parse_shown;
 
     #[test]
     fn every_command_s_shortcut_reads_back_as_it_is_shown() {

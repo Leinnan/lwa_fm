@@ -13008,3 +13008,48 @@ fn a_rust_shells_own_operation_is_queued_and_its_outcome_shared() {
     assert_eq!(shared.finished[0].affected_dirs, [PathBuf::from("/a")]);
     assert_eq!(app.view(&model).operations, Vec::new());
 }
+
+#[test]
+fn a_shell_can_take_the_other_systems_shortcuts_on_a_mac_too() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let _ = app.update(Event::UseOtherShortcuts, &mut model);
+    let back = |model: &Model| {
+        app.view(model)
+            .commands
+            .into_iter()
+            .find(|command| command.id == CommandId::Back)
+            .expect("Back")
+    };
+    let key = back(&model).key.expect("a key");
+    assert_eq!(
+        (key.key.as_str(), key.alt, key.command),
+        ("Left", true, false)
+    );
+    assert!(!back(&model).customized);
+    let _ = app.update(
+        Event::SetShortcut {
+            command: CommandId::Back,
+            text: "Ctrl+B".into(),
+        },
+        &mut model,
+    );
+    assert!(back(&model).customized);
+    let _ = app.update(Event::ResetAllShortcuts, &mut model);
+    let key = back(&model).key.expect("a key");
+    assert_eq!(
+        key.key, "Left",
+        "resetting keeps the other systems' shortcuts"
+    );
+    let _ = app.update(
+        Event::SetShortcut {
+            command: CommandId::Back,
+            text: "Alt+Left".into(),
+        },
+        &mut model,
+    );
+    assert!(
+        !back(&model).customized,
+        "the default given again is no customization"
+    );
+}

@@ -387,7 +387,7 @@ pub(super) fn command_views(keymap: &Keymap) -> Vec<CommandView> {
             label: id.label().to_owned(),
             shortcut: keymap.shown(id),
             key: keymap.shortcut(id).map(KeyView::from),
-            default_shortcut: id.shortcut().to_owned(),
+            default_shortcut: keymap.default_shown(id),
             customized: keymap.customized(id),
             category: id.category().to_owned(),
         })
