@@ -13103,3 +13103,56 @@ fn a_rust_shell_starts_batch_rename_of_the_items_it_names() {
     assert_eq!(view.changes, 2);
     assert_eq!(view.problems, 1, "x2.txt is taken in its folder");
 }
+
+#[test]
+fn a_rust_shells_whole_search_filters_and_walks_without_recording_undo() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    open(
+        &app,
+        &mut model,
+        tab,
+        "/x",
+        &[entry("report.pdf", false), entry("notes.txt", false)],
+    );
+    let set = |model: &mut Model, search: Option<Search>| {
+        app.update(
+            Event::SetSearch {
+                tab,
+                search: SharedSearch(search),
+            },
+            model,
+        )
+    };
+    let mut cmd = set(
+        &mut model,
+        Some(Search {
+            value: "notes".into(),
+            ..Search::default()
+        }),
+    );
+    let requests = reorders(&mut cmd);
+    assert_eq!(requests.len(), 1, "filtered without reading again");
+    assert!(walks(&mut cmd).is_empty());
+    let filter = requests[0].operation.view.filter.clone();
+    assert!(filter.is_some(), "the order is made for the search");
+    assert_eq!(shown(&app, &model).search.expect("open").text, "notes");
+    assert_eq!(app.view(&model).undo, None, "egui keeps its own history");
+
+    let mut cmd = set(
+        &mut model,
+        Some(Search {
+            value: "notes".into(),
+            depth: 3,
+            ..Search::default()
+        }),
+    );
+    assert_eq!(
+        walks(&mut cmd).len(),
+        1,
+        "a search through subfolders walks"
+    );
+    let _ = set(&mut model, None);
+    assert!(shown(&app, &model).search.is_none());
+}

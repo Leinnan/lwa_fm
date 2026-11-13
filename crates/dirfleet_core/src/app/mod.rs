@@ -93,7 +93,7 @@ pub use files::{
 };
 pub use finder::{
     ChipView, Clock, Delay, FilterChoice, FilterGroup, MatchLine, SearchHelpRow, SearchScope,
-    SearchView, SearchWalk, StopWalk, TextRange, WIDER_DEPTH, WalkUpdate,
+    SearchView, SearchWalk, SharedSearch, StopWalk, TextRange, WIDER_DEPTH, WalkUpdate,
 };
 pub use inspector::{InspectorView, ItemInfo, KindCount, SelectionSummary, SizeInfo};
 pub use keymap::{KeyView, KeymapView, ShortcutConflictView};
@@ -1488,6 +1488,15 @@ pub enum Event {
         tab: u32,
         sources: BatchSources,
     },
+    /// The tab's whole search, as a Rust shell keeps it (the egui app), or
+    /// none: the tab is filtered, walked and searched by content as its
+    /// own search would be, and no step is recorded for Undo.
+    #[serde(skip)]
+    #[facet(skip)]
+    SetSearch {
+        tab: u32,
+        search: SharedSearch,
+    },
 }
 
 impl Event {
@@ -1523,6 +1532,7 @@ impl Event {
         matches!(
             self,
             Self::SetSearchText { .. }
+                | Self::SetSearch { .. }
                 | Self::CommitSearchText { .. }
                 | Self::ToggleSearchFilter { .. }
                 | Self::RemoveSearchChip { .. }
