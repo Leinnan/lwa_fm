@@ -277,6 +277,41 @@ final class ShellEffectTests: XCTestCase {
         try await waitFor("the summary") { core.window(1)?.active.inspector?.summary?.count == 2 }
     }
 
+    func testTheInspectorWorksOutChecksumsAndComparesThem() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("dirfleet_checksums_\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let file = dir.appendingPathComponent("a.txt")
+        try Data("abc".utf8).write(to: file)
+        try Data("\(sha256)  a.txt\n".utf8).write(to: dir.appendingPathComponent("a.txt.sha256"))
+
+        let core = Core(picker: FakePicker(path: nil))
+        core.update(.newWindow(path: dir.path))
+        try await waitFor("the folder") { core.window(1)?.active.totalRows == 2 }
+        core.update(.setInspector(shown: true))
+        core.update(.click(tab: 1, row: 0, command: false, shift: false))
+        let checksums = { core.window(1)?.active.inspector?.item?.checksums }
+        try await waitFor("the file's checksums") { checksums() != nil }
+        XCTAssertEqual(core.window(1)?.active.inspector?.item?.name, "a.txt")
+
+        core.update(.computeChecksum(path: file.path, algorithm: .sha256))
+        try await waitFor("SHA-256") { checksums()?.rows.first { $0.algorithm == .sha256 }?.value == sha256 }
+
+        core.update(.verifyChecksum(path: file.path, expected: sha256.uppercased()))
+        try await waitFor("a match") { checksums()?.verdict == .match }
+        core.update(.verifyChecksum(path: file.path, expected: String(repeating: "0", count: 64)))
+        try await waitFor("a mismatch") { checksums()?.verdict == .mismatch }
+        core.update(.verifyChecksum(path: file.path, expected: ""))
+        try await waitFor("no comparison") { checksums()?.verdict == ChecksumVerdict.none }
+
+        let sidecar = try XCTUnwrap(checksums()?.sidecars.first)
+        XCTAssertTrue(sidecar.hasSuffix("a.txt.sha256"))
+        core.update(.verifySidecar(path: file.path, sidecar: sidecar))
+        try await waitFor("the checksum file's match") { checksums()?.verdict == .match }
+    }
+
     func testImagesGetThumbnailsInRowsTilesAndTheInspector() async throws {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent("dirfleet_thumbs_\(UUID().uuidString)")
@@ -485,6 +520,43 @@ final class ShellEffectTests: XCTestCase {
         settings.terminal = "Terminal"
         core.update(.changeSettings(settings: settings))
         try await waitFor("Terminal found again") { core.view.access.terminalFound }
+    }
+
+    func testContentSearchReadsFilesShowsTheMatchAndSkipsIgnoredOnes() async throws {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent("dirfleet_content_\(UUID().uuidString)")
+        let build = folder.appendingPathComponent("build")
+        try fm.createDirectory(at: build, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: folder) }
+        try Data("first line\nthe needle is here\n".utf8).write(to: folder.appendingPathComponent("a.txt"))
+        try Data("nothing to see\n".utf8).write(to: folder.appendingPathComponent("b.txt"))
+        try Data("a needle too\n".utf8).write(to: build.appendingPathComponent("c.txt"))
+        try Data("build/\n".utf8).write(to: folder.appendingPathComponent(".gitignore"))
+        // A .gitignore counts inside a repository.
+        try fm.createDirectory(at: folder.appendingPathComponent(".git"), withIntermediateDirectories: true)
+
+        let core = Core(picker: FakePicker(path: nil))
+        core.update(.newWindow(path: folder.path))
+        try await waitFor("the folder") { core.window(1)?.active.loading == false }
+        core.update(.setSearchText(tab: 1, text: "content:needle"))
+        try await waitFor("the term waiting for Return") { core.window(1)?.active.search?.contentPending == true }
+        core.update(.commitSearchText(tab: 1))
+        let done = { core.window(1)?.active.search?.searching == false && core.window(1)?.active.search?.contentPending == false }
+        try await waitFor("the folder's own match") { done() && core.window(1)?.active.totalRows == 1 }
+        let tab = try XCTUnwrap(core.window(1)?.active)
+        XCTAssertTrue(tab.showMatch)
+        let row = try XCTUnwrap(tab.rows.first { $0.name == "a.txt" })
+        XCTAssertEqual(row.matched, "the needle is here")
+        XCTAssertEqual(row.matchedLine, 2)
+        XCTAssertEqual(row.matchedHighlights, [NameRange(start: 4, end: 10)])
+
+        core.update(.setSearchDepth(tab: 1, depth: 3))
+        try await waitFor("the subfolder's match too") { done() && core.window(1)?.active.totalRows == 2 }
+        core.update(.setSearchIgnored(tab: 1, on: true))
+        try await waitFor("the ignored folder left out") {
+            done() && core.window(1)?.active.search?.skipIgnored == true && core.window(1)?.active.totalRows == 1
+        }
+        XCTAssertEqual(core.window(1)?.active.rows.first?.name, "a.txt")
     }
 
     func testSearchUndoNoResultsOffersAndEscape() async throws {
@@ -1161,6 +1233,940 @@ final class ShellEffectTests: XCTestCase {
         try await waitFor("the settings back") { again.view.settings.appearance == .dark }
         XCTAssertEqual(again.view.settings.iconSize, .large)
         XCTAssertFalse(again.view.settings.showTrash)
+    }
+
+    func testTwoPanesCopyIntoEachOtherAndRowsAreSelectedByPattern() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("dirfleet_panes_\(UUID().uuidString)")
+        let left = root.appendingPathComponent("left")
+        let right = root.appendingPathComponent("right")
+        try fm.createDirectory(at: left, withIntermediateDirectories: true)
+        try fm.createDirectory(at: right, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        for name in ["a.jpg", "b.jpg", "c.txt"] {
+            try Data(name.utf8).write(to: right.appendingPathComponent(name))
+        }
+
+        let core = Core(picker: FakePicker(path: nil))
+        core.update(.newWindow(path: left.path))
+        try await waitFor("the left folder") { core.window(1)?.active.loading == false }
+        core.update(.splitNew(tab: 1, side: .right))
+        try await waitFor("the second pane") { core.window(1)?.otherPane != nil }
+        let shown = try XCTUnwrap(core.window(1)?.active.id)
+        core.update(.navigate(tab: shown, path: right.path))
+        try await waitFor("the right folder") { core.window(1)?.active.totalRows == 3 }
+        XCTAssertEqual(core.window(1)?.otherPane?.path, left.path)
+        XCTAssertEqual(core.window(1)?.otherPane?.writable, true)
+        let active = { core.window(1)?.active }
+
+        core.update(.openSelectPattern(tab: shown))
+        try await waitFor("the dialog") { active()?.selectPattern != nil }
+        core.update(.setSelectPattern(tab: shown, text: "*.jpg"))
+        try await waitFor("two matches") { active()?.selectPattern?.matches == 2 }
+        core.update(.applySelectPattern(tab: shown, select: true))
+        try await waitFor("both pictures selected") { active()?.selectPattern == nil && active()?.selectedCount == 2 }
+
+        core.update(.copyToOtherPane(window: 1))
+        try await waitFor("the copies") {
+            fm.fileExists(atPath: left.appendingPathComponent("a.jpg").path)
+                && fm.fileExists(atPath: left.appendingPathComponent("b.jpg").path)
+        }
+        XCTAssertFalse(fm.fileExists(atPath: left.appendingPathComponent("c.txt").path))
+
+        let a = try XCTUnwrap(active()?.rows.first { $0.name == "a.jpg" }?.index)
+        core.update(.click(tab: shown, row: a, command: false, shift: false))
+        try await waitFor("one selected") { active()?.selectedCount == 1 }
+        core.update(.selectSameExtension(tab: shown))
+        try await waitFor("every picture") { active()?.selectedCount == 2 }
+
+        core.update(.mirrorToOtherPane(window: 1))
+        try await waitFor("the same folder beside") { core.window(1)?.otherPane?.path == right.path }
+        XCTAssertEqual(active()?.id, shown, "the focus stays")
+        core.update(.swapPanes(window: 1))
+        try await waitFor("the panes swapped") { core.window(1)?.active.id == shown }
+    }
+
+    func testDuplicatesAreFoundAndAllButOneOfEachSelected() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("dirfleet_dupes_\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        try Data("the same bytes".utf8).write(to: dir.appendingPathComponent("a.txt"))
+        try Data("the same bytes".utf8).write(to: dir.appendingPathComponent("b.txt"))
+        try Data("other bytes...".utf8).write(to: dir.appendingPathComponent("c.txt"))
+
+        let core = Core(picker: FakePicker(path: nil))
+        core.update(.newWindow(path: dir.path))
+        try await waitFor("the folder") { core.window(1)?.active.totalRows == 3 }
+        core.update(.findDuplicates(tab: 1, selected: false))
+        let results = { core.window(1)?.active.results }
+        try await waitFor("one set found") { results()?.running == false && results()?.sets == 1 }
+        let tab = try XCTUnwrap(core.window(1)?.active)
+        XCTAssertTrue(tab.path.isEmpty, "a results tab has no folder")
+        XCTAssertEqual(Set(tab.rows.map(\.name)), ["a.txt", "b.txt"])
+        core.update(.selectDuplicates(tab: tab.id, keep: .first))
+        try await waitFor("all but one selected") { core.window(1)?.active.selectedCount == 1 }
+        XCTAssertEqual(results()?.wholeSets, 0)
+        core.update(.selectAll(tab: tab.id))
+        try await waitFor("every copy selected") { results()?.wholeSets == 1 }
+    }
+
+    func testTwoFoldersAreComparedAndSyncedOneWay() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("dirfleet_compare_\(UUID().uuidString)")
+        let left = root.appendingPathComponent("left")
+        let right = root.appendingPathComponent("right")
+        try fm.createDirectory(at: left, withIntermediateDirectories: true)
+        try fm.createDirectory(at: right, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        try Data("old".utf8).write(to: left.appendingPathComponent("x.txt"))
+        try Data("newer".utf8).write(to: right.appendingPathComponent("x.txt"))
+        try Data("only here".utf8).write(to: right.appendingPathComponent("y.txt"))
+
+        let core = Core(picker: FakePicker(path: nil))
+        core.update(.newWindow(path: left.path))
+        try await waitFor("the left folder") { core.window(1)?.active.loading == false }
+        core.update(.splitNew(tab: 1, side: .right))
+        try await waitFor("the second pane") { core.window(1)?.otherPane != nil }
+        let beside = try XCTUnwrap(core.window(1)?.active.id)
+        core.update(.navigate(tab: beside, path: right.path))
+        try await waitFor("the right folder") { core.window(1)?.active.totalRows == 2 }
+
+        core.update(.compareFolders(window: 1))
+        let compare = { core.window(1)?.active.results?.compare }
+        try await waitFor("the differences") {
+            core.window(1)?.active.results?.running == false && compare()?.differences == 2
+        }
+        XCTAssertEqual(compare()?.toLeft.copies, 2)
+        XCTAssertEqual(compare()?.toLeft.replaces, 1)
+        let results = try XCTUnwrap(core.window(1)?.active.id)
+        core.update(.syncSelection(tab: results, toLeft: true))
+        try await waitFor("the question") { compare()?.asking != nil }
+        core.update(.answerSync(tab: results, choice: .replace))
+        try await waitFor("the left folder synced") {
+            (try? String(contentsOf: left.appendingPathComponent("x.txt"), encoding: .utf8)) == "newer"
+                && fm.fileExists(atPath: left.appendingPathComponent("y.txt").path)
+        }
+    }
+
+    func testTagsMarkRowsCountInTheSidebarAndListTheirItems() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("dirfleet_tags_\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        try Data("a".utf8).write(to: dir.appendingPathComponent("a.txt"))
+        try Data("b".utf8).write(to: dir.appendingPathComponent("b.txt"))
+        // Tags are kept beside the state file: away from the folder listed.
+        let state = fm.temporaryDirectory.appendingPathComponent("dirfleet_tags_state_\(UUID().uuidString)")
+        try fm.createDirectory(at: state, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: state) }
+        let stateFile = state.appendingPathComponent("state.json").path
+
+        let core = Core(picker: FakePicker(path: nil), stateFile: stateFile)
+        core.update(.started(open: dir.path, home: NSHomeDirectory()))
+        try await waitFor("the folder") {
+            core.window(1)?.active.loading == false && core.window(1)?.active.totalRows == 2 && !core.view.tags.isEmpty
+        }
+        let tab = try XCTUnwrap(core.window(1)?.active.id)
+        let red = try XCTUnwrap(core.view.tags.first)
+        let a = try XCTUnwrap(core.window(1)?.active.rows.first { $0.name == "a.txt" }?.index)
+        core.update(.click(tab: tab, row: a, command: false, shift: false))
+        core.update(.toggleTag(tab: tab, tag: red.id))
+        try await waitFor("the dot") { core.window(1)?.active.rows.first { $0.name == "a.txt" }?.tags == [red.color] }
+        XCTAssertEqual(core.window(1)?.active.selectionTags, [red.id])
+        try await waitFor("the count") { core.view.tags.first?.count == 1 }
+
+        core.update(.editTag(tag: nil))
+        try await waitFor("the editor") { core.view.tagDraft != nil }
+        core.update(.setTagDraft(name: "Taxes", color: .green))
+        try await waitFor("the name") { core.view.tagDraft?.name == "Taxes" }
+        core.update(.applyTagDraft)
+        try await waitFor("the new tag") { core.view.tags.contains { $0.name == "Taxes" && $0.color == .green } }
+
+        core.update(.openTag(tab: tab, tag: red.id))
+        try await waitFor("the tag's items") {
+            core.window(1)?.active.results?.tag?.id == red.id && core.window(1)?.active.totalRows == 1
+        }
+        XCTAssertEqual(core.window(1)?.active.rows.first?.name, "a.txt")
+    }
+
+    /// Runs /usr/bin/zip in `folder`.
+    private func zip(_ arguments: [String], in folder: URL) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        process.arguments = ["-q"] + arguments
+        process.currentDirectoryURL = folder
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0, "zip \(arguments)")
+    }
+
+    func testArchivesOpenAsFoldersAreExtractedMadeAndAskForTheirPassword() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("dirfleet_archives_\(UUID().uuidString)")
+        let docs = dir.appendingPathComponent("docs")
+        try fm.createDirectory(at: docs, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        try Data("inside".utf8).write(to: docs.appendingPathComponent("x.txt"))
+        try zip(["-r", "plain.zip", "docs"], in: dir)
+        try zip(["-r", "-P", "sesame", "locked.zip", "docs"], in: dir)
+        try fm.removeItem(at: docs)
+
+        let core = Core(picker: FakePicker(path: nil))
+        core.update(.newWindow(path: dir.path))
+        try await waitFor("the folder") { core.window(1)?.active.totalRows == 2 }
+        let active = { core.window(1)?.active }
+        let row = { (name: String) in active()?.rows.first { $0.name == name }?.index }
+
+        // Open: inside, nothing can be changed or handed to other apps.
+        core.update(.click(tab: 1, row: try XCTUnwrap(row("plain.zip")), command: false, shift: false))
+        try await waitFor("an archive selected") { active()?.canExtract == true }
+        core.update(.openSelection(tab: 1))
+        try await waitFor("the archive's top") { active()?.location.kind == .archive && row("docs") != nil }
+        XCTAssertFalse(active()?.location.caps.writable ?? true)
+        XCTAssertFalse(active()?.location.caps.realPaths ?? true)
+        core.update(.up(tab: 1))
+        try await waitFor("out again") { active()?.location.kind == .local && active()?.totalRows == 2 }
+
+        // Extract Here.
+        core.update(.click(tab: 1, row: try XCTUnwrap(row("plain.zip")), command: false, shift: false))
+        core.update(.extractHere(tab: 1))
+        try await waitFor("the extracted file") { fm.fileExists(atPath: docs.appendingPathComponent("x.txt").path) }
+
+        // Compress the folder that came out.
+        try await waitFor("the folder listed") { row("docs") != nil }
+        core.update(.click(tab: 1, row: try XCTUnwrap(row("docs")), command: false, shift: false))
+        core.update(.startCompress(tab: 1))
+        try await waitFor("the dialog") { active()?.compress != nil }
+        core.update(.setCompress(tab: 1, name: "packed", format: .zip))
+        try await waitFor("the name") { active()?.compress?.fileName == "packed.zip" }
+        core.update(.applyCompress(tab: 1))
+        try await waitFor("the new archive") { fm.fileExists(atPath: dir.appendingPathComponent("packed.zip").path) }
+
+        // A locked archive asks for its password when it is extracted.
+        try await waitFor("everything listed") { row("locked.zip") != nil && active()?.compress == nil }
+        core.update(.click(tab: 1, row: try XCTUnwrap(row("locked.zip")), command: false, shift: false))
+        core.update(.extractHere(tab: 1))
+        try await waitFor("the question") { core.view.archivePassword != nil }
+        core.update(.submitArchivePassword(password: Secret(text: "wrong")))
+        try await waitFor("asked again") { core.view.archivePassword?.wrong == true }
+        core.update(.submitArchivePassword(password: Secret(text: "sesame")))
+        // "docs" is taken, so it goes into a folder named after the archive.
+        try await waitFor("the locked archive extracted") {
+            core.view.archivePassword == nil
+                && fm.fileExists(atPath: dir.appendingPathComponent("locked/docs/x.txt").path)
+        }
+    }
+
+    func testShortcutsAreRebound_askedAboutWhenTaken_andReset() async throws {
+        let core = Core(picker: FakePicker(path: nil))
+        core.update(.newWindow(path: NSHomeDirectory()))
+        try await waitFor("the commands") { !core.view.commands.isEmpty }
+        let command = { (id: CommandId) in core.view.commands.first { $0.id == id } }
+        XCTAssertEqual(command(.newTab)?.shortcut, "⌘T")
+
+        core.update(.editShortcut(command: .swapPanes))
+        try await waitFor("recording") { core.view.keymap.recording == .swapPanes }
+        core.update(.setShortcut(command: .swapPanes, text: "Cmd+Shift+U"))
+        try await waitFor("the new key") { command(.swapPanes)?.key?.key == "U" }
+        XCTAssertEqual(command(.swapPanes)?.key?.shift, true)
+        XCTAssertEqual(command(.swapPanes)?.customized, true)
+        XCTAssertNil(core.view.keymap.recording)
+
+        // Another command's shortcut waits for a yes, then leaves it.
+        core.update(.editShortcut(command: .compareFolders))
+        core.update(.setShortcut(command: .compareFolders, text: "Cmd+T"))
+        try await waitFor("the question") { core.view.keymap.conflict != nil }
+        XCTAssertEqual(core.view.keymap.conflict?.command, .compareFolders)
+        core.update(.confirmShortcut)
+        try await waitFor("taken") { command(.compareFolders)?.shortcut == "⌘T" && command(.newTab)?.shortcut == "" }
+
+        core.update(.resetAllShortcuts)
+        try await waitFor("all back") { core.view.keymap.customized == 0 && command(.newTab)?.shortcut == "⌘T" }
+        XCTAssertEqual(command(.swapPanes)?.shortcut, "")
+    }
+
+    func testFilterTermsAreAddedAndASavedSearchIsEdited() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("dirfleet_filters_\(UUID().uuidString)")
+        let here = root.appendingPathComponent("here")
+        let there = root.appendingPathComponent("there")
+        try fm.createDirectory(at: here, withIntermediateDirectories: true)
+        try fm.createDirectory(at: there, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        for name in ["report.pdf", "report draft.txt", "notes.txt"] {
+            try Data("x".utf8).write(to: here.appendingPathComponent(name))
+        }
+        try Data("x".utf8).write(to: there.appendingPathComponent("report old.txt"))
+
+        let core = Core(picker: FakePicker(path: nil))
+        core.update(.newWindow(path: here.path))
+        let active = { core.window(1)?.active }
+        try await waitFor("the folder") { active()?.totalRows == 3 }
+        core.addSearchTerm(tab: 1, "ext:txt")
+        try await waitFor("text files only") { active()?.totalRows == 2 && active()?.search?.chips.count == 1 }
+        core.addSearchTerm(tab: 1, "-draft")
+        try await waitFor("the draft left out") { active()?.totalRows == 1 && active()?.rows.first?.name == "notes.txt" }
+        core.update(.closeSearch(tab: 1))
+        try await waitFor("the whole folder") { active()?.search == nil && active()?.totalRows == 3 }
+        core.addSearchTerm(tab: 1, "report")
+        core.addSearchTerm(tab: 1, "in:" + quoted(there.path))
+        try await waitFor("the other folder searched too") {
+            active()?.search?.searching == false && active()?.totalRows == 3
+        }
+
+        // Saved, then edited: another query, the favorites off.
+        core.update(.saveSearch(tab: 1, name: "Reports"))
+        try await waitFor("saved") { core.view.savedSearches.first?.name == "Reports" }
+        let saved = try XCTUnwrap(core.view.savedSearches.first)
+        core.update(.editSavedSearch(
+            id: saved.id, name: "PDF reports", text: "report ext:pdf",
+            caseSensitive: true, depth: 2, any: false, favorites: false
+        ))
+        try await waitFor("the edit kept") { core.view.savedSearches.first?.name == "PDF reports" }
+        let edited = try XCTUnwrap(core.view.savedSearches.first)
+        XCTAssertEqual(edited.text, "report ext:pdf")
+        XCTAssertTrue(edited.caseSensitive)
+        XCTAssertEqual(edited.depth, 2)
+        XCTAssertFalse(edited.summary.isEmpty)
+        core.update(.closeSearch(tab: 1))
+        core.update(.runSavedSearch(tab: 1, id: edited.id))
+        try await waitFor("the edited search run") { active()?.totalRows == 1 && active()?.rows.first?.name == "report.pdf" }
+    }
+
+    func testRowFolderAndTrashMenusHoldTheirItems() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("dirfleet_menus_\(UUID().uuidString)")
+        try fm.createDirectory(at: dir.appendingPathComponent("photos"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        try Data("x".utf8).write(to: dir.appendingPathComponent("a.txt"))
+
+        let core = Core(picker: FakePicker(path: nil))
+        core.update(.newWindow(path: dir.path))
+        let active = { core.window(1)?.active }
+        try await waitFor("the folder") { active()?.totalRows == 2 }
+        let titles = { (entries: [MenuEntry]) in entries.map(\.title).filter { !$0.isEmpty } }
+
+        // A folder's row: open, change, send, tags, favorites, duplicates.
+        let folder = try XCTUnwrap(active()?.rows.first { $0.name == "photos" }?.index)
+        core.update(.click(tab: 1, row: folder, command: false, shift: false))
+        try await waitFor("the folder selected") { active()?.selectedCount == 1 }
+        let row = titles(FileMenus.row(core: core, tab: try XCTUnwrap(active())))
+        for wanted in ["Open", "Open With…", "Rename", "Duplicate", "Compress…", "Move to \(core.view.trash.label)",
+                       "Move To", "Copy To", "Copy", "Cut", "Copy as Pathname", "Tags", "Show in Finder", "Get Info",
+                       "Find Duplicates in Selected Folders", "Add to Favorites"] {
+            XCTAssertTrue(row.contains(wanted), "the row menu has \(wanted): \(row)")
+        }
+        // Empty space: new items, paste, view, refresh, the folder's actions.
+        let empty = titles(FileMenus.emptyArea(core: core, tab: try XCTUnwrap(active())))
+        for wanted in ["New Folder", "New Text Document", "Paste", "View", "Refresh", "Open in Finder", "Copy as Pathname"] {
+            XCTAssertTrue(empty.contains(wanted), "the folder's menu has \(wanted): \(empty)")
+        }
+        // A Trash row: delete for good, show, copy the path.
+        let trash = titles(FileMenus.trashRow(core: core, tab: try XCTUnwrap(active())))
+        for wanted in ["Delete Immediately…", "Show in Finder", "Copy as Pathname"] {
+            XCTAssertTrue(trash.contains(wanted), "the Trash row menu has \(wanted): \(trash)")
+        }
+        // The toolbar's More menu.
+        let more = titles(FileMenus.more(core: core, tab: try XCTUnwrap(active())))
+        for wanted in ["Sort by", "Group by", "Show Inspector", "Refresh", "Go to Folder…", "Open in Terminal",
+                       "New Folder", "New Text Document", "Connect to Server…", "Commands…", "Keyboard Shortcuts"] {
+            XCTAssertTrue(more.contains(wanted), "the More menu has \(wanted): \(more)")
+        }
+        // The system's icons, for folders and by extension.
+        XCTAssertGreaterThan(FileIcons.icon(for: dir.path, isDir: true).size.width, 0)
+        XCTAssertGreaterThan(FileIcons.icon(for: dir.appendingPathComponent("a.txt").path, isDir: false).size.width, 0)
+        XCTAssertFalse(FileIcons.icon(for: "x.txt", isDir: false) === FileIcons.icon(for: "x", isDir: true))
+    }
+
+    func testDeletedDuplicatesLeaveTheResultsAndContentsAreCompared() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("dirfleet_dupes_gone_\(UUID().uuidString)")
+        let left = root.appendingPathComponent("left")
+        let right = root.appendingPathComponent("right")
+        try fm.createDirectory(at: left, withIntermediateDirectories: true)
+        try fm.createDirectory(at: right, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        try Data("same".utf8).write(to: left.appendingPathComponent("a.txt"))
+        try Data("same".utf8).write(to: left.appendingPathComponent("b.txt"))
+        // Alike in size and time, different in bytes: only reading tells.
+        try Data("1234".utf8).write(to: right.appendingPathComponent("a.txt"))
+        let when = try XCTUnwrap(fm.attributesOfItem(atPath: left.appendingPathComponent("a.txt").path)[.modificationDate])
+        try fm.setAttributes([.modificationDate: when], ofItemAtPath: right.appendingPathComponent("a.txt").path)
+
+        let core = Core(picker: FakePicker(path: nil))
+        core.update(.newWindow(path: left.path))
+        let active = { core.window(1)?.active }
+        try await waitFor("the folder") { active()?.totalRows == 2 }
+        core.update(.findDuplicates(tab: 1, selected: false))
+        try await waitFor("one set") { active()?.results?.running == false && active()?.results?.sets == 1 }
+        let results = try XCTUnwrap(active()?.id)
+        core.update(.selectDuplicates(tab: results, keep: .first))
+        try await waitFor("one copy selected") { active()?.selectedCount == 1 }
+        core.update(.deleteSelection(tab: results))
+        try await waitFor("no set left") { active()?.results?.sets == 0 && active()?.totalRows == 0 }
+
+        // Compare: by time and size the files are alike; read, they differ.
+        core.update(.navigate(tab: results, path: left.path))
+        try await waitFor("back in the folder") { active()?.results == nil && active()?.loading == false }
+        core.update(.splitNew(tab: results, side: .right))
+        try await waitFor("the second pane") { core.window(1)?.otherPane != nil }
+        let beside = try XCTUnwrap(active()?.id)
+        core.update(.navigate(tab: beside, path: right.path))
+        try await waitFor("the right folder") { active()?.totalRows == 1 }
+        core.update(.compareFolders(window: 1))
+        let compare = { active()?.results?.compare }
+        try await waitFor("compared") { active()?.results?.running == false && compare() != nil }
+        XCTAssertEqual(compare()?.differences, 0, "same size and time")
+        let tab = try XCTUnwrap(active()?.id)
+        core.update(.setCompareOptions(tab: tab, contents: true))
+        try await waitFor("read and told apart") {
+            compare()?.contents == true && active()?.results?.running == false && compare()?.differences == 1
+        }
+    }
+
+    func testTagsAreSearchedForAndFollowWhatIsRenamed() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("dirfleet_tag_search_\(UUID().uuidString)")
+        let state = fm.temporaryDirectory.appendingPathComponent("dirfleet_tag_search_state_\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: state, withIntermediateDirectories: true)
+        defer {
+            try? fm.removeItem(at: dir)
+            try? fm.removeItem(at: state)
+        }
+        for name in ["a.txt", "b.txt"] { try Data(name.utf8).write(to: dir.appendingPathComponent(name)) }
+
+        let core = Core(picker: FakePicker(path: nil), stateFile: state.appendingPathComponent("state.json").path)
+        core.update(.started(open: dir.path, home: NSHomeDirectory()))
+        let active = { core.window(1)?.active }
+        try await waitFor("the folder") { active()?.totalRows == 2 && !core.view.tags.isEmpty }
+        let tab = try XCTUnwrap(active()?.id)
+        let tag = try XCTUnwrap(core.view.tags.first)
+        let a = try XCTUnwrap(active()?.rows.first { $0.name == "a.txt" }?.index)
+        core.update(.click(tab: tab, row: a, command: false, shift: false))
+        core.update(.setTag(tab: tab, tag: tag.id, on: true))
+        try await waitFor("tagged") { core.view.tags.first?.count == 1 }
+        // The sidebar lists the tags, with how many items have each.
+        let tagsSection = { core.window(1)?.sidebar.first { $0.section == .tags } }
+        try await waitFor("the Tags section") { tagsSection()?.items.contains { $0.tag == tag.id } == true }
+
+        core.addSearchTerm(tab: tab, "tag:" + quoted(tag.name.lowercased()))
+        try await waitFor("found by its tag") { active()?.totalRows == 1 && active()?.rows.first?.name == "a.txt" }
+        core.update(.closeSearch(tab: tab))
+        try await waitFor("the whole folder") { active()?.search == nil && active()?.totalRows == 2 }
+
+        // Renamed in the app, it keeps its tag.
+        let row = try XCTUnwrap(active()?.rows.first { $0.name == "a.txt" }?.index)
+        core.update(.click(tab: tab, row: row, command: false, shift: false))
+        core.update(.startRename(tab: tab))
+        try await waitFor("renaming") { active()?.renaming != nil }
+        core.update(.rename(tab: tab, name: "renamed.txt"))
+        try await waitFor("renamed") { fm.fileExists(atPath: dir.appendingPathComponent("renamed.txt").path) }
+        try await waitFor("the tag followed") {
+            active()?.rows.first { $0.name == "renamed.txt" }?.tags == [tag.color]
+        }
+        core.update(.openTag(tab: tab, tag: tag.id))
+        try await waitFor("the tag's items") { active()?.results?.tag != nil && active()?.totalRows == 1 }
+        XCTAssertEqual(active()?.rows.first?.name, "renamed.txt")
+        XCTAssertEqual(active()?.results?.tag?.missing, 0)
+    }
+
+    func testBatchRenameFindsByExpressionChangesCaseAndSwapsNames() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("dirfleet_batch_\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        for name in ["IMG_001 trip.JPG", "IMG_002  trip.JPG"] {
+            try Data(name.utf8).write(to: dir.appendingPathComponent(name))
+        }
+        let core = Core(picker: FakePicker(path: nil))
+        core.update(.newWindow(path: dir.path))
+        let active = { core.window(1)?.active }
+        try await waitFor("the folder") { active()?.totalRows == 2 }
+        core.update(.selectAll(tab: 1))
+        core.update(.startRename(tab: 1))
+        try await waitFor("batch rename") { active()?.batchRename != nil }
+        let names = { active()?.batchRename?.items.map(\.new) ?? [] }
+        var fields = try XCTUnwrap(active()?.batchRename?.fields)
+        fields.find = "^IMG_(\\d+)"
+        fields.replace = "Day $1"
+        fields.regex = true
+        fields.scope = .name
+        fields.trim = true
+        fields.letterCase = .lower
+        core.update(.setBatchRename(tab: 1, fields: fields))
+        try await waitFor("the preview") { names() == ["day 001 trip.jpg", "day 002 trip.jpg"] }
+        fields.find = "("
+        core.update(.setBatchRename(tab: 1, fields: fields))
+        try await waitFor("the expression refused") { active()?.batchRename?.error.isEmpty == false }
+        fields.find = "^IMG_(\\d+)"
+        core.update(.setBatchRename(tab: 1, fields: fields))
+        try await waitFor("readable again") { active()?.batchRename?.error.isEmpty == true }
+        core.update(.applyBatchRename(tab: 1))
+        try await waitFor("renamed") { fm.fileExists(atPath: dir.appendingPathComponent("day 001 trip.jpg").path) }
+
+        // A name handed on down a line: a takes b's name while b moves on.
+        let chain = dir.appendingPathComponent("chain")
+        try fm.createDirectory(at: chain, withIntermediateDirectories: true)
+        for name in ["a.txt", "b.txt"] { try Data(name.utf8).write(to: chain.appendingPathComponent(name)) }
+        core.update(.navigate(tab: 1, path: chain.path))
+        try await waitFor("the chain folder") { active()?.path == chain.path && active()?.totalRows == 2 }
+        core.update(.selectAll(tab: 1))
+        core.update(.startRename(tab: 1))
+        try await waitFor("batch rename again") { active()?.batchRename != nil }
+        fields = try XCTUnwrap(active()?.batchRename?.fields)
+        fields.template = "{n}{ext}"
+        fields.find = "^1"
+        fields.replace = "b"
+        fields.regex = true
+        fields.scope = .whole
+        fields.trim = false
+        fields.letterCase = .keep
+        core.update(.setBatchRename(tab: 1, fields: fields))
+        try await waitFor("handed on") { names() == ["b.txt", "2.txt"] && active()?.batchRename?.problems == 0 }
+        core.update(.applyBatchRename(tab: 1))
+        try await waitFor("both renamed") {
+            (try? String(contentsOf: chain.appendingPathComponent("b.txt"), encoding: .utf8)) == "a.txt"
+                && (try? String(contentsOf: chain.appendingPathComponent("2.txt"), encoding: .utf8)) == "b.txt"
+        }
+    }
+
+    func testFolderSizesAndPictureDimensionsShowInTheList() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("dirfleet_sizes_\(UUID().uuidString)")
+        let folder = dir.appendingPathComponent("inside")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        try Data(repeating: 7, count: 300_000).write(to: folder.appendingPathComponent("big.bin"))
+        let picture = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 3, pixelsHigh: 2, bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        )?.representation(using: .png, properties: [:]))
+        try picture.write(to: dir.appendingPathComponent("dot.png"))
+
+        let core = Core(picker: FakePicker(path: nil))
+        core.update(.newWindow(path: dir.path))
+        let active = { core.window(1)?.active }
+        try await waitFor("the folder") { active()?.totalRows == 2 }
+        let cell = { (name: String, column: Column) -> String? in
+            guard let index = core.view.columns.dropFirst().firstIndex(where: { $0.column == column }),
+                  let row = active()?.rows.first(where: { $0.name == name }) else { return nil }
+            let at = core.view.columns.dropFirst().distance(from: core.view.columns.dropFirst().startIndex, to: index)
+            return at < row.cells.count ? row.cells[at] : nil
+        }
+        var settings = core.view.settings
+        settings.folderSizes = true
+        core.update(.changeSettings(settings: settings))
+        try await waitFor("the folder's size") { (cell("inside", .size) ?? "").contains("KB") }
+
+        if !core.view.columns.contains(where: { $0.column == .dimensions }) {
+            core.update(.toggleColumn(column: .dimensions))
+        }
+        try await waitFor("the picture's size in pixels") { cell("dot.png", .dimensions) == "3 × 2" }
+        core.update(.setInspector(shown: true))
+        let png = try XCTUnwrap(active()?.rows.first { $0.name == "dot.png" }?.index)
+        core.update(.click(tab: 1, row: png, command: false, shift: false))
+        try await waitFor("the inspector's dimensions") { active()?.inspector?.item?.dimensions == "3 × 2" }
+    }
+
+    func testAKeyPressIsWrittenAsTheCoreReadsShortcuts() throws {
+        func press(_ code: UInt16, _ characters: String, _ flags: NSEvent.ModifierFlags) throws -> String? {
+            shortcutText(try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil,
+                characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code
+            )))
+        }
+        XCTAssertEqual(try press(40, "k", [.command, .shift]), "Cmd+Shift+K")
+        XCTAssertEqual(try press(96, "", [.option]), "Alt+F5")
+        XCTAssertEqual(try press(43, ",", [.command, .control]), "Cmd+Control+Comma")
+        XCTAssertEqual(try press(126, "", [.command]), "Cmd+Up")
+        XCTAssertEqual(try press(51, "", [.command]), "Cmd+Backspace")
+    }
+
+    /// Starts `just apple-test`'s SFTP server on `root`: the process and its
+    /// port. Skips the test when it wasn't built.
+    private func sftpServer(serving root: URL) throws -> (Process, UInt16) {
+        guard let path = ProcessInfo.processInfo.environment["DIRFLEET_SFTP_SERVER"],
+              FileManager.default.isExecutableFile(atPath: path) else {
+            throw XCTSkip("no test SFTP server: run the tests with just apple-test")
+        }
+        let server = Process()
+        server.executableURL = URL(fileURLWithPath: path)
+        server.arguments = [root.path]
+        let output = Pipe()
+        server.standardOutput = output
+        server.standardInput = Pipe()
+        try server.run()
+        var line = Data()
+        while !line.contains(UInt8(ascii: "\n")) {
+            let more = output.fileHandleForReading.availableData
+            if more.isEmpty { break }
+            line.append(more)
+        }
+        let port = try XCTUnwrap(UInt16(String(decoding: line, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)))
+        return (server, port)
+    }
+
+    func testAServerIsConnectedTrustedBrowsedCopiedToAndFromAndChanged() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("dirfleet_server_\(UUID().uuidString)")
+        let served = root.appendingPathComponent("served")
+        let local = root.appendingPathComponent("local")
+        try fm.createDirectory(at: served.appendingPathComponent("docs"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: local, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        try Data("on the server".utf8).write(to: served.appendingPathComponent("readme.txt"))
+        try Data("from here".utf8).write(to: local.appendingPathComponent("upload.txt"))
+        let (server, port) = try sftpServer(serving: served)
+        defer { server.terminate() }
+
+        // No state file: passwords are kept in memory, not the keychain.
+        let core = Core(picker: FakePicker(path: nil))
+        core.update(.newWindow(path: local.path))
+        let active = { core.window(1)?.active }
+        try await waitFor("the local folder") { active()?.totalRows == 1 }
+        let tab = try XCTUnwrap(active()?.id)
+
+        core.update(.openConnect(tab: tab, edit: nil))
+        try await waitFor("the dialog") { core.view.connect != nil }
+        var fields = try XCTUnwrap(core.view.connect?.fields)
+        fields.name = "Test server"
+        fields.scheme = .sftp
+        fields.host = "127.0.0.1"
+        fields.port = "\(port)"
+        fields.user = "ann"
+        core.update(.setConnect(fields: fields))
+        core.update(.submitConnect(secret: Secret(text: "wrong"), remember: false))
+        try await waitFor("the server's key shown") { core.view.hostKey != nil }
+        XCTAssertFalse(core.view.hostKey?.fingerprint.isEmpty ?? true)
+        core.update(.acceptHostKey(accept: true))
+        try await waitFor("the wrong password refused") {
+            core.view.hostKey == nil && core.view.connect?.busy == false && core.view.connect?.error.isEmpty == false
+        }
+        core.update(.submitConnect(secret: Secret(text: "secret"), remember: true))
+        try await waitFor("the server's top") {
+            core.view.connect == nil && active()?.location.kind == .remote && active()?.totalRows == 2
+        }
+        let id = try XCTUnwrap(active()?.connection)
+        XCTAssertFalse(active()?.location.caps.trash ?? true, "a server has no Trash")
+        let drives = { core.window(1)?.sidebar.first { $0.section == .drives }?.items ?? [] }
+        try await waitFor("the server among the drives") { drives().contains { $0.title == "Test server" && $0.eject != nil } }
+        let row = { (name: String) in active()?.rows.first { $0.name == name }?.index }
+
+        // From the server: Copy To a folder here.
+        core.update(.click(tab: tab, row: try XCTUnwrap(row("readme.txt")), command: false, shift: false))
+        core.update(.copyTo(tab: tab, folder: local.path))
+        try await waitFor("brought here") {
+            (try? String(contentsOf: local.appendingPathComponent("readme.txt"), encoding: .utf8)) == "on the server"
+        }
+        // Copied on the server, pasted here: kept in the app.
+        core.update(.copySelection(tab: tab))
+        let serverPath = try XCTUnwrap(active()?.path)
+        core.update(.navigate(tab: tab, path: local.path))
+        try await waitFor("here again") { active()?.location.kind == .local && active()?.totalRows == 2 }
+        try fm.removeItem(at: local.appendingPathComponent("readme.txt"))
+        core.update(.refresh(tab: tab))
+        try await waitFor("listed again") { active()?.totalRows == 1 }
+        core.update(.paste(tab: tab))
+        try await waitFor("pasted from the server") { fm.fileExists(atPath: local.appendingPathComponent("readme.txt").path) }
+
+        // To the server: Copy To its folder.
+        try await waitFor("the paste listed") { row("upload.txt") != nil && active()?.totalRows == 2 }
+        core.update(.click(tab: tab, row: try XCTUnwrap(row("upload.txt")), command: false, shift: false))
+        core.update(.copyTo(tab: tab, folder: serverPath))
+        try await waitFor("sent there") {
+            (try? String(contentsOf: served.appendingPathComponent("upload.txt"), encoding: .utf8)) == "from here"
+        }
+
+        // Changes there: a new folder, a rename, a delete for good.
+        core.update(.disconnectServer(id: id))
+        core.update(.navigate(tab: tab, path: serverPath))
+        try await waitFor("back on the server, with the kept password") {
+            active()?.location.kind == .remote && active()?.totalRows == 3 && core.view.connect == nil
+        }
+        core.update(.click(tab: tab, row: try XCTUnwrap(row("upload.txt")), command: false, shift: false))
+        core.update(.startRename(tab: tab))
+        try await waitFor("renaming") { active()?.renaming != nil }
+        core.update(.rename(tab: tab, name: "uploaded.txt"))
+        try await waitFor("renamed there") { fm.fileExists(atPath: served.appendingPathComponent("uploaded.txt").path) }
+        try await waitFor("listed renamed") { row("uploaded.txt") != nil }
+        core.update(.click(tab: tab, row: try XCTUnwrap(row("uploaded.txt")), command: false, shift: false))
+        core.update(.deleteSelection(tab: tab))
+        try await waitFor("deleted there") { !fm.fileExists(atPath: served.appendingPathComponent("uploaded.txt").path) }
+        core.update(.newFolder(tab: tab))
+        try await waitFor("a new folder there") {
+            ((try? fm.contentsOfDirectory(atPath: served.path)) ?? []).count == 3
+        }
+
+        // Edited, then removed.
+        core.update(.openConnect(tab: tab, edit: id))
+        try await waitFor("the saved connection") { core.view.connect?.editing == true }
+        XCTAssertEqual(core.view.connect?.fields.host, "127.0.0.1")
+        core.update(.removeConnection(id: id))
+        try await waitFor("forgotten") { !drives().contains { $0.title == "Test server" } }
+    }
+
+    /// Runs `/usr/bin/hdiutil` with `arguments`.
+    private func hdiutil(_ arguments: [String]) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0, "hdiutil \(arguments)")
+    }
+
+    /// Copies to another volume are real copies, not APFS clones: they take
+    /// turns, pause, say how far they are, and are read back when asked.
+    func testCopiesToAnotherDriveTakeTurnsPauseAndAreVerified() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("dirfleet_queue_\(UUID().uuidString)")
+        let source = root.appendingPathComponent("source")
+        let mount = root.appendingPathComponent("drive")
+        try fm.createDirectory(at: source, withIntermediateDirectories: true)
+        try fm.createDirectory(at: mount, withIntermediateDirectories: true)
+        let image = root.appendingPathComponent("drive.dmg")
+        try hdiutil(["create", "-quiet", "-size", "900m", "-fs", "APFS", "-volname", "DirFleetTest", image.path])
+        try hdiutil(["attach", "-quiet", "-nobrowse", "-mountpoint", mount.path, image.path])
+        defer {
+            try? hdiutil(["detach", "-quiet", "-force", mount.path])
+            try? fm.removeItem(at: root)
+        }
+        // Big enough to still be copying while it is looked at.
+        let big = Data(repeating: 0x5A, count: 300 * 1024 * 1024)
+        try big.write(to: source.appendingPathComponent("first.bin"))
+        try big.write(to: source.appendingPathComponent("second.bin"))
+
+        let core = Core(picker: FakePicker(path: nil))
+        core.update(.newWindow(path: source.path))
+        let active = { core.window(1)?.active }
+        try await waitFor("the folder") { active()?.totalRows == 2 }
+        var settings = core.view.settings
+        settings.queueMode = .oneAtATime
+        settings.verifyCopies = true
+        core.update(.changeSettings(settings: settings))
+        try await waitFor("one at a time") { core.view.settings.queueMode == .oneAtATime }
+        let row = { (name: String) in active()?.rows.first { $0.name == name }?.index }
+        for name in ["first.bin", "second.bin"] {
+            core.update(.click(tab: 1, row: try XCTUnwrap(row(name)), command: false, shift: false))
+            core.update(.copyTo(tab: 1, folder: mount.path))
+        }
+        let operations = { core.view.operations }
+        try await waitFor("one copying, one waiting") {
+            operations().count == 2 && operations().contains { $0.state == .waiting }
+                && operations().contains { $0.state == .running }
+        }
+        let running = try XCTUnwrap(operations().first { $0.state == .running })
+        XCTAssertTrue(running.canPause)
+        core.update(.pauseOperation(id: running.id))
+        try await waitFor("paused, the other going") {
+            operations().first { $0.id == running.id }?.state == .paused
+                && operations().contains { $0.id != running.id && $0.state == .running }
+        }
+        try await waitFor("how far it is") { operations().contains { $0.detail.contains("MB") } }
+        core.update(.resumeOperation(id: running.id))
+        let deadline = Date().addingTimeInterval(60)
+        while !operations().isEmpty, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(operations().isEmpty, "both copies done")
+        for name in ["first.bin", "second.bin"] {
+            let copied = mount.appendingPathComponent(name)
+            XCTAssertEqual(try fm.attributesOfItem(atPath: copied.path)[.size] as? Int, big.count)
+        }
+        XCTAssertEqual(core.view.activity.filter { $0.text.contains("(verified)") }.count, 2, "\(core.view.activity.map(\.text))")
+    }
+
+    /// The clipboard as it was, put back when the test ends: the tests
+    /// below write the user's clipboard.
+    private func keepingTheClipboard() -> () -> Void {
+        let board = NSPasteboard.general
+        let saved: [NSPasteboardItem] = (board.pasteboardItems ?? []).map { item in
+            let copy = NSPasteboardItem()
+            for type in item.types {
+                if let data = item.data(forType: type) { copy.setData(data, forType: type) }
+            }
+            return copy
+        }
+        return {
+            board.clearContents()
+            if !saved.isEmpty { board.writeObjects(saved) }
+        }
+    }
+
+    func testCopyCutPasteAndCopyAsPathnameGoThroughTheClipboard() async throws {
+        let restore = keepingTheClipboard()
+        defer { restore() }
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("dirfleet_clipboard_\(UUID().uuidString)")
+        let from = root.appendingPathComponent("from")
+        let into = root.appendingPathComponent("into")
+        try fm.createDirectory(at: from, withIntermediateDirectories: true)
+        try fm.createDirectory(at: into, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        try Data("a".utf8).write(to: from.appendingPathComponent("a.txt"))
+        try Data("b".utf8).write(to: from.appendingPathComponent("b.txt"))
+
+        let core = Core(picker: FakePicker(path: nil))
+        core.update(.newWindow(path: from.path))
+        let active = { core.window(1)?.active }
+        try await waitFor("the folder") { active()?.totalRows == 2 }
+        let row = { (name: String) in active()?.rows.first { $0.name == name }?.index }
+        let board = NSPasteboard.general
+
+        // Copy as Pathname writes the path as text.
+        core.update(.click(tab: 1, row: try XCTUnwrap(row("a.txt")), command: false, shift: false))
+        core.update(.copyPaths(tab: 1))
+        try await waitFor("the path as text") {
+            board.string(forType: .string)?.hasSuffix("/from/a.txt") == true
+        }
+        // Copy writes the file, as Finder reads it; Paste Into a folder copies it there.
+        core.update(.copySelection(tab: 1))
+        try await waitFor("the file on the clipboard") {
+            (board.readObjects(forClasses: [NSURL.self]) as? [URL])?.first?.lastPathComponent == "a.txt"
+        }
+        core.update(.pasteInto(tab: 1, folder: into.path))
+        try await waitFor("pasted into the folder") { fm.fileExists(atPath: into.appendingPathComponent("a.txt").path) }
+        XCTAssertTrue(fm.fileExists(atPath: from.appendingPathComponent("a.txt").path), "a copy leaves the original")
+
+        // Cut: dimmed and counted until pasted, then moved.
+        core.update(.click(tab: 1, row: try XCTUnwrap(row("b.txt")), command: false, shift: false))
+        core.update(.cutSelection(tab: 1))
+        try await waitFor("cut, dimmed and counted") {
+            core.view.cutCount == 1 && active()?.rows.first { $0.name == "b.txt" }?.cut == true
+        }
+        core.update(.navigate(tab: 1, path: into.path))
+        try await waitFor("the other folder") { active()?.path == into.path }
+        core.update(.paste(tab: 1))
+        try await waitFor("moved") {
+            fm.fileExists(atPath: into.appendingPathComponent("b.txt").path)
+                && !fm.fileExists(atPath: from.appendingPathComponent("b.txt").path)
+        }
+        try await waitFor("nothing cut any more") { core.view.cutCount == 0 }
+    }
+
+    func testADropAsksWhetherToMoveOrCopyWhenTheSettingSaysSo() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("dirfleet_drop_\(UUID().uuidString)")
+        let into = root.appendingPathComponent("into")
+        try fm.createDirectory(at: into, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let one = root.appendingPathComponent("one.txt")
+        let two = root.appendingPathComponent("two.txt")
+        try Data("1".utf8).write(to: one)
+        try Data("2".utf8).write(to: two)
+
+        let core = Core(picker: FakePicker(path: nil))
+        core.update(.newWindow(path: into.path))
+        try await waitFor("the folder") { core.window(1)?.active.loading == false }
+        var settings = core.view.settings
+        settings.confirmDrop = true
+        core.update(.changeSettings(settings: settings))
+        try await waitFor("asking") { core.view.settings.confirmDrop }
+        var asked: [Int] = []
+        var answer: Bool? = nil
+        core.askMoveOrCopy = { count in
+            asked.append(count)
+            return answer
+        }
+        XCTAssertFalse(core.dropItems(tab: 1, urls: [one], target: nil), "cancelled")
+        answer = false
+        XCTAssertTrue(core.dropItems(tab: 1, urls: [one], target: nil))
+        try await waitFor("copied") {
+            fm.fileExists(atPath: into.appendingPathComponent("one.txt").path) && fm.fileExists(atPath: one.path)
+        }
+        answer = true
+        XCTAssertTrue(core.dropItems(tab: 1, urls: [two], target: nil))
+        try await waitFor("moved") {
+            fm.fileExists(atPath: into.appendingPathComponent("two.txt").path) && !fm.fileExists(atPath: two.path)
+        }
+        XCTAssertEqual(asked, [1, 1, 1])
+    }
+
+    func testTheTrashOffersNoEdits() async throws {
+        let core = Core(picker: FakePicker(path: nil))
+        core.update(.newWindow(path: NSHomeDirectory()))
+        try await waitFor("the window") { core.window(1) != nil }
+        core.update(.openTrash(tab: 1))
+        try await waitFor("the Trash") { core.window(1)?.active.inTrash == true }
+        let tab = try XCTUnwrap(core.window(1)?.active)
+        let entries = FileMenus.row(core: core, tab: tab)
+        let enabled = { (title: String) in entries.first { $0.title.hasPrefix(title) }?.enabled }
+        XCTAssertEqual(enabled("Rename"), false)
+        XCTAssertEqual(enabled("Copy"), false)
+        XCTAssertEqual(enabled("Cut"), false)
+        XCTAssertEqual(enabled("Move To"), false)
+        XCTAssertEqual(enabled("Copy To"), false)
+        let empty = FileMenus.emptyArea(core: core, tab: tab).map(\.title)
+        XCTAssertFalse(empty.contains("New Folder"))
+        XCTAssertFalse(empty.contains("Paste"))
+    }
+
+    func testVideosGetADurationDimensionsAndAPoster() async throws {
+        let ffmpeg = "/opt/homebrew/bin/ffmpeg"
+        guard FileManager.default.isExecutableFile(atPath: ffmpeg) else {
+            throw XCTSkip("no FFmpeg at \(ffmpeg)")
+        }
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("dirfleet_video_\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let video = dir.appendingPathComponent("clip.mp4")
+        let make = Process()
+        make.executableURL = URL(fileURLWithPath: ffmpeg)
+        make.arguments = ["-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=3:size=64x48:rate=10",
+                          "-pix_fmt", "yuv420p", video.path]
+        try make.run()
+        make.waitUntilExit()
+        XCTAssertEqual(make.terminationStatus, 0)
+
+        let core = Core(picker: FakePicker(path: nil))
+        core.update(.newWindow(path: dir.path))
+        let active = { core.window(1)?.active }
+        try await waitFor("the folder") { active()?.totalRows == 1 }
+        for column in [Column.duration, .dimensions] where !core.view.columns.contains(where: { $0.column == column }) {
+            core.update(.toggleColumn(column: column))
+        }
+        let cell = { (column: Column) -> String? in
+            let shown = Array(core.view.columns.dropFirst())
+            guard let at = shown.firstIndex(where: { $0.column == column }), let row = active()?.rows.first,
+                  at < row.cells.count else { return nil }
+            return row.cells[at]
+        }
+        try await waitFor("the duration and the size in pixels") { cell(.duration) == "0:03" && cell(.dimensions) == "64 × 48" }
+        core.update(.setInspector(shown: true))
+        core.update(.click(tab: 1, row: 0, command: false, shift: false))
+        try await waitFor("the inspector's facts") { active()?.inspector?.item?.duration == "0:03" }
+        try await waitFor("a poster") { active()?.rows.first?.thumbnail.isEmpty == false }
+    }
+
+    func testTheFilesSettingsComeBackOnTheNextStart() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("dirfleet_files_settings_\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let stateFile = dir.appendingPathComponent("state.json").path
+
+        let core = Core(picker: FakePicker(path: nil), stateFile: stateFile)
+        core.update(.started(open: dir.path, home: NSHomeDirectory()))
+        try await waitFor("the window") { core.window(1) != nil }
+        var settings = core.view.settings
+        settings.browseArchives = !settings.browseArchives
+        settings.verifyCopies = !settings.verifyCopies
+        settings.folderSizes = !settings.folderSizes
+        settings.showTags = !settings.showTags
+        settings.queueMode = .oneAtATime
+        core.update(.changeSettings(settings: settings))
+        try await waitFor("the settings applied") { core.view.settings.queueMode == .oneAtATime }
+        try await waitFor("the save") { fm.fileExists(atPath: stateFile) }
+        core.update(.quitting)
+
+        let again = Core(picker: FakePicker(path: nil), stateFile: stateFile)
+        again.update(.started(open: nil, home: NSHomeDirectory()))
+        try await waitFor("the settings back") { again.view.settings.queueMode == .oneAtATime }
+        XCTAssertEqual(again.view.settings, settings)
     }
 
     func testASavedSearchShowsInTheSidebarAndRunsAgain() async throws {

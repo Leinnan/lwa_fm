@@ -36,9 +36,25 @@ fn one_form(path: &str) -> String {
     let form = crate::paths::canonical_string(Path::new(path));
     if cfg!(windows) {
         form.to_lowercase()
+    } else if cfg!(target_os = "macos") {
+        without_private(form)
     } else {
         form
     }
+}
+
+/// On macOS `/var`, `/tmp` and `/etc` are links into `/private`: a folder
+/// opened by one name is listed by the other.
+fn without_private(form: String) -> String {
+    for linked in ["/var", "/tmp", "/etc"] {
+        if let Some(rest) = form.strip_prefix("/private").filter(|rest| {
+            rest.strip_prefix(linked)
+                .is_some_and(|after| after.is_empty() || after.starts_with('/'))
+        }) {
+            return rest.to_owned();
+        }
+    }
+    form
 }
 
 impl TagStore {
@@ -357,6 +373,22 @@ mod tests {
             panic!("a listing");
         };
         assert_eq!(order.len(), 1);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_folder_listed_through_private_finds_the_tags_given_by_its_other_name() {
+        let store = TagStore::load(None);
+        let _ = store.apply(&TagOp::Names(vec![(1, "Red".to_owned())]));
+        let _ = store.apply(&TagOp::Set {
+            paths: vec!["/var/folders/x/a.txt".to_owned(), "/private/tmp/b.txt".to_owned()],
+            tag: 1,
+            on: true,
+        });
+        let red = ["red".to_owned()];
+        assert!(store.has_all("/private/var/folders/x/a.txt", &red));
+        assert!(store.has_all("/tmp/b.txt", &red));
+        assert!(!store.has_all("/private/variable/a.txt", &red), "only the linked folders");
     }
 
     #[test]

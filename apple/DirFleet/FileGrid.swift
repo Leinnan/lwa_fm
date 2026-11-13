@@ -60,6 +60,8 @@ final class FileGridView: NSView, NSDraggingSource, NSViewToolTipOwner, NSUserIn
     /// Plays the one tile whose preview plays.
     private let player = NSImageView()
     private var playing: String?
+    /// The group headings drawn, by group.
+    private var headingLabels: [Int: NSTextField] = [:]
 
     init(owner: FolderController) {
         self.owner = owner
@@ -144,7 +146,7 @@ final class FileGridView: NSView, NSDraggingSource, NSViewToolTipOwner, NSUserIn
         let (icon, detail) = metrics
         let tile = CGSize(width: icon + 40, height: icon + 40 + (detail ? 16 : 0))
         let width = clip.bounds.width
-        placement = TilePlacement(width: width, tile: tile, spacing: 12, padding: 12, count: tab.totalRows)
+        placement = TilePlacement(width: width, tile: tile, spacing: 12, padding: 12, count: tab.totalRows, groups: tab.groups)
         let insets = scroll.contentInsets
         let size = NSSize(width: width, height: max(placement.height, clip.bounds.height - insets.top - insets.bottom))
         if frame.size != size {
@@ -198,11 +200,38 @@ final class FileGridView: NSView, NSDraggingSource, NSViewToolTipOwner, NSUserIn
         for (slot, tile) in tiles.enumerated() where !used[slot] && !tile.isHidden {
             tile.isHidden = true
         }
+        placeHeadings(in: clip, tab: tab)
         let sight = placement.inSight(from: clip.minY, height: clip.height)
         if !sight.isEmpty {
             owner.rowsInSight(first: sight.lowerBound, count: UInt32(sight.count))
         }
         placePlayer(in: range, icon: icon)
+    }
+
+    /// A label in the first cell of each group's first line, for the lines
+    /// drawn; the others are taken away.
+    private func placeHeadings(in clip: NSRect, tab: TabViewModel) {
+        let shown = Set(placement.headings(from: clip.minY, height: clip.height))
+        for (group, label) in headingLabels where !shown.contains(group) {
+            label.removeFromSuperview()
+            headingLabels[group] = nil
+        }
+        for group in shown where group < tab.groups.count {
+            let label = headingLabels[group] ?? {
+                let label = NSTextField(wrappingLabelWithString: "")
+                label.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
+                label.textColor = .secondaryLabelColor
+                label.maximumNumberOfLines = 3
+                addSubview(label)
+                headingLabels[group] = label
+                return label
+            }()
+            let heading = tab.groups[group]
+            let text = "\(heading.label)\n\(heading.count) \(heading.count == 1 ? "item" : "items")"
+            if label.stringValue != text { label.stringValue = text }
+            let frame = placement.headingFrame(of: group).insetBy(dx: 6, dy: 12)
+            if label.frame != frame { label.frame = frame }
+        }
     }
 
     private func resizePool(_ pool: Int) {
@@ -339,6 +368,13 @@ final class FileGridView: NSView, NSDraggingSource, NSViewToolTipOwner, NSUserIn
         owner.activate()
         window?.makeFirstResponder(self)
         let point = convert(event.locationInWindow, from: nil)
+        // A plain press on a group's heading selects the group.
+        if let group = placement.heading(at: point), !event.modifierFlags.contains(.control) {
+            pressed = nil
+            owner.core.update(.selectGroup(tab: tab.id, group: group))
+            owner.core.refreshNow()
+            return
+        }
         let index = placement.index(at: point)
         let flags = event.modifierFlags
         if flags.contains(.control) {
@@ -399,22 +435,37 @@ final class FileGridView: NSView, NSDraggingSource, NSViewToolTipOwner, NSUserIn
             super.keyDown(with: event)
             return
         }
-        let columns = Int(placement.columns)
         let total = Int(tab.totalRows)
         let visible = enclosingScrollView?.contentView.bounds.height ?? 0
-        let page = max(1, Int(visible / placement.rowHeight)) * columns
+        let pageLines = max(1, Int(visible / placement.rowHeight))
         let current = (tab.cursor ?? tab.selection.first?.start).map { Int($0) }
+        /// Lines up (negative) or down from the cursor, keeping its column
+        /// or going as near as the line has; past a heading, and to the
+        /// last tile from a line above a short last line.
+        func lines(_ by: Int) -> Int? {
+            guard let current else { return nil }
+            let (line, column) = placement.position(of: UInt32(current))
+            let wanted = Int(line) + by
+            if wanted < 0 { return by <= -pageLines ? 0 : current }
+            if wanted >= Int(placement.rows) { return by >= pageLines || Int(line) + 1 < Int(placement.rows) ? total - 1 : current }
+            // One column: a heading has its line to itself; step past it.
+            var at = wanted
+            while at >= 0, at < Int(placement.rows) {
+                if let entry = placement.entry(line: UInt32(at), column: column) { return Int(entry) }
+                at += by < 0 ? -1 : 1
+            }
+            return current
+        }
         var target: Int
         switch event.keyCode {
-        case 123: target = current.map { $0 - 1 } ?? total - 1 // Left
+        case 123: target = current.map { $0 - 1 } ?? total - 1 // Left, across groups
         case 124: target = current.map { $0 + 1 } ?? 0 // Right
-        case 126: target = current.map { $0 >= columns ? $0 - columns : $0 } ?? total - 1 // Up
-        case 125: // Down, to the last tile from the row above a short last row
-            target = current.map { $0 + columns < total ? $0 + columns : ($0 / columns < (total - 1) / columns ? total - 1 : $0) } ?? 0
+        case 126: target = lines(-1) ?? total - 1 // Up
+        case 125: target = lines(1) ?? 0 // Down
         case 115: target = 0 // Home
         case 119: target = total - 1 // End
-        case 116: target = current.map { $0 - page } ?? 0 // Page Up
-        case 121: target = current.map { $0 + page } ?? total - 1 // Page Down
+        case 116: target = lines(-pageLines) ?? 0 // Page Up
+        case 121: target = lines(pageLines) ?? total - 1 // Page Down
         default:
             super.keyDown(with: event)
             return
@@ -570,7 +621,7 @@ final class TileView: NSView {
         scale = newScale
         guard moved || sized || new != old || newPath != path else { return }
         row = new
-        if new?.name != old?.name || new?.highlights != old?.highlights { name = nil }
+        if new?.name != old?.name || new?.highlights != old?.highlights || new?.tags != old?.tags { name = nil }
         if (new?.cut == true) != (old?.cut == true) { alphaValue = new?.cut == true ? 0.5 : 1 }
         needsDisplay = true
         guard sized || newPath != path || new?.thumbnail != thumbnail || new?.isDir != old?.isDir else { return }
@@ -656,7 +707,10 @@ final class TileView: NSView {
         let text = NSRect(x: 2, y: Self.top + icon + 4, width: bounds.width - 4, height: 32)
         if !renaming {
             if name == nil {
-                name = highlighted(row.name, row.highlights, font: Self.nameFont, attributes: Self.nameAttributes)
+                name = withTagDots(
+                    highlighted(row.name, row.highlights, font: Self.nameFont, attributes: Self.nameAttributes),
+                    row.tags, font: Self.nameFont
+                )
             }
             name?.draw(with: text, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
         }
@@ -699,8 +753,16 @@ final class TileView: NSView {
 }
 
 /// Where tiles go for a width: columns spread over it, as an adaptive
-/// `GridItem` spreads them.
+/// `GridItem` spreads them. With groups, each group starts a line, its
+/// heading in the line's first cell, and every line keeps one height.
 struct TilePlacement {
+    /// A group's entries and the line its heading starts.
+    struct Section {
+        let first: UInt32
+        let count: UInt32
+        let line: UInt32
+    }
+
     let columns: UInt32
     let columnWidth: CGFloat
     let rowHeight: CGFloat
@@ -708,59 +770,166 @@ struct TilePlacement {
     let spacing: CGFloat
     let padding: CGFloat
     let count: UInt32
+    /// The groups, or one section of every entry with no heading.
+    let sections: [Section]
+    /// 1 when sections have headings, taking their first cell.
+    let lead: UInt32
+    /// How many lines the tiles take.
+    let rows: UInt32
 
-    init(width: CGFloat, tile: CGSize, spacing: CGFloat, padding: CGFloat, count: UInt32) {
+    init(width: CGFloat, tile: CGSize, spacing: CGFloat, padding: CGFloat, count: UInt32, groups: [GroupView] = []) {
         let usable = max(tile.width, width - 2 * padding)
-        columns = max(1, UInt32((usable + spacing) / (tile.width + spacing)))
+        let columns = max(1, UInt32((usable + spacing) / (tile.width + spacing)))
+        self.columns = columns
         columnWidth = (usable - CGFloat(columns - 1) * spacing) / CGFloat(columns)
         rowHeight = tile.height + spacing
         self.tile = tile
         self.spacing = spacing
         self.padding = padding
         self.count = count
+        let lines = GroupLines(groups: groups, total: count)
+        lead = lines.headed ? 1 : 0
+        var sections: [Section] = []
+        var line: UInt32 = 0
+        for group in lines.spans {
+            sections.append(Section(first: group.first, count: group.count, line: line))
+            line += (group.count + lead + columns - 1) / columns
+        }
+        self.sections = sections
+        rows = line
     }
-
-    var rows: UInt32 { (count + columns - 1) / columns }
 
     var height: CGFloat { 2 * padding + max(0, CGFloat(rows) * rowHeight - spacing) }
 
-    func origin(of index: UInt32) -> CGPoint {
-        let column = index % columns
-        let row = index / columns
-        return CGPoint(
+    /// The section holding entry `index`.
+    private func section(holding index: UInt32) -> Int {
+        var low = 0, high = sections.count - 1
+        while low < high {
+            let mid = (low + high + 1) / 2
+            if sections[mid].first <= index { low = mid } else { high = mid - 1 }
+        }
+        return max(0, low)
+    }
+
+    /// The section line `line` is in.
+    private func section(onLine line: UInt32) -> Int {
+        var low = 0, high = sections.count - 1
+        while low < high {
+            let mid = (low + high + 1) / 2
+            if sections[mid].line <= line { low = mid } else { high = mid - 1 }
+        }
+        return max(0, low)
+    }
+
+    private func cellOrigin(line: UInt32, column: UInt32) -> CGPoint {
+        CGPoint(
             x: padding + CGFloat(column) * (columnWidth + spacing) + (columnWidth - tile.width) / 2,
-            y: padding + CGFloat(row) * rowHeight
+            y: padding + CGFloat(line) * rowHeight
         )
+    }
+
+    /// The line and column of entry `index`.
+    func position(of index: UInt32) -> (line: UInt32, column: UInt32) {
+        guard !sections.isEmpty else { return (0, 0) }
+        let section = sections[section(holding: index)]
+        let slot = index - section.first + lead
+        return (section.line + slot / columns, slot % columns)
+    }
+
+    func origin(of index: UInt32) -> CGPoint {
+        let (line, column) = position(of: index)
+        return cellOrigin(line: line, column: column)
+    }
+
+    /// Where group `group`'s heading goes: the first cell of its line.
+    func headingFrame(of group: Int) -> NSRect {
+        let origin = cellOrigin(line: sections[group].line, column: 0)
+        return NSRect(x: padding + 0, y: origin.y, width: columnWidth, height: tile.height)
+    }
+
+    /// The column and line under `point`, if it is in the grid's columns.
+    private func cell(at point: CGPoint) -> (line: UInt32, column: UInt32)? {
+        guard point.y >= padding, point.x >= padding else { return nil }
+        let line = UInt32((point.y - padding) / rowHeight)
+        let column = UInt32((point.x - padding) / (columnWidth + spacing))
+        guard column < columns, line < rows else { return nil }
+        return (line, column)
     }
 
     /// The tile at `point` in the content, if any.
     func index(at point: CGPoint) -> UInt32? {
-        guard point.y >= padding, point.x >= padding else { return nil }
-        let row = UInt32((point.y - padding) / rowHeight)
-        let column = UInt32((point.x - padding) / (columnWidth + spacing))
-        guard column < columns else { return nil }
-        let index = row * columns + column
+        guard let (line, column) = cell(at: point), !sections.isEmpty else { return nil }
+        let section = sections[section(onLine: line)]
+        let slot = (line - section.line) * columns + column
+        guard slot >= lead, slot - lead < section.count else { return nil }
+        let index = section.first + slot - lead
         let origin = origin(of: index)
-        guard index < count, point.x < origin.x + tile.width, point.x >= origin.x,
+        guard point.x < origin.x + tile.width, point.x >= origin.x,
               point.y < origin.y + tile.height else { return nil }
         return index
     }
 
-    /// The tiles at least partly in sight.
-    func inSight(from offset: CGFloat, height: CGFloat) -> Range<UInt32> {
-        let first = UInt32(max(0, (offset - padding) / rowHeight))
-        let last = UInt32(max(0, (offset + height - padding) / rowHeight)) + 1
-        return min(count, first * columns) ..< min(count, last * columns)
+    /// The group whose heading is at `point`, if any.
+    func heading(at point: CGPoint) -> UInt32? {
+        guard lead == 1, let (line, column) = cell(at: point), column == 0 else { return nil }
+        let at = section(onLine: line)
+        guard sections[at].line == line, point.y < padding + CGFloat(line) * rowHeight + tile.height else { return nil }
+        return UInt32(at)
     }
 
-    /// The tiles to draw: always `pool` of them, from the row above
-    /// the first in sight, so the row scrolling out frees just the
-    /// slots the row scrolling in takes.
+    /// The entries on lines `lines`.
+    func entries(onLines lines: Range<UInt32>) -> Range<UInt32> {
+        guard !sections.isEmpty, !lines.isEmpty, lines.lowerBound < rows else { return 0 ..< 0 }
+        func entry(atLineStart line: UInt32) -> UInt32 {
+            guard line < rows else { return count }
+            let section = sections[section(onLine: line)]
+            let slot = (line - section.line) * columns
+            return section.first + min(section.count, slot > lead ? slot - lead : 0)
+        }
+        let low = entry(atLineStart: lines.lowerBound)
+        let high = entry(atLineStart: min(rows, lines.upperBound))
+        return low ..< max(low, high)
+    }
+
+    /// The entry on line `line` nearest column `column`; nil past the lines.
+    func entry(line: UInt32, column: UInt32) -> UInt32? {
+        guard line < rows, !sections.isEmpty else { return nil }
+        let section = sections[section(onLine: line)]
+        let start = (line - section.line) * columns
+        let first = max(start, lead)
+        let last = min(start + columns, section.count + lead)
+        guard first < last else { return nil }
+        let slot = min(max(start + column, first), last - 1)
+        return section.first + slot - lead
+    }
+
+    /// The lines at least partly in sight.
+    private func linesInSight(from offset: CGFloat, height: CGFloat) -> Range<UInt32> {
+        let first = UInt32(max(0, (offset - padding) / rowHeight))
+        let last = UInt32(max(0, (offset + height - padding) / rowHeight)) + 1
+        return first ..< max(first, last)
+    }
+
+    /// The tiles at least partly in sight.
+    func inSight(from offset: CGFloat, height: CGFloat) -> Range<UInt32> {
+        entries(onLines: linesInSight(from: offset, height: height))
+    }
+
+    /// The groups whose heading is on a line drawn.
+    func headings(from offset: CGFloat, height: CGFloat) -> [Int] {
+        guard lead == 1 else { return [] }
+        let lines = linesInSight(from: offset - rowHeight, height: height + 2 * rowHeight)
+        return sections.indices.filter { lines.contains(sections[$0].line) }
+    }
+
+    /// The tiles to draw: always at most `pool` of them, from the line
+    /// above the first in sight, so the line scrolling out frees just the
+    /// slots the line scrolling in takes.
     func items(from offset: CGFloat, height: CGFloat) -> Range<UInt32> {
         let poolRows = pool(height: height) / columns
         let first = UInt32(max(0, (offset - padding) / rowHeight))
         let start = min(first > 0 ? first - 1 : 0, rows > poolRows ? rows - poolRows : 0)
-        return min(count, start * columns) ..< min(count, (start + poolRows) * columns)
+        return entries(onLines: start ..< start + poolRows)
     }
 
     /// How many tiles are drawn for a height: the rows in sight, part

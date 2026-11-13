@@ -49,6 +49,19 @@ struct OpenPanelPicker: FolderPicker {
         guard await panel.begin() == .OK else { return nil }
         return panel.url?.path
     }
+
+    /// Any file; hidden ones (`~/.ssh`) shown.
+    func pickFile(title: String) async -> String? {
+        let panel = NSOpenPanel()
+        panel.message = title
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.showsHiddenFiles = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh")
+        guard await panel.begin() == .OK else { return nil }
+        return panel.url?.path
+    }
 }
 
 /// Bytes of a row's name the search matched. SwiftUI has a `TextRange` and
@@ -134,6 +147,13 @@ final class ViewStore {
     private(set) var undo: String?
     private(set) var redo: String?
     private(set) var conflict: ConflictView?
+    private(set) var groupings: [GroupChoice]
+    private(set) var keymap: KeymapView
+    private(set) var tags: [TagView]
+    private(set) var tagDraft: TagDraftView?
+    private(set) var archivePassword: PasswordView?
+    private(set) var connect: ConnectView?
+    private(set) var hostKey: HostKeyView?
 
     init(_ model: ViewModel) {
         snapshot = model.windows
@@ -170,6 +190,13 @@ final class ViewStore {
         undo = model.undo
         redo = model.redo
         conflict = model.conflict
+        groupings = model.groupings
+        keymap = model.keymap
+        tags = model.tags
+        tagDraft = model.tagDraft
+        archivePassword = model.archivePassword
+        connect = model.connect
+        hostKey = model.hostKey
         setWindows(model.windows)
     }
 
@@ -247,6 +274,13 @@ final class ViewStore {
         if undo != model.undo { undo = model.undo }
         if redo != model.redo { redo = model.redo }
         if conflict != model.conflict { conflict = model.conflict }
+        if groupings != model.groupings { groupings = model.groupings }
+        if keymap != model.keymap { keymap = model.keymap }
+        if tags != model.tags { tags = model.tags }
+        if tagDraft != model.tagDraft { tagDraft = model.tagDraft }
+        if archivePassword != model.archivePassword { archivePassword = model.archivePassword }
+        if connect != model.connect { connect = model.connect }
+        if hostKey != model.hostKey { hostKey = model.hostKey }
     }
 }
 
@@ -269,6 +303,20 @@ final class Core {
     @ObservationIgnored private let handler: EffectHandler
     @ObservationIgnored private let core: CoreFfi
     @ObservationIgnored private let picker: FolderPicker
+    /// Asks whether dropped items are moved (true) or copied (false); nil
+    /// drops nothing. Tests answer it themselves.
+    @ObservationIgnored var askMoveOrCopy: @MainActor (_ count: Int) -> Bool? = { count in
+        let alert = NSAlert()
+        alert.messageText = "Move or copy \(count == 1 ? "this item" : "these \(count) items")?"
+        alert.addButton(withTitle: "Move")
+        alert.addButton(withTitle: "Copy")
+        alert.addButton(withTitle: "Cancel")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return true
+        case .alertSecondButtonReturn: return false
+        default: return nil
+        }
+    }
     /// Windows waiting for the core to name them, oldest first.
     @ObservationIgnored private var adopters: [(UInt32) -> Void] = []
     /// Shows a window for a core window; set by the scene.
@@ -472,17 +520,9 @@ final class Core {
         var move = keys.contains(.command)
         let isApp = target?.hasSuffix(".app") ?? false
         if view.settings.confirmDrop && !copy && !move && !isApp {
-            let alert = NSAlert()
-            let items = paths.count == 1 ? "this item" : "these \(paths.count) items"
-            alert.messageText = "Move or copy \(items)?"
-            alert.addButton(withTitle: "Move")
-            alert.addButton(withTitle: "Copy")
-            alert.addButton(withTitle: "Cancel")
-            switch alert.runModal() {
-            case .alertFirstButtonReturn: move = true
-            case .alertSecondButtonReturn: copy = true
-            default: return false
-            }
+            guard let moving = askMoveOrCopy(paths.count) else { return false }
+            move = moving
+            copy = !moving
         }
         update(.dropItems(tab: tab, paths: paths, target: target, copy: copy, forceMove: move))
         return true
@@ -544,6 +584,29 @@ final class Core {
     }
 
     /// Asks for a name and saves the tab's search under it.
+    /// A line of text from the user, or nil when they cancel.
+    func ask(_ message: String, detail: String, button: String, text: String = "") -> String? {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.informativeText = detail
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = text
+        alert.accessoryView = field
+        alert.addButton(withTitle: button)
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        return field.stringValue.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Adds `term` (`ext:jpg`, `-draft`, `in:/path`) to the tab's search, as
+    /// if typed after what is there and committed with Return.
+    func addSearchTerm(tab id: UInt32, _ term: String) {
+        let typed = tab(id)?.search?.text.trimmingCharacters(in: .whitespaces) ?? ""
+        update(.setSearchText(tab: id, text: typed.isEmpty ? term : typed + " " + term))
+        update(.commitSearchText(tab: id))
+    }
+
     func saveSearch(tab id: UInt32) {
         guard let search = tab(id)?.search else { return }
         let alert = NSAlert()
@@ -564,6 +627,26 @@ final class Core {
     /// settings say so.
     func trashSelection(tab id: UInt32) {
         guard let tab = tab(id), tab.selectedCount > 0, !tab.inTrash else { return }
+        // A server has no Trash: Delete removes the items for good.
+        if tab.location.caps.writable, !tab.location.caps.trash {
+            let items = tab.selectedCount == 1 ? "this item" : "these \(tab.selectedCount) items"
+            guard confirm(
+                "Delete \(items) for good?",
+                detail: "A server has no \(view.trash.label): they can't be brought back.",
+                button: "Delete"
+            ) else { return }
+            return update(.deleteSelection(tab: id))
+        }
+        // Duplicates: deleting every copy of a file is never what was meant
+        // without saying so.
+        if let whole = tab.results?.wholeSets, whole > 0 {
+            guard confirm(
+                whole == 1 ? "Delete every copy of a file?" : "Delete every copy of \(whole) files?",
+                detail: "The selection holds all the files of \(whole == 1 ? "a set" : "\(whole) sets") of duplicates: none would be left outside the \(view.trash.label).",
+                button: "Move to \(view.trash.label)"
+            ) else { return }
+            return update(.trashSelection(tab: id))
+        }
         if view.settings.confirmTrash {
             let items = tab.selectedCount == 1 ? "this item" : "these \(tab.selectedCount) items"
             guard confirm(
@@ -573,6 +656,15 @@ final class Core {
             ) else { return }
         }
         update(.trashSelection(tab: id))
+    }
+
+    /// Extract To: the selected archives, or what is selected inside one,
+    /// into a folder the user picks.
+    func extractSelection(tab: UInt32) {
+        Task {
+            guard let folder = await picker.pick(title: "Extract to") else { return }
+            update(.extractTo(tab: tab, folder: folder))
+        }
     }
 
     /// Copies or moves the tab's selection into a folder the user picks.
@@ -592,7 +684,7 @@ final class Core {
         }
     }
 
-    private func confirm(_ message: String, detail: String, button: String) -> Bool {
+    func confirm(_ message: String, detail: String, button: String) -> Bool {
         let alert = NSAlert()
         alert.messageText = message
         alert.informativeText = detail
@@ -820,32 +912,34 @@ extension Core {
 }
 
 extension PluginShortcutView {
-    /// The key egui names, as AppKit writes menu keys; nil for one a menu
-    /// can't show.
-    var menuKey: Character? {
-        let named: [String: Int] = [
-            "Up": NSUpArrowFunctionKey, "Down": NSDownArrowFunctionKey,
-            "Left": NSLeftArrowFunctionKey, "Right": NSRightArrowFunctionKey,
-            "Escape": 0x1B, "Tab": NSTabCharacter, "Backspace": NSBackspaceCharacter,
-            "Delete": NSDeleteFunctionKey, "Enter": NSCarriageReturnCharacter,
-            "Home": NSHomeFunctionKey, "End": NSEndFunctionKey, "PageUp": NSPageUpFunctionKey,
-            "PageDown": NSPageDownFunctionKey, "Space": 0x20, "Clear": NSClearLineFunctionKey,
-            "Insert": NSInsertFunctionKey, "Help": NSHelpFunctionKey,
-        ]
-        if let code = named[key] { return UnicodeScalar(code).map(Character.init) }
-        let characters: [String: Character] = [
-            "Colon": ":", "Comma": ",", "Minus": "-", "Period": ".", "Plus": "+", "Equals": "=",
-            "Semicolon": ";", "Backslash": "\\", "Slash": "/", "Pipe": "|", "Questionmark": "?",
-            "Exclamationmark": "!", "OpenBracket": "[", "CloseBracket": "]",
-            "OpenCurlyBracket": "{", "CloseCurlyBracket": "}", "Backtick": "`", "Quote": "'",
-        ]
-        if let character = characters[key] { return character }
-        if key.count == 1 { return key.lowercased().first }
-        if key.hasPrefix("F"), let number = Int(key.dropFirst()), (1...35).contains(number) {
-            return UnicodeScalar(NSF1FunctionKey + number - 1).map(Character.init)
-        }
-        return nil
+    var menuKey: Character? { menuCharacter(forKey: key) }
+}
+
+/// The key egui names, as AppKit writes menu keys; nil for one a menu
+/// can't show.
+func menuCharacter(forKey key: String) -> Character? {
+    let named: [String: Int] = [
+        "Up": NSUpArrowFunctionKey, "Down": NSDownArrowFunctionKey,
+        "Left": NSLeftArrowFunctionKey, "Right": NSRightArrowFunctionKey,
+        "Escape": 0x1B, "Tab": NSTabCharacter, "Backspace": NSBackspaceCharacter,
+        "Delete": NSDeleteFunctionKey, "Enter": NSCarriageReturnCharacter,
+        "Home": NSHomeFunctionKey, "End": NSEndFunctionKey, "PageUp": NSPageUpFunctionKey,
+        "PageDown": NSPageDownFunctionKey, "Space": 0x20, "Clear": NSClearLineFunctionKey,
+        "Insert": NSInsertFunctionKey, "Help": NSHelpFunctionKey,
+    ]
+    if let code = named[key] { return UnicodeScalar(code).map(Character.init) }
+    let characters: [String: Character] = [
+        "Colon": ":", "Comma": ",", "Minus": "-", "Period": ".", "Plus": "+", "Equals": "=",
+        "Semicolon": ";", "Backslash": "\\", "Slash": "/", "Pipe": "|", "Questionmark": "?",
+        "Exclamationmark": "!", "OpenBracket": "[", "CloseBracket": "]",
+        "OpenCurlyBracket": "{", "CloseCurlyBracket": "}", "Backtick": "`", "Quote": "'",
+    ]
+    if let character = characters[key] { return character }
+    if key.count == 1 { return key.lowercased().first }
+    if key.hasPrefix("F"), let number = Int(key.dropFirst()), (1...35).contains(number) {
+        return UnicodeScalar(NSF1FunctionKey + number - 1).map(Character.init)
     }
+    return nil
 }
 
 extension String {

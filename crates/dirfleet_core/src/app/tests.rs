@@ -5633,6 +5633,8 @@ fn conflict_check(cmd: &mut Command<Effect, Event>) -> Option<FindConflicts> {
 fn drops_move_within_a_drive_copy_across_and_keys_decide() {
     let app = DirFleet;
     let mut model = Model::default();
+    // Each drop starts at once, without waiting for the one before.
+    model.settings.queue_mode = QueueMode::Unlimited;
     let tab = window(&app, &mut model);
     open(&app, &mut model, tab, "/Users/ann/Projects", &[]);
     let drives = DriveList(vec![
@@ -12439,10 +12441,12 @@ fn a_shortcut_that_cannot_be_taken_is_refused_with_the_reason() {
     let mut model = Model::default();
     let command = CommandId::NewTab;
     let _ = app.update(Event::EditShortcut { command }, &mut model);
+    // The key as this system shows it.
+    let down = if cfg!(target_os = "macos") { "↓" } else { "Down" };
     for (text, reason) in [
         (
             "Down",
-            "Down moves through lists and dialogs, and stays that way",
+            &*format!("{down} moves through lists and dialogs, and stays that way"),
         ),
         ("M", "\"M\" needs Ctrl or Alt, so typing a name still works"),
         ("Ctrl+Nope", "unknown key \"Nope\" in \"Ctrl+Nope\""),

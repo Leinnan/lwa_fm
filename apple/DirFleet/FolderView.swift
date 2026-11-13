@@ -16,6 +16,10 @@ struct FolderView: View {
         VStack(spacing: 0) {
             FolderHeader(core: core, tab: tab).equatable()
             Divider()
+            if let results = tab.results {
+                ResultsBar(core: core, tab: tab.id, results: results, selected: tab.selectedCount > 0)
+                Divider()
+            }
             if let error = tab.error, !tab.denied {
                 Text(error).foregroundStyle(.red).padding()
             }
@@ -76,6 +80,22 @@ struct FolderView: View {
             }
         }
         .sheet(isPresented: Binding(
+            get: { tab.compress != nil },
+            set: { if !$0 && tab.compress != nil { core.update(.cancelCompress(tab: tab.id)) } }
+        )) {
+            if let compress = tab.compress {
+                CompressSheet(core: core, tab: tab.id, compress: compress)
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { tab.selectPattern != nil },
+            set: { if !$0 && tab.selectPattern != nil { core.update(.closeSelectPattern(tab: tab.id)) } }
+        )) {
+            if let pattern = tab.selectPattern {
+                SelectPatternSheet(core: core, tab: tab.id, pattern: pattern)
+            }
+        }
+        .sheet(isPresented: Binding(
             get: { tab.goto != nil },
             set: { if !$0 && tab.goto != nil { core.update(.closeGoTo(tab: tab.id)) } }
         )) {
@@ -83,6 +103,7 @@ struct FolderView: View {
                 GoToSheet(core: core, tab: tab.id, goto: goto)
             }
         }
+        .modifier(SyncQuestion(core: core, tab: tab.id, asking: tab.results?.compare?.asking))
         .quickLookPreview(previewURL, in: tab.id == core.previewTab ? core.previewItems : [])
     }
 
@@ -296,23 +317,7 @@ private struct MoreMenu: View, Equatable {
 
     var body: some View {
         Menu {
-            ViewOptions(core: core, tab: tab)
-            Divider()
-            Button(core.view.inspectorShown ? "Hide Inspector" : "Show Inspector") {
-                core.update(.setInspector(shown: !core.view.inspectorShown))
-            }
-            Divider()
-            Button("Refresh") { core.update(.refresh(tab: tab.id)) }
-            Button("Go to Folder…") { core.update(.openGoTo(tab: tab.id)) }
-            Button("Open in Terminal") { core.update(.openInTerminal(tab: tab.id)) }
-                .disabled(tab.path.isEmpty)
-            Button("New Folder") { core.update(.newFolder(tab: tab.id)) }
-                .disabled(tab.path.isEmpty)
-            Button("New Text Document") { core.update(.newTextFile(tab: tab.id)) }
-                .disabled(tab.path.isEmpty)
-            Divider()
-            Button("Commands…") { core.update(.setPaletteText(text: "")) }
-            Button("Keyboard Shortcuts") { core.showingShortcuts = true }
+            EntryMenu(entries: FileMenus.more(core: core, tab: tab))
             SettingsLink { Text("Settings…") }
         } label: {
             Label("More", systemImage: "ellipsis.circle")
@@ -364,24 +369,25 @@ private struct FolderHeader: View, Equatable {
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
                 .fixedSize()
+            if search.contentPending {
+                Text("Press Return to search file contents")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+            } else if search.scanned > 0 {
+                Text("\(search.scanned) files read")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .fixedSize()
+            }
             if search.searching {
                 Button("Stop") { core.update(.stopSearch(tab: tab.id)) }
                     .help("Stop searching subfolders, keeping what was found")
             }
         }
         ForEach(core.view.operations, id: \.id) { operation in
-            ProgressView(value: Double(operation.progress), total: 1000) {
-                Text(operation.description).font(.caption).lineLimit(1)
-            }
-            .frame(width: 160)
-            .help(operation.current)
-            Button {
-                core.update(.cancelOperation(id: operation.id))
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-            }
-            .buttonStyle(.borderless)
-            .help("Stop")
+            OperationLine(core: core, operation: operation)
         }
         ForEach(core.view.pluginJobs, id: \.id) { job in
             ProgressView(value: Double(job.progress), total: 1000) {
@@ -410,6 +416,51 @@ private struct FolderHeader: View, Equatable {
     }
 }
 
+/// A copy, move or deletion under way or waiting its turn: its progress,
+/// how it stands ("Waiting", "1.2 GB of 4.0 GB · 85.0 MB/s"), and Start
+/// Now, Pause or Resume beside Stop.
+struct OperationLine: View {
+    let core: Core
+    let operation: OperationView
+
+    var body: some View {
+        ProgressView(value: Double(operation.progress), total: 1000) {
+            Text(operation.description).font(.caption).lineLimit(1)
+        } currentValueLabel: {
+            if !operation.detail.isEmpty {
+                Text(operation.detail).font(.caption2).monospacedDigit().lineLimit(1)
+            }
+        }
+        .frame(width: 180)
+        .opacity(operation.state == .running ? 1 : 0.6)
+        .help(operation.current)
+        if operation.state == .waiting {
+            iconButton("play.circle", help: "Start now, without waiting its turn") {
+                core.update(.startOperationNow(id: operation.id))
+            }
+        }
+        if operation.canPause {
+            if operation.state == .paused {
+                iconButton("play.circle.fill", help: "Resume") { core.update(.resumeOperation(id: operation.id)) }
+            } else {
+                iconButton("pause.circle.fill", help: "Pause, letting the next one go") {
+                    core.update(.pauseOperation(id: operation.id))
+                }
+            }
+        }
+        iconButton("xmark.circle.fill", help: operation.state == .waiting ? "Don't run it" : "Stop") {
+            core.update(.cancelOperation(id: operation.id))
+        }
+    }
+
+    private func iconButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: symbol) }
+            .buttonStyle(.borderless)
+            .help(help)
+            .accessibilityLabel(help)
+    }
+}
+
 /// The last finished file operations, as egui's Activity menu, with Undo.
 private struct ActivityButton: View {
     let core: Core
@@ -424,6 +475,18 @@ private struct ActivityButton: View {
         .help("Recent file operations")
         .popover(isPresented: $shown, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 6) {
+                if core.view.operations.contains(where: \.canPause) {
+                    HStack {
+                        Text("Under Way").font(.headline)
+                        Spacer()
+                        Button("Pause All") { core.update(.pauseAllOperations) }
+                        Button("Resume All") { core.update(.resumeAllOperations) }
+                    }
+                    ForEach(core.view.operations, id: \.id) { operation in
+                        HStack { OperationLine(core: core, operation: operation) }
+                    }
+                    Divider()
+                }
                 Text("Recent Activity").font(.headline)
                 ForEach(core.view.activity, id: \.id) { item in
                     HStack {

@@ -67,6 +67,18 @@ private struct GeneralSettings: View {
                     Button("Clear…") { core.clearOpenHistory() }
                 }
             }
+            Section("Files") {
+                Toggle("Open archives as folders", isOn: setting(core, \.browseArchives))
+                    .help("Zip, 7z, rar, tar and the like open as folders rather than in their app")
+                Toggle("Check each copy against its original", isOn: setting(core, \.verifyCopies))
+                    .help("Copied files are read back and compared; one that differs is removed and reported. "
+                        + "APFS clones share their original's data and aren't read back.")
+                Picker("Copies, moves and deletions run", selection: setting(core, \.queueMode)) {
+                    Text("One per drive").tag(QueueMode.perVolume)
+                    Text("One at a time").tag(QueueMode.oneAtATime)
+                    Text("All at once").tag(QueueMode.unlimited)
+                }
+            }
             Section("Privacy") {
                 LabeledContent("Full Disk Access") {
                     HStack {
@@ -94,40 +106,6 @@ private struct GeneralSettings: View {
     }
 }
 
-/// Every command with a shortcut, as egui's Keyboard page.
-private struct KeyboardSettings: View {
-    let core: Core
-
-    var body: some View {
-        List {
-            ForEach(core.view.commands.filter { !$0.shortcut.isEmpty }, id: \.label) { command in
-                ShortcutRow(label: command.label, shortcut: command.shortcut)
-            }
-            if !core.view.pluginShortcuts.isEmpty {
-                Section("Plugins") {
-                    ForEach(core.view.pluginShortcuts, id: \.action) { binding in
-                        ShortcutRow(label: binding.title, shortcut: binding.text)
-                    }
-                }
-            }
-        }
-        .frame(height: 360)
-    }
-}
-
-private struct ShortcutRow: View {
-    let label: String
-    let shortcut: String
-
-    var body: some View {
-        HStack {
-            Text(label)
-            Spacer()
-            Text(shortcut).monospaced().foregroundStyle(.secondary)
-        }
-    }
-}
-
 private struct AppearanceSettings: View {
     let core: Core
 
@@ -143,6 +121,8 @@ private struct AppearanceSettings: View {
                     Text(choice.label).tag(choice.size)
                 }
             }
+            Toggle("Add up the folders in the Size column", isOn: setting(core, \.folderSizes))
+                .help("Folders in view are measured, two at a time")
             Toggle("Play the selected video or GIF", isOn: setting(core, \.animateSelectedPreviews))
                 .help("Grid tiles play when the pointer rests on them; this plays the selected one too")
             LabeledContent("Chosen video thumbnails") {
@@ -151,6 +131,7 @@ private struct AppearanceSettings: View {
             Section("Sidebar") {
                 Toggle("Recent folders", isOn: setting(core, \.showRecent))
                 Toggle(core.view.trash.label, isOn: setting(core, \.showTrash))
+                Toggle("Tags", isOn: setting(core, \.showTags))
                 Toggle("How full each drive is", isOn: setting(core, \.showDriveCapacity))
                 Toggle("Say when drives connect or disconnect", isOn: setting(core, \.notifyDriveChanges))
             }

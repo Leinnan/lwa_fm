@@ -32,7 +32,8 @@ struct SidebarView: View, Equatable {
                             .tag(Optional(id))
                     }
                     .onMove(perform: section.section == .favorites ? moveFavorites
-                        : section.section == .savedSearches ? moveSaved : nil)
+                        : section.section == .savedSearches ? moveSaved
+                        : section.section == .tags ? moveTags : nil)
                 } header: {
                     Text(section.title)
                         .contextMenu { SectionMenu(core: core, shown: sections.map(\.section), section: section) }
@@ -49,7 +50,10 @@ struct SidebarView: View, Equatable {
 
     /// Rows are told apart by section, since a folder can be in several.
     private static func id(of item: SidebarItem, in section: SidebarSection) -> String {
-        "\(section):\(item.trash ? ":trash" : item.path)"
+        // Saved searches and tags have no path of their own.
+        if let saved = item.savedSearch { return "\(section):saved:\(saved)" }
+        if let tag = item.tag { return "\(section):tag:\(tag)" }
+        return "\(section):\(item.trash ? ":trash" : item.path)"
     }
 
     /// The row showing what the focused tab shows.
@@ -75,6 +79,8 @@ struct SidebarView: View, Equatable {
     private func go(to item: SidebarItem) {
         if let id = item.savedSearch {
             core.update(.runSavedSearch(tab: tab, id: id))
+        } else if let id = item.tag {
+            core.update(.openTag(tab: tab, tag: id))
         } else if item.trash {
             core.update(.openTrash(tab: tab))
         } else if item.path != path {
@@ -97,6 +103,14 @@ struct SidebarView: View, Equatable {
         }
     }
 
+    private func moveTags(from: IndexSet, to: Int) {
+        guard let source = from.first, source < core.view.tags.count else { return }
+        let destination = to > source ? to - 1 : to
+        if destination != source {
+            core.update(.moveTag(tag: core.view.tags[source].id, to: UInt32(destination)))
+        }
+    }
+
     private func moveFavorites(from: IndexSet, to: Int) {
         guard let source = from.first else { return }
         // SwiftUI counts the destination before the row is taken out.
@@ -116,7 +130,15 @@ private struct SidebarRow: View {
     var body: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Label(item.title, systemImage: symbol(item.icon))
+                Label {
+                    Text(item.title)
+                } icon: {
+                    if case let .tag(color) = item.icon {
+                        Image(systemName: "circle.fill").foregroundStyle(color.color)
+                    } else {
+                        Image(systemName: symbol(item.icon))
+                    }
+                }
                     .lineLimit(1)
                 if let used = item.usedPermille {
                     ProgressView(value: Double(used), total: 1000)
@@ -141,12 +163,14 @@ private struct SidebarRow: View {
                 core.update(.dropOnTrash(tab: tab, paths: urls.filter(\.isFileURL).map(\.path)))
                 return true
             }
-            guard item.savedSearch == nil, !item.path.isEmpty else { return false }
+            guard item.savedSearch == nil, item.tag == nil, !item.path.isEmpty else { return false }
             return core.dropItems(tab: tab, urls: urls, target: item.path)
         }
         .contextMenu {
             if let id = item.savedSearch {
                 SavedSearchMenu(core: core, window: window, tab: tab, id: id)
+            } else if let id = item.tag {
+                TagMenu(core: core, tab: tab, id: id)
             } else if !item.trash {
                 FolderActions(core: core, path: item.path)
             } else {
@@ -267,6 +291,19 @@ struct SavedSearchEditor: View {
                 }
             }
             Toggle("Search the favorites, not the open folder", isOn: $favorites)
+            LabeledContent("Also search") {
+                Button("Add Folder…") {
+                    Task {
+                        if let folder = await OpenPanelPicker().pick(title: "Also search") {
+                            text = (text.trimmingCharacters(in: .whitespaces) + " in:" + quoted(folder))
+                                .trimmingCharacters(in: .whitespaces)
+                        }
+                    }
+                }
+            }
+            if !saved.summary.isEmpty {
+                Text(saved.summary).font(.caption).foregroundStyle(.secondary)
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { core.editingSavedSearch = nil }

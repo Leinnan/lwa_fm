@@ -345,6 +345,23 @@ private struct WindowSheets: ViewModifier {
             Text("Replacing overwrites files and merges folders.")
         }
         .modifier(EjectQuestion(core: core, window: window))
+        .modifier(HostKeyQuestion(core: core, window: window))
+        .sheet(isPresented: Binding(
+            get: { core.view.archivePassword != nil && core.view.firstWindow == window },
+            set: { if !$0 && core.view.archivePassword != nil { core.update(.cancelArchivePassword) } }
+        )) {
+            if let prompt = core.view.archivePassword {
+                ArchivePasswordSheet(core: core, prompt: prompt)
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { core.view.connect != nil && core.view.firstWindow == window },
+            set: { if !$0 && core.view.connect != nil { core.update(.cancelConnect) } }
+        )) {
+            if let connect = core.view.connect {
+                ConnectSheet(core: core, connect: connect)
+            }
+        }
         .overlay(alignment: .bottomTrailing) { ToastStack(core: core) }
         .background(MouseButtons(core: core, tab: tab))
         .sheet(isPresented: Binding(
@@ -353,6 +370,14 @@ private struct WindowSheets: ViewModifier {
         )) {
             if let palette = core.view.palette {
                 CommandPalette(core: core, palette: palette, tab: tab, window: window)
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { core.view.tagDraft != nil && core.view.firstWindow == window },
+            set: { if !$0 && core.view.tagDraft != nil { core.update(.cancelTagDraft) } }
+        )) {
+            if let draft = core.view.tagDraft {
+                TagEditorSheet(core: core, draft: draft)
             }
         }
         .sheet(isPresented: Binding(
