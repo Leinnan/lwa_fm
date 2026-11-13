@@ -13156,3 +13156,48 @@ fn a_rust_shells_whole_search_filters_and_walks_without_recording_undo() {
     let _ = set(&mut model, None);
     assert!(shown(&app, &model).search.is_none());
 }
+
+#[test]
+fn a_shell_with_its_own_windows_loads_the_state_but_opens_none() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let mut cmd = app.update(
+        Event::StartedWithShellWindows {
+            home: "/home".into(),
+        },
+        &mut model,
+    );
+    let mut load = cmd
+        .effects()
+        .find_map(|effect| match effect {
+            Effect::LoadState(request) => Some(request),
+            _ => None,
+        })
+        .expect("the state is read");
+    let saved = PersistedState {
+        windows: vec![PersistedWindow {
+            tabs: vec!["/saved".into()],
+            ..PersistedWindow::default()
+        }],
+        keymap: [("Back".to_owned(), "Ctrl+B".to_owned())].into(),
+        ..PersistedState::default()
+    };
+    load.resolve(LoadedState::Found(saved)).expect("resolves");
+    let event = cmd.events().next().expect("the state comes back");
+    let mut cmd = app.update(event, &mut model);
+    let effects: Vec<Effect> = cmd.effects().collect();
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::OpenWindow(_) | Effect::LoadPlugins(_))),
+        "no window and no plugins: the shell has its own"
+    );
+    let view = app.view(&model);
+    assert_eq!(view.windows.len(), 0, "no window opened");
+    let back = view
+        .commands
+        .iter()
+        .find(|command| command.id == CommandId::Back)
+        .expect("Back");
+    assert!(back.customized, "the saved keymap is loaded");
+}

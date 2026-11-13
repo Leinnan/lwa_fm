@@ -1497,6 +1497,13 @@ pub enum Event {
         tab: u32,
         search: SharedSearch,
     },
+    /// The app started, and the shell keeps its windows and plugins itself
+    /// (the egui app): load the saved state but open no window.
+    #[serde(skip)]
+    #[facet(skip)]
+    StartedWithShellWindows {
+        home: String,
+    },
 }
 
 impl Event {
@@ -2014,6 +2021,9 @@ impl Model {
 struct Persistence {
     loaded: bool,
     quitting: bool,
+    /// The shell keeps its windows itself (the egui app): what is loaded
+    /// opens none.
+    shell_windows: bool,
     /// The state last sent to be saved.
     saved: Option<PersistedState>,
 }
@@ -2698,6 +2708,12 @@ impl DirFleet {
         model.keymap.load(state.keymap);
         model.tags.load(state.tags);
         model.plugins.set_command_shortcuts(model.keymap.taken());
+        if model.persistence.shell_windows {
+            // The windows are the shell's; the ones saved here are not
+            // opened again. What is loaded needs no save.
+            model.persistence.saved = Some(Self::persisted(model));
+            return render();
+        }
         if let Some(path) = open {
             return Self::new_window(model, Some(path));
         }
@@ -3511,12 +3527,50 @@ impl DirFleet {
         .and(Command::stream_from_shell(Clock).then_send(|now| Event::ClockTicked { now }))
     }
 
+    /// As [`Self::started`] for a shell that keeps its own windows and
+    /// plugins (the egui app): the saved settings, keymap, tags, folder
+    /// views and sidebar are loaded, and no window is opened. Media notices
+    /// and plugins are left to the shell.
+    fn started_with_shell_windows(model: &mut Model, home: String) -> Command<Effect, Event> {
+        model.home.clone_from(&home);
+        model.persistence.shell_windows = true;
+        Command::request_from_shell(LoadState {
+            version: STATE_VERSION,
+        })
+        .then_send(move |loaded| Event::StateLoaded {
+            open: None,
+            home,
+            loaded,
+        })
+        .and(Self::start_sidebar())
+        .and(Self::load_thumbnail_choices())
+        .and(Command::stream_from_shell(Clock).then_send(|now| Event::ClockTicked { now }))
+    }
+
+    /// Takes the loaded state, then starts what runs on it. A shell with
+    /// its own plugins and access banner wants the tags only.
+    fn state_then_start(
+        model: &mut Model,
+        open: Option<String>,
+        home: String,
+        loaded: LoadedState,
+    ) -> Command<Effect, Event> {
+        let command = Self::state_loaded(model, open, home, loaded);
+        if model.persistence.shell_windows {
+            command.and(Self::sync_tags(model))
+        } else {
+            command.and(Self::after_state(model))
+        }
+    }
+
     fn handle(event: Event, model: &mut Model) -> Command<Effect, Event> {
         match event {
             Event::Started { open, home } => Self::started(model, open, home),
+            Event::StartedWithShellWindows { home } => {
+                Self::started_with_shell_windows(model, home)
+            }
             Event::StateLoaded { open, home, loaded } => {
-                let command = Self::state_loaded(model, open, home, loaded);
-                command.and(Self::after_state(model))
+                Self::state_then_start(model, open, home, loaded)
             }
             Event::ClockTicked { now } => {
                 model.now = now;
