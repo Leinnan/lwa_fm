@@ -3398,12 +3398,14 @@ id = "commands.rebind_conflicts"
 area = 19
 summary = "A shortcut another command or a plugin's action has is given only after a question, and then leaves its holder"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["a_shortcut_is_recorded_removed_and_given_away_through_the_core"]
 windows = "done"
 events = ["ConfirmShortcut", "CancelShortcut"]
 core_test = ["a_shortcut_something_else_has_is_taken_only_once_it_is_confirmed", "commands_and_plugin_actions_take_shortcuts_from_each_other_only_when_told"]
 windows_test = ["a_shortcut_s_line_shows_it_records_it_or_asks_about_it"]
-notes = "Not in the egui app. Shortcuts are told apart as keys with modifiers, not as text. KeymapView.conflict names the command asking, the shortcut and its holder; ConfirmShortcut leaves the holder with no shortcut (a plugin's action through its own setting), CancelShortcut changes nothing and also ends a recording. Resetting a command whose own shortcut another was given asks the same way. A plugin's action can't take a shortcut a command has, the user's included, and may take one a command gave up"
+notes = "Not in the egui app before the core. egui: the Change shortcuts group asks it (Give it, Keep it there). Shortcuts are told apart as keys with modifiers, not as text. KeymapView.conflict names the command asking, the shortcut and its holder; ConfirmShortcut leaves the holder with no shortcut (a plugin's action through its own setting), CancelShortcut changes nothing and also ends a recording. Resetting a command whose own shortcut another was given asks the same way. A plugin's action can't take a shortcut a command has, the user's included, and may take one a command gave up"
 
 [[feature]]
 id = "settings.keyboard_edit"
@@ -3414,7 +3416,7 @@ egui = "open"
 windows = "done"
 core_test = ["a_command_is_given_another_shortcut_which_is_kept_or_taken_away_or_reset"]
 windows_test = ["a_shortcut_s_line_shows_it_records_it_or_asks_about_it", "a_recorded_key_is_written_as_the_core_reads_shortcuts"]
-notes = "Not in the egui app. The core holds what is being recorded (KeymapView.recording, set by EditShortcut): the shell turns the next key pressed into SetShortcut's text. Windows: the Keyboard Shortcuts sheet lists every command under its heading with two buttons that change with the line (Change and Reset; No Shortcut and Cancel while recording; Take It and Cancel when asked), Escape gives up, Reset All to Defaults at the foot; closing the sheet sends CancelShortcut. Plugin actions' shortcuts are listed there and changed in the plugins' settings, as before"
+notes = "Not in the egui app. egui records the next keys pressed (Record… in a Change shortcuts group under the list), but not in the list itself yet. The core holds what is being recorded (KeymapView.recording, set by EditShortcut): the shell turns the next key pressed into SetShortcut's text. Windows: the Keyboard Shortcuts sheet lists every command under its heading with two buttons that change with the line (Change and Reset; No Shortcut and Cancel while recording; Take It and Cancel when asked), Escape gives up, Reset All to Defaults at the foot; closing the sheet sends CancelShortcut. Plugin actions' shortcuts are listed there and changed in the plugins' settings, as before"
 
 
 # 27. Tags
