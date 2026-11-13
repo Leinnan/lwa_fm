@@ -26,7 +26,7 @@ mod central_panel;
 pub mod command_palette;
 pub mod commands;
 mod core_link;
-pub use core_link::use_core_state_file;
+pub use core_link::{core_state_file, use_core_state_file};
 pub mod database;
 pub mod dir_handling;
 pub mod directory_path_info;

@@ -22,6 +22,11 @@ pub fn use_core_state_file(path: std::path::PathBuf) {
     let _ = STATE_FILE.set(path);
 }
 
+/// Where the core keeps its state, when the app said.
+pub fn core_state_file() -> Option<std::path::PathBuf> {
+    STATE_FILE.get().cloned()
+}
+
 /// Marks the view model stale and wakes egui; called from handler threads.
 #[derive(Default)]
 struct Repaint {
