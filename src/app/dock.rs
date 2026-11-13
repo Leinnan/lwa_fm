@@ -837,6 +837,8 @@ pub struct MyTabViewer<'a> {
     core_cells: &'a std::collections::HashMap<TabId, workspace::CoreCells>,
     /// The window has a second pane, for the two-pane commands.
     other_pane: bool,
+    /// Every tag, for the item menu.
+    tags: &'a [dirfleet_core::app::TagView],
 }
 
 /// Tab-bar actions that change the dock layout, which can't be done while

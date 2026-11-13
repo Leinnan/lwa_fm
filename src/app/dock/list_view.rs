@@ -576,7 +576,12 @@ impl MyTabViewer<'_> {
         core_row: Option<&crate::app::dock::CoreRow>,
     ) {
         match column {
-            Column::Name => self.name_cell(ui, val, cells),
+            Column::Name => {
+                self.name_cell(ui, val, cells);
+                if let Some(row) = core_row.filter(|row| !row.tags.is_empty()) {
+                    crate::app::tags_ui::paint_tag_dots(ui, ui.max_rect(), &row.tags);
+                }
+            }
             Column::Folder => {
                 let (dir, _) = val.get_splitted_path();
                 let shown = relative_dir(dir, cells.scope_root);

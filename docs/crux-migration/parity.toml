@@ -3414,12 +3414,14 @@ id = "tags.assign"
 area = 27
 summary = "Give the selected items a tag, take it from them, or take all their tags"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["items_are_tagged_shown_with_their_colour_opened_by_tag_and_found_by_it", "the_tags_menu_gives_takes_and_clears"]
 windows = "done"
 events = ["ToggleTag", "SetTag", "ClearTags"]
 core_test = ["tags_are_given_to_the_selection_shown_on_its_rows_and_taken_again", "tags_are_given_taken_kept_and_follow_what_is_renamed", "files_are_tagged_found_by_their_tag_and_listed_under_it"]
 windows_test = ["tags_are_given_from_the_selection_s_menu_and_kept_from_the_sidebar_s"]
-notes = "Not in the egui app. Which item has which tag is kept by the effects in tags.json beside the app's state, by path as the core names items (crates/dirfleet_effects/src/tags.rs); every change answers with all of it, which the core keeps a copy of to draw from. Toggling gives the tag unless every selected item has it. TabViewModel.selection_tags are the tags every selected item has. Files, folders and items on servers can be tagged (a server's by its location, on this machine only); what is inside an archive cannot. Windows: the Tags submenu of the selection's menu"
+notes = "Not in the egui app before the core. egui: a Tags submenu in the item menu where the core lists the folder, ticked from TabViewModel.selection_tags, with Remove all tags. Which item has which tag is not kept between runs: egui runs the core without its state file. Which item has which tag is kept by the effects in tags.json beside the app's state, by path as the core names items (crates/dirfleet_effects/src/tags.rs); every change answers with all of it, which the core keeps a copy of to draw from. Toggling gives the tag unless every selected item has it. TabViewModel.selection_tags are the tags every selected item has. Files, folders and items on servers can be tagged (a server's by its location, on this machine only); what is inside an archive cannot. Windows: the Tags submenu of the selection's menu"
 
 [[feature]]
 id = "tags.manage"
@@ -3438,44 +3440,52 @@ id = "tags.rows"
 area = 27
 summary = "An item's tags show on its row and its tile as dots of their colours"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["items_are_tagged_shown_with_their_colour_opened_by_tag_and_found_by_it"]
 windows = "done"
 core_test = ["tags_are_given_to_the_selection_shown_on_its_rows_and_taken_again"]
 windows_test = ["tags_are_given_from_the_selection_s_menu_and_kept_from_the_sidebar_s"]
-notes = "Not in the egui app. RowView.tags: the colours, in the tags' order. Windows draws the first three at the foot of the icon (files::tag_dots). There is no Tags column"
+notes = "Not in the egui app before the core. egui: up to three dots at the right of the Name cell, from the core's rows in view (sent while anything is tagged); the grid shows none yet. RowView.tags: the colours, in the tags' order. Windows draws the first three at the foot of the icon (files::tag_dots). There is no Tags column"
 
 [[feature]]
 id = "tags.sidebar"
 area = 27
 summary = "The sidebar lists the tags, each with how many items have it"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["items_are_tagged_shown_with_their_colour_opened_by_tag_and_found_by_it"]
 windows = "done"
 core_test = ["a_tag_s_items_show_in_a_tab_of_their_own_wherever_they_are"]
 windows_test = ["a_tag_shows_its_items_and_has_a_menu_of_its_own"]
-notes = "Not in the egui app. SidebarSection::Tags, last by default, with SidebarItem.tag and SidebarIcon::Tag(colour); the tag whose items the focused tab shows is marked. Settings.show_tags hides the section (no switch for it on Windows yet)"
+notes = "Not in the egui app before the core. egui: a Tags block after the sidebar's sections, of the tags some item has, marking the one the tab shows. SidebarSection::Tags, last by default, with SidebarItem.tag and SidebarIcon::Tag(colour); the tag whose items the focused tab shows is marked. Settings.show_tags hides the section (no switch for it on Windows yet)"
 
 [[feature]]
 id = "tags.view"
 area = 27
 summary = "A tag's items show in a tab of their own, wherever they are; the ones no longer there are counted and can be forgotten"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["items_are_tagged_shown_with_their_colour_opened_by_tag_and_found_by_it"]
 windows = "done"
 events = ["OpenTag", "RemoveMissingTagged"]
 core_test = ["a_tag_s_items_show_in_a_tab_of_their_own_wherever_they_are", "a_tag_s_items_are_listed_where_they_are_and_the_gone_ones_named", "files_are_tagged_found_by_their_tag_and_listed_under_it"]
 windows_test = ["a_tag_s_items_are_refreshed_and_the_gone_ones_forgotten", "a_tag_shows_its_items_and_has_a_menu_of_its_own"]
-notes = "Not in the egui app. A results tab like the duplicates' (results.tab) with ResultsView.tag set: no folder, rows with the whole of their folders, grouped and sorted as a folder's, nothing made or renamed in it, not kept between launches. Items on this machine are looked at when the tab is listed; items on servers are shown as they were tagged, and no server is asked. The tab lists again when tags change and after file operations. Asked for twice in a window, the tab that shows the tag is shown. Windows: a click on the tag in the sidebar; the bar has Forget Missing and Refresh"
+notes = "Not in the egui app before the core. egui: the core's results tab, adopted as the duplicates' are. A results tab like the duplicates' (results.tab) with ResultsView.tag set: no folder, rows with the whole of their folders, grouped and sorted as a folder's, nothing made or renamed in it, not kept between launches. Items on this machine are looked at when the tab is listed; items on servers are shown as they were tagged, and no server is asked. The tab lists again when tags change and after file operations. Asked for twice in a window, the tab that shows the tag is shown. Windows: a click on the tag in the sidebar; the bar has Forget Missing and Refresh"
 
 [[feature]]
 id = "tags.search"
 area = 27
 summary = "Items are found by a tag's name: tag:name in a search or a pattern"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["items_are_tagged_shown_with_their_colour_opened_by_tag_and_found_by_it"]
 windows = "done"
 core_test = ["tags_follow_what_is_renamed_and_are_searched_for_by_name", "items_are_found_by_their_tags_names", "files_are_tagged_found_by_their_tag_and_listed_under_it"]
-notes = "Not in the egui app, where the chip shows but filters nothing. Chip::Tag; several must all be had; the name's case does not count. CompiledQuery::matches does not look at tags: whoever knows them asks wanted_tags (the effects when ordering a listing, from the tags kept beside the open history; the core for Select by Pattern). A path written another way than it was tagged under (drive letter's case, the long-path prefix) is still found. No chip editor for it on Windows: it is typed"
+notes = "Not in the egui app before the core. egui: the Tag chip has an editor; the search goes to the core. Chip::Tag; several must all be had; the name's case does not count. CompiledQuery::matches does not look at tags: whoever knows them asks wanted_tags (the effects when ordering a listing, from the tags kept beside the open history; the core for Select by Pattern). A path written another way than it was tagged under (drive letter's case, the long-path prefix) is still found. No chip editor for it on Windows: it is typed"
 
 [[feature]]
 id = "tags.follow_moves"

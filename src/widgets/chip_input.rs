@@ -157,8 +157,9 @@ fn chip_icon(chip: &Chip, invalid: bool) -> Option<Icon> {
             kind: SearchTermType::Glob,
             ..
         } => Icon::Asterisk,
-        // A plain word has no icon; nor has a tag, which is the native apps'.
-        Chip::Name { .. } | Chip::Tag(_) => return None,
+        // A plain word has no icon.
+        Chip::Name { .. } => return None,
+        Chip::Tag(_) => Icon::Tag,
         Chip::Ext(_) => Icon::FileType,
         Chip::Kind(kinds) => match kinds.first() {
             Some(FileKind::Folder) => Icon::Folder,
@@ -466,9 +467,10 @@ fn chip_editor(
         Chip::Ext(exts) => extension_editor(ui, exts, editing, context.extensions),
         Chip::In(path) => folder_editor(ui, path, editing, context.folders),
         Chip::Content { pattern, kind } => content_editor(ui, pattern, kind, &mut editing.focus),
-        Chip::Tag(_) => {
-            ui.weak("Tags are given and searched for in the native apps only");
-            false
+        Chip::Tag(name) => {
+            let (_, enter) = editor_field(ui, "Tag", name, "Tag name", &mut editing.focus);
+            ui.weak("Items with this tag; the name's case does not count.");
+            enter
         }
     };
     ui.add_space(4.0);

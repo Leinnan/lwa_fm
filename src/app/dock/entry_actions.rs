@@ -29,6 +29,10 @@ struct EntryMenu<'a, 'e> {
     is_dir: bool,
     /// The window has a second pane, for the two-pane commands.
     other_pane: bool,
+    /// Every tag, and those every selected item has: `None` where the
+    /// core doesn't list what the tab shows.
+    tags: &'a [dirfleet_core::app::TagView],
+    selection_tags: Option<&'a [u32]>,
 }
 
 impl EntryMenu<'_, '_> {
@@ -138,6 +142,10 @@ impl EntryMenu<'_, '_> {
                 ui.close();
             }
         });
+        // Tags are the core's, for what it shows of this folder.
+        if let Some(selected) = self.selection_tags {
+            crate::app::tags_ui::tags_menu(ui, self.tab.id.number(), self.tags, selected);
+        }
         if self.single && self.is_dir {
             let path = PathBuf::from(self.entry.full_path_string());
             crate::app::menus::favorite_toggle(ui, &path, favorites);
@@ -215,6 +223,12 @@ impl MyTabViewer<'_> {
                     is_dir: !val.is_file(),
                     paths: &paths,
                     other_pane: self.other_pane,
+                    tags: self.tags,
+                    selection_tags: self
+                        .core_cells
+                        .get(&tab.id)
+                        .filter(|cells| std::sync::Arc::ptr_eq(&cells.listing, &tab.listing))
+                        .map(|cells| cells.selection_tags.as_slice()),
                 };
                 let current = tab.current_path.single_path();
                 let targets = self.transfer_targets(favorites, current.as_deref());

@@ -163,6 +163,8 @@ pub struct CoreCells {
     pub rows: std::collections::HashMap<u32, CoreRow>,
     /// The groups the core's order is in, each with its heading.
     pub groups: Vec<dirfleet_core::app::GroupView>,
+    /// The tags every selected item has.
+    pub selection_tags: Vec<u32>,
     /// The listing and how many rows the core shows of it: the groups'
     /// rows are egui's while egui shows the same.
     pub listing: Arc<crate::data::files::Listing>,
@@ -177,6 +179,8 @@ pub struct CoreRow {
     pub dimensions: String,
     /// "3:07", or "".
     pub duration: String,
+    /// The colours of the entry's tags, in the tags' order.
+    pub tags: Vec<dirfleet_core::app::TagColor>,
 }
 
 /// A listing the core read for a tab egui shows.
@@ -526,6 +530,7 @@ impl Workspace {
                             matched: row.matched.clone(),
                             dimensions: cell(row, dimensions),
                             duration: cell(row, duration),
+                            tags: row.tags.clone(),
                         },
                     ))
                 })
@@ -536,6 +541,7 @@ impl Workspace {
                     show_match: tab.show_match,
                     rows,
                     groups: tab.groups.clone(),
+                    selection_tags: tab.selection_tags.clone(),
                     listing: Arc::clone(&tab.shared.listing),
                     order_len: tab.shared.order.len(),
                 },
@@ -571,7 +577,10 @@ impl Workspace {
                 self.send(Event::ToggleColumn { column });
             }
         }
-        let media = columns.is_shown(Column::Dimensions) || columns.is_shown(Column::Duration);
+        // Tag dots come from the core's rows too, while anything is tagged.
+        let tagged = self.core.view().tags.iter().any(|tag| tag.count > 0);
+        let media =
+            tagged || columns.is_shown(Column::Dimensions) || columns.is_shown(Column::Duration);
         let mut wanted = Vec::new();
         for (id, cells) in &self.core_cells {
             if !(media || cells.show_match) {
@@ -1100,6 +1109,7 @@ impl Workspace {
             show_full_paths: false,
             core_cells: &self.core_cells,
             other_pane,
+            tags: &self.core.view().tags,
         };
         ui.spacing_mut().item_spacing = [0.0, 0.0].into();
         DockArea::new(&mut window.dock_state)

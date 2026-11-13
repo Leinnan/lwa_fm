@@ -82,6 +82,7 @@ impl App {
                     }
                 }
             }
+            self.tags_sidebar(ui);
         });
         match change {
             Some(SectionChange::Toggle(section)) => {

@@ -35,6 +35,7 @@ mod disk_access;
 pub mod dock;
 mod drives_ui;
 pub mod file_ops;
+mod tags_ui;
 mod two_pane;
 pub use dirfleet_core::history;
 mod inspector;
