@@ -489,6 +489,7 @@ impl App {
         self.follow_core(ctx);
         self.tabs.sync_selections();
         self.follow_file_ops();
+        keymap::follow_core(&self.tabs.core_view().commands);
         let current = self.tabs.current_window();
         while let Some(queued) = COMMANDS_QUEUE.pop_queued() {
             self.tabs

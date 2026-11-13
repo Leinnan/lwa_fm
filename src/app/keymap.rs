@@ -1,10 +1,18 @@
-//! App-wide keyboard shortcuts, defined in one table.
+//! App-wide keyboard shortcuts.
 //!
 //! Every shortcut that is not tied to the file view's rows lives here, so the
 //! help overlay, menus and tooltips can show the same key combinations that
 //! actually run. Bindings follow Windows Explorer where it has one.
+//!
+//! The shared core owns the shortcut of each command it knows, the user's or
+//! its own ([`follow_core`]); the egui app asks it for the shortcuts written
+//! for other systems on a Mac too, with Cmd for Ctrl. [`BINDINGS`] adds the
+//! second shortcuts of those commands (while the user has not changed the
+//! command's), and binds the commands only egui has.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
+
+use dirfleet_core::app::{CommandId, CommandView};
 
 use egui::{Context, Key, Modifiers, PointerButton};
 use egui_mev_commands::{Binding, HelpSection, Keymap};
@@ -52,6 +60,47 @@ pub enum Command {
 }
 
 impl Command {
+    /// The core's command with the same meaning, whose shortcut the core keeps.
+    pub const fn core_id(self) -> Option<CommandId> {
+        Some(match self {
+            Self::Back => CommandId::Back,
+            Self::Forward => CommandId::Forward,
+            Self::Up => CommandId::Up,
+            Self::Refresh => CommandId::Refresh,
+            Self::FocusSearch => CommandId::Find,
+            Self::FocusAddress => CommandId::GoToFolder,
+            Self::Palette => CommandId::Palette,
+            Self::Settings => CommandId::Settings,
+            Self::ToggleSidebar => CommandId::ToggleSidebar,
+            Self::ToggleInspector => CommandId::ToggleInspector,
+            Self::ToggleHidden => CommandId::ToggleHidden,
+            Self::ViewList => CommandId::ViewList,
+            Self::ViewGrid => CommandId::ViewIcons,
+            Self::NewTab => CommandId::NewTab,
+            Self::NewWindow => CommandId::NewWindow,
+            Self::CloseTab => CommandId::CloseTab,
+            Self::ReopenClosedTab => CommandId::ReopenClosedTab,
+            Self::ShortcutHelp => CommandId::ShortcutHelp,
+            Self::Delete => CommandId::MoveToTrash,
+            Self::DeletePermanently => CommandId::DeleteImmediately,
+            Self::Rename => CommandId::Rename,
+            Self::NewFolder => CommandId::NewFolder,
+            Self::Duplicate => CommandId::Duplicate,
+            Self::Undo => CommandId::Undo,
+            Self::Redo => CommandId::Redo,
+            Self::Cut => CommandId::Cut,
+            Self::Copy => CommandId::Copy,
+            Self::Paste => CommandId::Paste,
+            Self::CopyAsPath => CommandId::CopyAsPath,
+            Self::SaveSearch => CommandId::SaveSearch,
+            Self::NextTab | Self::PreviousTab | Self::MatchCase | Self::SelectTab(_) => {
+                return None;
+            }
+            #[cfg(feature = "profiling")]
+            Self::Profiler => return None,
+        })
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Back => "Back",
@@ -106,7 +155,9 @@ const ALT: Modifiers = Modifiers::ALT;
 const CMD_SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
 const CMD_ALT: Modifiers = Modifiers::COMMAND.plus(Modifiers::ALT);
 
-/// All bindings. The first binding of a command is the one shown in menus.
+/// The app's own bindings, in the order the shortcut list shows them. The
+/// first binding of a command is the one shown in menus. Where the core
+/// knows the command, its shortcut takes the first binding's place.
 pub const BINDINGS: &[Binding<Command>] = &[
     bind(ALT, Key::ArrowLeft, Command::Back, false),
     bind(NONE, Key::Backspace, Command::Back, false),
@@ -188,13 +239,103 @@ pub const VIEW_KEYS: &[(&str, &str)] = &[
     ("Mouse back / forward buttons", "Back / Forward"),
 ];
 
-static KEYMAP: LazyLock<Keymap<Command>> = LazyLock::new(|| Keymap::new(BINDINGS.iter().cloned()));
+/// The keymap in use: [`BINDINGS`] until the core has said its shortcuts.
+static KEYMAP: LazyLock<RwLock<Arc<Keymap<Command>>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(Keymap::new(BINDINGS.iter().cloned()))));
+
+/// The core's commands the keymap was last made from.
+static FOLLOWED: Mutex<Vec<CommandView>> = Mutex::new(Vec::new());
+
+fn keymap() -> Arc<Keymap<Command>> {
+    Arc::clone(&KEYMAP.read().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Makes the keymap from the core's commands when they changed: a user's
+/// shortcut is seen at once, wherever it was set.
+pub fn follow_core(commands: &[CommandView]) {
+    if commands.is_empty() {
+        return;
+    }
+    let mut followed = FOLLOWED.lock().unwrap_or_else(PoisonError::into_inner);
+    if followed.as_slice() == commands {
+        return;
+    }
+    commands.clone_into(&mut followed);
+    drop(followed);
+    let keymap = Arc::new(Keymap::new(bindings_with(commands)));
+    *KEYMAP.write().unwrap_or_else(PoisonError::into_inner) = keymap;
+}
+
+/// The core's key as an egui shortcut.
+fn shortcut_of(key: &dirfleet_core::app::KeyView) -> Option<egui::KeyboardShortcut> {
+    let mut modifiers = Modifiers::NONE;
+    if key.command {
+        modifiers = modifiers.plus(Modifiers::COMMAND);
+    }
+    if key.control {
+        modifiers = modifiers.plus(Modifiers::CTRL);
+    }
+    if key.alt {
+        modifiers = modifiers.plus(Modifiers::ALT);
+    }
+    if key.shift {
+        modifiers = modifiers.plus(Modifiers::SHIFT);
+    }
+    Some(egui::KeyboardShortcut::new(
+        modifiers,
+        Key::from_name(&key.key)?,
+    ))
+}
+
+/// [`BINDINGS`], with each of the core's commands bound to the core's
+/// shortcut, and others' bindings of that shortcut left out. A command the
+/// user has not changed keeps its second shortcuts.
+fn bindings_with(commands: &[CommandView]) -> Vec<Binding<Command>> {
+    let core = |command: Command| {
+        let id = command.core_id()?;
+        commands.iter().find(|view| view.id == id)
+    };
+    let taken: Vec<(egui::KeyboardShortcut, CommandId)> = commands
+        .iter()
+        .filter_map(|view| Some((shortcut_of(view.key.as_ref()?)?, view.id)))
+        .collect();
+    let mut done: Vec<Command> = Vec::new();
+    let mut bindings = Vec::new();
+    for binding in BINDINGS {
+        let command = binding.command;
+        let held = taken
+            .iter()
+            .find(|(shortcut, _)| *shortcut == binding.shortcut)
+            .map(|(_, id)| *id);
+        let Some(view) = core(command) else {
+            if held.is_none() {
+                bindings.push(binding.clone());
+            }
+            continue;
+        };
+        if !done.contains(&command) {
+            done.push(command);
+            if let Some(shortcut) = view.key.as_ref().and_then(shortcut_of) {
+                bindings.push(Binding {
+                    shortcut,
+                    command,
+                    in_text: binding.in_text,
+                });
+            }
+        }
+        let primary = view.key.as_ref().and_then(shortcut_of);
+        if !view.customized && held.is_none() && primary != Some(binding.shortcut) {
+            bindings.push(binding.clone());
+        }
+    }
+    bindings
+}
 
 /// Returns the commands whose shortcuts were pressed this frame and consumes
 /// their key events. Modifiers must match exactly, so Ctrl+Shift+Tab never
 /// also triggers Ctrl+Tab.
 pub fn pressed(ctx: &Context) -> Vec<Command> {
-    let mut commands = KEYMAP.pressed(ctx);
+    let mut commands = keymap().pressed(ctx);
     ctx.input(|input| {
         if input.pointer.button_pressed(PointerButton::Extra1) {
             commands.push(Command::Back);
@@ -208,12 +349,12 @@ pub fn pressed(ctx: &Context) -> Vec<Command> {
 
 /// The first shortcut bound to `command`, formatted for this platform.
 pub fn shortcut_text(ctx: &Context, command: Command) -> Option<String> {
-    KEYMAP.shortcut_text(ctx, &command)
+    keymap().shortcut_text(ctx, &command)
 }
 
 /// A tooltip like "Back  Alt+Left".
 pub fn tooltip(ctx: &Context, command: Command) -> String {
-    KEYMAP.tooltip(ctx, command.label(), &command)
+    keymap().tooltip(ctx, command.label(), &command)
 }
 
 /// A menu entry that runs `command` and shows its shortcut, so menus and the
@@ -258,7 +399,7 @@ pub fn menu_toggle(ui: &mut egui::Ui, command: Command, checked: bool) {
 /// page and the shortcut overlay show the same list.
 pub fn shortcut_rows(ui: &mut egui::Ui) {
     let sections = [
-        HelpSection::from_keymap(ui.ctx(), "Application", &KEYMAP, |command| {
+        HelpSection::from_keymap(ui.ctx(), "Application", &keymap(), |command| {
             Some(command.label().into())
         }),
         HelpSection::from_keys("Files", VIEW_KEYS),
@@ -286,7 +427,55 @@ pub fn help_ui(ctx: &Context) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{BINDINGS, Command, pressed};
+    use super::{BINDINGS, Command, CommandId, bindings_with, pressed};
+    use crate::app::core_link::CoreLink;
+    use dirfleet_core::app::Event as CoreEvent;
+
+    /// The core's commands as the egui app has them.
+    fn core_commands(link: &mut CoreLink) -> Vec<dirfleet_core::app::CommandView> {
+        link.send(CoreEvent::NewWindow { path: None });
+        link.view().commands.clone()
+    }
+
+    #[test]
+    fn the_core_s_shortcuts_are_the_ones_egui_always_had() {
+        let mut link = CoreLink::default();
+        let bindings = bindings_with(&core_commands(&mut link));
+        let shown = |bindings: &[egui_mev_commands::Binding<Command>]| {
+            bindings
+                .iter()
+                .map(|binding| (binding.shortcut, binding.command, binding.in_text))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&bindings), shown(BINDINGS));
+    }
+
+    #[test]
+    fn a_shortcut_the_user_gave_in_the_core_replaces_the_command_s_own() {
+        let mut link = CoreLink::default();
+        core_commands(&mut link);
+        link.send(CoreEvent::SetShortcut {
+            command: CommandId::Back,
+            text: "Ctrl+B".into(),
+        });
+        let bindings = bindings_with(&link.view().commands);
+        let back: Vec<egui::KeyboardShortcut> = bindings
+            .iter()
+            .filter(|binding| binding.command == Command::Back)
+            .map(|binding| binding.shortcut)
+            .collect();
+        assert_eq!(
+            back,
+            [egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::B)],
+            "Alt+Left and Backspace went with the change"
+        );
+        assert!(
+            bindings
+                .iter()
+                .any(|binding| binding.command == Command::Forward),
+            "the others stay"
+        );
+    }
     use egui::{Event, Key, Modifiers, RawInput};
 
     fn press(ctx: &egui::Context, modifiers: Modifiers, key: Key) -> Vec<Command> {

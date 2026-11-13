@@ -71,10 +71,11 @@ impl Default for CoreLink {
                 None => {}
             }
         });
-        Self {
-            router,
-            view: ViewModel::default(),
-        }
+        // The egui app binds the shortcuts written for other systems on a
+        // Mac too, with Cmd for Ctrl.
+        router.update(Event::UseOtherShortcuts);
+        let view = router.view();
+        Self { router, view }
     }
 }
 
