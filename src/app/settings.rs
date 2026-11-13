@@ -461,8 +461,7 @@ impl ApplicationSettings {
                             SettingsCategory::Files => self.files_page(ui),
                             SettingsCategory::Previews => self.previews_page(ui),
                             SettingsCategory::Keyboard => {
-                                crate::app::keymap::shortcut_rows(ui);
-                                crate::app::keyboard_ui::editor(
+                                crate::app::keyboard_ui::keyboard_page(
                                     ui,
                                     &self.keyboard,
                                     &mut self.shortcut_choice,

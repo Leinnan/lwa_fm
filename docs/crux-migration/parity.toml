@@ -2511,7 +2511,8 @@ id = "commands.menu_bar"
 area = 19
 summary = "Commands in the macOS menu bar (Mac addition)"
 status = "done"
-egui = "open"
+egui = "na"
+na_egui = "The macOS menu bar is the native app's; egui draws its window and menus itself (the toolbar's More menu, item and background menus, the palette), as the Windows shell does without one"
 windows = "na"
 na_windows = "no menu bar: the More menu, context menus and the palette hold the commands"
 core_test = ["the_palette_matches_commands_favorites_and_saved_searches"]
@@ -3428,11 +3429,13 @@ id = "settings.keyboard_edit"
 area = 20
 summary = "The keyboard shortcuts are edited where they are listed: a command's shortcut is changed by pressing the new keys"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["a_shortcut_is_recorded_from_its_own_line_in_the_list", "a_shortcut_is_recorded_removed_and_given_away_through_the_core"]
 windows = "done"
 core_test = ["a_command_is_given_another_shortcut_which_is_kept_or_taken_away_or_reset"]
 windows_test = ["a_shortcut_s_line_shows_it_records_it_or_asks_about_it", "a_recorded_key_is_written_as_the_core_reads_shortcuts"]
-notes = "Not in the egui app. egui records the next keys pressed (Record… in a Change shortcuts group under the list), but not in the list itself yet. The core holds what is being recorded (KeymapView.recording, set by EditShortcut): the shell turns the next key pressed into SetShortcut's text. Windows: the Keyboard Shortcuts sheet lists every command under its heading with two buttons that change with the line (Change and Reset; No Shortcut and Cancel while recording; Take It and Cancel when asked), Escape gives up, Reset All to Defaults at the foot; closing the sheet sends CancelShortcut. Plugin actions' shortcuts are listed there and changed in the plugins' settings, as before"
+notes = "Not in the egui app. egui: a command's keys in the Settings > Keyboard list are clicked to record new ones there (the line says so while it records); a Change shortcuts group under the list does the rest (commands without keys, Remove, Reset, Reset all). The core holds what is being recorded (KeymapView.recording, set by EditShortcut): the shell turns the next key pressed into SetShortcut's text. Windows: the Keyboard Shortcuts sheet lists every command under its heading with two buttons that change with the line (Change and Reset; No Shortcut and Cancel while recording; Take It and Cancel when asked), Escape gives up, Reset All to Defaults at the foot; closing the sheet sends CancelShortcut. Plugin actions' shortcuts are listed there and changed in the plugins' settings, as before"
 
 
 # 27. Tags

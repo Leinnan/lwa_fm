@@ -457,6 +457,29 @@ pub fn menu_toggle(ui: &mut egui::Ui, command: Command, checked: bool) {
 
 /// Every shortcut as a settings row with key caps: the Settings → Keyboard
 /// page and the shortcut overlay show the same list.
+/// Each command of the keymap with the shortcuts that run it, formatted for
+/// this platform, the preferred one first: the rows of the shortcut list.
+pub fn command_rows(ctx: &Context) -> Vec<(Command, Vec<String>)> {
+    let mut rows: Vec<(Command, Vec<String>)> = Vec::new();
+    for binding in keymap().bindings() {
+        let keys = ctx.format_shortcut(&binding.shortcut);
+        match rows
+            .iter_mut()
+            .find(|(command, _)| command.label() == binding.command.label())
+        {
+            Some((_, all)) => all.push(keys),
+            None => rows.push((binding.command, vec![keys])),
+        }
+    }
+    rows
+}
+
+/// The rows of keys the file view handles itself, after the commands'.
+pub fn view_key_rows(ui: &mut egui::Ui) {
+    egui_mev_commands::shortcut_rows(ui, &[HelpSection::from_keys("Files", VIEW_KEYS)]);
+    crate::plugins::shortcut_rows(ui);
+}
+
 pub fn shortcut_rows(ui: &mut egui::Ui) {
     let sections = [
         HelpSection::from_keymap(ui.ctx(), "Application", &keymap(), |command| {

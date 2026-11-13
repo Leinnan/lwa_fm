@@ -72,6 +72,44 @@ fn take_pressed(ui: &Ui) -> Option<(Modifiers, Key)> {
     })
 }
 
+/// The Keyboard page: every shortcut as the overlay lists them, each
+/// command's keys clicked to record new ones, then the editor for what the
+/// list doesn't show (commands without a shortcut, resetting them all).
+pub fn keyboard_page(ui: &mut Ui, core: &KeyboardCore, choice: &mut Option<CommandId>) {
+    let rows = super::keymap::command_rows(ui.ctx());
+    let recording = core.keymap.recording;
+    ui::settings_group(ui, "Application", |group| {
+        for (command, keys) in &rows {
+            let id = command.core_id();
+            group.row(command.label(), None, |ui| {
+                if id.is_some() && id == recording {
+                    ui.strong("Press the new shortcut…");
+                    return;
+                }
+                // Drawn right to left, so the preferred keys end up first.
+                let caps: Vec<&str> = keys.iter().rev().map(String::as_str).collect();
+                egui_mev_widgets::key_caps(ui, &caps);
+                if let Some(id) = id {
+                    let caps = ui.min_rect();
+                    let response = ui
+                        .interact(
+                            caps,
+                            ui.scope_id().with(("shortcut", id)),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_text("Click, then press the new shortcut");
+                    if response.clicked() {
+                        *choice = Some(id);
+                        send(Event::EditShortcut { command: id });
+                    }
+                }
+            });
+        }
+    });
+    super::keymap::view_key_rows(ui);
+    editor(ui, core, choice);
+}
+
 /// The editor: the command chosen (`choice`), its shortcut and what can be
 /// done with it.
 pub fn editor(ui: &mut Ui, core: &KeyboardCore, choice: &mut Option<CommandId>) {
@@ -120,7 +158,7 @@ pub fn editor(ui: &mut Ui, core: &KeyboardCore, choice: &mut Option<CommandId>) 
         });
         group.row("Shortcut", detail.as_deref(), |ui| {
             if keymap.recording == Some(chosen) {
-                ui.strong("Press the new shortcut…");
+                ui.strong("Press the keys, or Escape to keep it");
                 if ui.button("Cancel").clicked() {
                     send(Event::CancelShortcut);
                 }
@@ -261,6 +299,42 @@ mod tests {
         harness.get_by_label("Give it").click();
         harness.run();
         assert_eq!(sent(), [Event::ConfirmShortcut]);
+    }
+
+    #[test]
+    fn a_shortcut_is_recorded_from_its_own_line_in_the_list() {
+        let _guard = egui_mev_test::snapshot_lock();
+        while COMMANDS_QUEUE.pop().is_some() {}
+        let mut choice = None;
+        let listed = core();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(700.0, 2400.0))
+            .build_ui(move |ui| {
+                crate::app::ui::configure_test(ui.ctx(), false);
+                keyboard_page(ui, &listed, &mut choice);
+            });
+        // Back's keys, as its line shows them.
+        harness.get_by_label("Backspace").click();
+        harness.run();
+        assert_eq!(
+            sent(),
+            [Event::EditShortcut {
+                command: CommandId::Back
+            }]
+        );
+
+        // While it records, its line says so.
+        let mut recording = core();
+        recording.keymap.recording = Some(CommandId::Back);
+        let mut choice = None;
+        let harness = Harness::builder()
+            .with_size(egui::vec2(700.0, 2400.0))
+            .build_ui(move |ui| {
+                crate::app::ui::configure_test(ui.ctx(), false);
+                keyboard_page(ui, &recording, &mut choice);
+            });
+        assert!(harness.query_by_label("Press the new shortcut…").is_some());
+        assert!(harness.query_by_label("Backspace").is_none());
     }
 
     #[test]
