@@ -73,7 +73,8 @@ pub use archives::{
     SetArchivePassword, Unreadable, is_archive_name,
 };
 pub use batch::{
-    BATCH_PREVIEW, BatchCase, BatchFields, BatchItem, BatchRenameView, BatchScope, LocalOffsets,
+    BATCH_PREVIEW, BatchCase, BatchFields, BatchItem, BatchRenameView, BatchScope, BatchSource,
+    BatchSources, LocalOffsets,
 };
 pub use checksums::{
     Algorithm, ChecksumRow, ChecksumVerdict, ChecksumsView, HashFile, HashUpdate, ReadSidecar,
@@ -87,11 +88,12 @@ use egui_mev_core::selection::Selection;
 pub use files::{
     ActivityState, ActivityView, CancelFileOp, ClipboardChanges, ClipboardDone, ClipboardOp,
     ConflictChoice, ConflictView, Conflicts, FileOpUpdate, FindConflicts, OperationState,
-    OperationView, PauseFileOp, RenameView, RunFileOp, TransferTarget,
+    OperationView, PauseFileOp, RenameView, RunFileOp, SharedOperations, ShellOperation,
+    TransferTarget,
 };
 pub use finder::{
     ChipView, Clock, Delay, FilterChoice, FilterGroup, MatchLine, SearchHelpRow, SearchScope,
-    SearchView, SearchWalk, StopWalk, TextRange, WIDER_DEPTH, WalkUpdate,
+    SearchView, SearchWalk, SharedSearch, StopWalk, TextRange, WIDER_DEPTH, WalkUpdate,
 };
 pub use inspector::{InspectorView, ItemInfo, KindCount, SelectionSummary, SizeInfo};
 pub use keymap::{KeyView, KeymapView, ShortcutConflictView};
@@ -1466,6 +1468,42 @@ pub enum Event {
         generation: u64,
         listed: TaggedListing,
     },
+    /// A Rust shell's own file operation, queued and run as the core's own.
+    #[serde(skip)]
+    #[facet(skip)]
+    RunOperation {
+        tab: Option<u32>,
+        operation: ShellOperation,
+    },
+    /// The shell takes the shortcuts written for other systems on a Mac
+    /// too, with Cmd for Ctrl (the egui app). Sent once, at the start.
+    #[serde(skip)]
+    #[facet(skip)]
+    UseOtherShortcuts,
+    /// Open batch rename for these items, which the shell names itself
+    /// (the egui app, whose tab may show what the core's doesn't).
+    #[serde(skip)]
+    #[facet(skip)]
+    StartBatchRenameOf {
+        tab: u32,
+        sources: BatchSources,
+    },
+    /// The tab's whole search, as a Rust shell keeps it (the egui app), or
+    /// none: the tab is filtered, walked and searched by content as its
+    /// own search would be, and no step is recorded for Undo.
+    #[serde(skip)]
+    #[facet(skip)]
+    SetSearch {
+        tab: u32,
+        search: SharedSearch,
+    },
+    /// The app started, and the shell keeps its windows and plugins itself
+    /// (the egui app): load the saved state but open no window.
+    #[serde(skip)]
+    #[facet(skip)]
+    StartedWithShellWindows {
+        home: String,
+    },
 }
 
 impl Event {
@@ -1501,6 +1539,7 @@ impl Event {
         matches!(
             self,
             Self::SetSearchText { .. }
+                | Self::SetSearch { .. }
                 | Self::CommitSearchText { .. }
                 | Self::ToggleSearchFilter { .. }
                 | Self::RemoveSearchChip { .. }
@@ -1549,6 +1588,7 @@ impl Event {
                 | Self::ResetAllShortcuts
                 | Self::ConfirmShortcut
                 | Self::CancelShortcut
+                | Self::UseOtherShortcuts
         )
     }
 
@@ -1771,12 +1811,14 @@ impl Event {
                 | Self::PasteInto { .. }
                 | Self::PastedInto { .. }
                 | Self::StartBatchRename { .. }
+                | Self::StartBatchRenameOf { .. }
                 | Self::SetBatchRename { .. }
                 | Self::ApplyBatchRename { .. }
                 | Self::CancelBatchRename { .. }
                 | Self::DropItems { .. }
                 | Self::DropOnTrash { .. }
                 | Self::FileOpUpdated { .. }
+                | Self::RunOperation { .. }
                 | Self::ConflictsFound { .. }
                 | Self::ClipboardDone { .. }
                 | Self::ClipboardCounted { .. }
@@ -1979,6 +2021,9 @@ impl Model {
 struct Persistence {
     loaded: bool,
     quitting: bool,
+    /// The shell keeps its windows itself (the egui app): what is loaded
+    /// opens none.
+    shell_windows: bool,
     /// The state last sent to be saved.
     saved: Option<PersistedState>,
 }
@@ -2167,6 +2212,10 @@ impl Tab {
 /// Every window, each with only its visible tab's rows.
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 pub struct ViewModel {
+    /// What file operations did, for Rust shells. Never serialized.
+    #[serde(skip)]
+    #[facet(skip)]
+    pub shared_operations: SharedOperations,
     pub windows: Vec<WindowView>,
     /// Every sort, in menu order, with its label.
     pub sorts: Vec<SortChoice>,
@@ -2406,7 +2455,30 @@ pub struct TabViewModel {
     /// The position of `rows[0]`.
     pub first_row: u32,
     pub rows: Vec<RowView>,
+    /// Every entry and the order they show in, for a shell in Rust that
+    /// draws from the listing itself (the egui app). Never serialized.
+    #[serde(skip)]
+    #[facet(skip)]
+    pub shared: SharedListing,
 }
+
+/// A tab's listing and its shown order, shared without copying the entries.
+/// Opaque to facet and skipped by serde: it never leaves Rust.
+#[derive(Clone, Debug, Default, Facet)]
+#[facet(opaque)]
+pub struct SharedListing {
+    pub listing: Arc<Listing>,
+    /// The entries shown, as indices into `listing`, in display order.
+    pub order: Arc<[u32]>,
+}
+
+impl PartialEq for SharedListing {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.listing, &other.listing) && self.order == other.order
+    }
+}
+
+impl Eq for SharedListing {}
 
 #[derive(Facet, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[allow(clippy::struct_excessive_bools, reason = "one flag per button")]
@@ -2636,6 +2708,12 @@ impl DirFleet {
         model.keymap.load(state.keymap);
         model.tags.load(state.tags);
         model.plugins.set_command_shortcuts(model.keymap.taken());
+        if model.persistence.shell_windows {
+            // The windows are the shell's; the ones saved here are not
+            // opened again. What is loaded needs no save.
+            model.persistence.saved = Some(Self::persisted(model));
+            return render();
+        }
         if let Some(path) = open {
             return Self::new_window(model, Some(path));
         }
@@ -2989,7 +3067,8 @@ impl DirFleet {
             | Event::ResetShortcut { .. }
             | Event::ResetAllShortcuts
             | Event::ConfirmShortcut
-            | Event::CancelShortcut => Self::keymap_event(model, event),
+            | Event::CancelShortcut
+            | Event::UseOtherShortcuts => Self::keymap_event(model, event),
             Event::OpenDiskAccessSettings
             | Event::DismissDiskAccess { .. }
             | Event::RestartApp
@@ -3402,6 +3481,10 @@ impl DirFleet {
             cursor: tab.selection.cursor().map(|row| row as u32),
             first_row,
             rows,
+            shared: SharedListing {
+                listing: Arc::clone(&tab.listing),
+                order: Arc::from(tab.order.as_slice()),
+            },
         }
     }
 }
@@ -3444,12 +3527,50 @@ impl DirFleet {
         .and(Command::stream_from_shell(Clock).then_send(|now| Event::ClockTicked { now }))
     }
 
+    /// As [`Self::started`] for a shell that keeps its own windows and
+    /// plugins (the egui app): the saved settings, keymap, tags, folder
+    /// views and sidebar are loaded, and no window is opened. Media notices
+    /// and plugins are left to the shell.
+    fn started_with_shell_windows(model: &mut Model, home: String) -> Command<Effect, Event> {
+        model.home.clone_from(&home);
+        model.persistence.shell_windows = true;
+        Command::request_from_shell(LoadState {
+            version: STATE_VERSION,
+        })
+        .then_send(move |loaded| Event::StateLoaded {
+            open: None,
+            home,
+            loaded,
+        })
+        .and(Self::start_sidebar())
+        .and(Self::load_thumbnail_choices())
+        .and(Command::stream_from_shell(Clock).then_send(|now| Event::ClockTicked { now }))
+    }
+
+    /// Takes the loaded state, then starts what runs on it. A shell with
+    /// its own plugins and access banner wants the tags only.
+    fn state_then_start(
+        model: &mut Model,
+        open: Option<String>,
+        home: String,
+        loaded: LoadedState,
+    ) -> Command<Effect, Event> {
+        let command = Self::state_loaded(model, open, home, loaded);
+        if model.persistence.shell_windows {
+            command.and(Self::sync_tags(model))
+        } else {
+            command.and(Self::after_state(model))
+        }
+    }
+
     fn handle(event: Event, model: &mut Model) -> Command<Effect, Event> {
         match event {
             Event::Started { open, home } => Self::started(model, open, home),
+            Event::StartedWithShellWindows { home } => {
+                Self::started_with_shell_windows(model, home)
+            }
             Event::StateLoaded { open, home, loaded } => {
-                let command = Self::state_loaded(model, open, home, loaded);
-                command.and(Self::after_state(model))
+                Self::state_then_start(model, open, home, loaded)
             }
             Event::ClockTicked { now } => {
                 model.now = now;
@@ -3686,6 +3807,7 @@ impl DirFleet {
             icon_sizes: settings::icon_size_choices(),
             folder_defaults: model.default_view,
             operations: model.files.operations(),
+            shared_operations: model.files.shared(),
             activity: model.files.activity(model.now),
             eject_confirm: Self::eject_confirm(model),
             search_help: finder::search_help(),

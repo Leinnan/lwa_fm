@@ -3,19 +3,21 @@
 //! The filesystem's last access time misses opens made within an hour of the
 //! previous access (NTFS only writes it once per hour) and cached listings keep
 //! the old value, so "Date opened" combines it with this history.
+//!
+//! The records are the shared layer's (`dirfleet_effects::open_history`),
+//! kept as `open_history.json` beside the core's state: the core sorts by
+//! "Times opened" and "Date opened" with the same history egui records into
+//! and draws from. What older versions kept in egui's own database is taken
+//! in once, the first time that file is made.
 use crate::data::{files::EntryRef, time::TimestampSeconds};
-use crate::helper::canonical_form;
 use bincode::{Decode, Encode};
+use dirfleet_effects::open_history::{OpenHistory, OpenRecord as Kept};
 use foldhash::{HashMap, HashMapExt};
 use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    sync::{LazyLock, RwLock},
-    time::SystemTime,
+    sync::{Arc, LazyLock},
 };
-
-/// Oldest records are dropped beyond this many files.
-const MAX_RECORDS: usize = 10_000;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Encode, Decode)]
 pub struct OpenRecord {
@@ -23,155 +25,51 @@ pub struct OpenRecord {
     pub count: u32,
 }
 
-/// Records grouped by folder, so a listing looks its folder up once and then
-/// each entry by name.
-struct OpenHistory {
-    tree: Option<sled::Tree>,
-    by_dir: HashMap<PathBuf, HashMap<String, OpenRecord>>,
-    len: usize,
-}
-
-impl OpenHistory {
-    fn load(tree: Option<sled::Tree>) -> Self {
-        let mut history = Self {
-            tree,
-            by_dir: HashMap::new(),
-            len: 0,
-        };
-        let records: Vec<(PathBuf, OpenRecord)> = history
-            .tree
-            .iter()
-            .flat_map(sled::Tree::iter)
-            .filter_map(Result::ok)
-            .filter_map(|(key, value)| {
-                let path = PathBuf::from(std::str::from_utf8(&key).ok()?);
-                let (record, _) =
-                    bincode::decode_from_slice(&value, bincode::config::standard()).ok()?;
-                Some((path, record))
-            })
-            .collect();
-        for (path, record) in records {
-            history.insert_in_memory(&path, record);
+impl From<Kept> for OpenRecord {
+    fn from(kept: Kept) -> Self {
+        Self {
+            last_opened: TimestampSeconds::from_unix(kept.last_opened),
+            count: kept.count,
         }
-        history
-    }
-
-    fn split(path: &Path) -> Option<(PathBuf, String)> {
-        let path = canonical_form(path);
-        let name = path.file_name()?.to_string_lossy().into_owned();
-        Some((path.parent()?.to_path_buf(), name))
-    }
-
-    fn get(&self, path: &Path) -> Option<OpenRecord> {
-        let (dir, name) = Self::split(path)?;
-        self.by_dir.get(&dir)?.get(&name).copied()
-    }
-
-    fn insert_in_memory(&mut self, path: &Path, record: OpenRecord) {
-        let Some((dir, name)) = Self::split(path) else {
-            return;
-        };
-        if self
-            .by_dir
-            .entry(dir)
-            .or_default()
-            .insert(name, record)
-            .is_none()
-        {
-            self.len += 1;
-        }
-    }
-
-    fn remove_in_memory(&mut self, path: &Path) -> Option<OpenRecord> {
-        let (dir, name) = Self::split(path)?;
-        let names = self.by_dir.get_mut(&dir)?;
-        let removed = names.remove(&name)?;
-        if names.is_empty() {
-            self.by_dir.remove(&dir);
-        }
-        self.len -= 1;
-        Some(removed)
-    }
-
-    fn key(path: &Path) -> Vec<u8> {
-        canonical_form(path)
-            .to_string_lossy()
-            .into_owned()
-            .into_bytes()
-    }
-
-    fn put(&mut self, path: &Path, record: OpenRecord) {
-        self.insert_in_memory(path, record);
-        if let Some(tree) = &self.tree
-            && let Ok(bytes) = bincode::encode_to_vec(record, bincode::config::standard())
-        {
-            _ = tree.insert(Self::key(path), bytes);
-        }
-    }
-
-    fn remove(&mut self, path: &Path) -> Option<OpenRecord> {
-        if let Some(tree) = &self.tree {
-            _ = tree.remove(Self::key(path));
-        }
-        self.remove_in_memory(path)
-    }
-
-    fn record(&mut self, path: &Path, now: TimestampSeconds) {
-        let previous = self.get(path).unwrap_or_default();
-        self.put(
-            path,
-            OpenRecord {
-                last_opened: now,
-                count: previous.count.saturating_add(1),
-            },
-        );
-        self.trim();
-    }
-
-    /// Drops the least recently opened records beyond [`MAX_RECORDS`].
-    fn trim(&mut self) {
-        if self.len <= MAX_RECORDS {
-            return;
-        }
-        let mut all: Vec<(TimestampSeconds, PathBuf)> = self
-            .by_dir
-            .iter()
-            .flat_map(|(dir, names)| {
-                names
-                    .iter()
-                    .map(|(name, record)| (record.last_opened, dir.join(name)))
-            })
-            .collect();
-        all.sort_unstable();
-        // Trim a little further than needed so this runs rarely.
-        let excess = self.len - MAX_RECORDS + MAX_RECORDS / 10;
-        for (_, path) in all.into_iter().take(excess) {
-            self.remove(&path);
-        }
-    }
-
-    fn clear(&mut self) {
-        if let Some(tree) = &self.tree {
-            _ = tree.clear();
-        }
-        self.by_dir.clear();
-        self.len = 0;
     }
 }
 
-static HISTORY: LazyLock<RwLock<OpenHistory>> = LazyLock::new(|| {
+impl From<OpenRecord> for Kept {
+    fn from(record: OpenRecord) -> Self {
+        Self {
+            last_opened: *record.last_opened,
+            count: record.count,
+        }
+    }
+}
+
+/// The records older versions kept in egui's own database.
+fn legacy_records(tree: &sled::Tree) -> Vec<(PathBuf, Kept)> {
+    tree.iter()
+        .filter_map(Result::ok)
+        .filter_map(|(key, value)| {
+            let path = PathBuf::from(std::str::from_utf8(&key).ok()?);
+            let (record, _): (OpenRecord, _) =
+                bincode::decode_from_slice(&value, bincode::config::standard()).ok()?;
+            Some((path, record.into()))
+        })
+        .collect()
+}
+
+/// The history, shared with the core's handlers (the same file is the
+/// same history).
+static HISTORY: LazyLock<Arc<OpenHistory>> = LazyLock::new(|| {
+    // Tests set no state file: they never touch the real history.
+    let file = crate::app::core_state_file().map(|state| state.with_file_name("open_history.json"));
+    let fresh = file.as_ref().is_some_and(|file| !file.exists());
+    let history = OpenHistory::shared(file);
     #[cfg(not(test))]
-    let tree = crate::app::database::SLED_DIRS
-        .open_tree("open_history")
-        .ok();
-    // Tests never touch the real history.
+    if fresh && let Ok(tree) = crate::app::database::SLED_DIRS.open_tree("open_history") {
+        history.import(legacy_records(&tree));
+    }
     #[cfg(test)]
-    let tree = sled::Config::new()
-        .temporary(true)
-        .open()
-        .ok()
-        .and_then(|db| db.open_tree("open_history").ok());
-    RwLock::new(OpenHistory::load(tree))
+    let _ = fresh;
+    history
 });
 
 /// Bumped on every change, so views can tell their order may be stale.
@@ -201,102 +99,67 @@ pub fn opened(path: &Path) {
 
 /// Notes that `path` was just opened.
 pub fn record(path: &Path) {
-    let now = TimestampSeconds::from(SystemTime::now());
-    if let Ok(mut history) = HISTORY.write() {
-        history.record(path, now);
-        changed();
-    }
+    HISTORY.record(&[path.to_path_buf()]);
+    changed();
 }
 
 #[must_use]
 pub fn get(path: &Path) -> Option<OpenRecord> {
-    HISTORY.read().ok()?.get(path)
+    HISTORY.get(path).map(OpenRecord::from)
 }
 
-/// The record of a listed entry; cheap when the history is empty.
+/// The record of a listed entry; cheap, and cheaper still when the history
+/// is empty.
 #[must_use]
 pub fn of_entry(entry: &EntryRef<'_>) -> Option<OpenRecord> {
-    let history = HISTORY.read().ok()?;
-    if history.len == 0 {
-        return None;
-    }
-    history
-        .by_dir
-        .get(&canonical_form(Path::new(entry.dir.as_ref())))?
-        .get(entry.file_name)
-        .copied()
+    HISTORY
+        .record_in(Path::new(entry.dir.as_ref()), entry.file_name)
+        .map(OpenRecord::from)
 }
 
 /// Forgets `paths`; returns whether any had a record.
 pub fn forget<'a>(paths: impl IntoIterator<Item = &'a Path>) -> bool {
-    let Ok(mut history) = HISTORY.write() else {
+    let paths: Vec<PathBuf> = paths
+        .into_iter()
+        .filter(|path| HISTORY.get(path).is_some())
+        .map(Path::to_path_buf)
+        .collect();
+    if paths.is_empty() {
         return false;
-    };
-    let mut any = false;
-    for path in paths {
-        any |= history.remove(path).is_some();
     }
-    if any {
-        changed();
-    }
-    any
+    HISTORY.forget(&paths);
+    changed();
+    true
 }
 
 /// Moves the record of `from` (a file, or every file below a folder) to `to`.
 pub fn rename(from: &Path, to: &Path) {
-    let Ok(mut history) = HISTORY.write() else {
-        return;
-    };
-    let from = canonical_form(from);
-    let moved: Vec<(PathBuf, OpenRecord)> = history
-        .by_dir
-        .iter()
-        .flat_map(|(dir, names)| {
-            names
-                .iter()
-                .map(move |(name, record)| (dir.join(name), *record))
-        })
-        .filter(|(path, _)| path.starts_with(&from))
-        .collect();
-    if moved.is_empty() {
-        return;
-    }
-    for (old, record) in moved {
-        let Ok(rest) = old.strip_prefix(&from) else {
-            continue;
-        };
-        let new = if rest.as_os_str().is_empty() {
-            to.to_path_buf()
-        } else {
-            to.join(rest)
-        };
-        history.remove(&old);
-        history.put(&new, record);
-    }
+    HISTORY.rename(&[(from.to_path_buf(), to.to_path_buf())]);
     changed();
 }
 
 pub fn clear() {
-    if let Ok(mut history) = HISTORY.write() {
-        history.clear();
-        changed();
-    }
+    HISTORY.clear();
+    changed();
 }
 
 #[must_use]
 pub fn is_empty() -> bool {
-    HISTORY.read().map_or(true, |history| history.len == 0)
+    HISTORY.is_empty()
 }
 
 /// The records of every file in `dir`, by name; `None` when there are none.
 /// Lets a whole listing be looked up with one lock and one path lookup.
 #[must_use]
 pub fn records_in(dir: &Path) -> Option<HashMap<String, OpenRecord>> {
-    let history = HISTORY.read().ok()?;
-    if history.len == 0 {
-        return None;
-    }
-    history.by_dir.get(&canonical_form(dir)).cloned()
+    let records = HISTORY.records_in(dir)?;
+    let mut by_name = HashMap::with_capacity(records.len());
+    by_name.extend(
+        records
+            .into_iter()
+            .map(|(name, record)| (name, OpenRecord::from(record))),
+    );
+    Some(by_name)
 }
 
 /// "Date opened": the later of the app's record and the filesystem's last
@@ -310,58 +173,53 @@ pub fn last_opened(record: Option<OpenRecord>, accessed: TimestampSeconds) -> Ti
 mod tests {
     use super::*;
 
-    fn temp_history() -> OpenHistory {
-        let db = sled::Config::new().temporary(true).open().expect("temp db");
-        OpenHistory::load(db.open_tree("open_history").ok())
-    }
-
     fn ts(secs: u64) -> TimestampSeconds {
         TimestampSeconds::from(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
     }
 
     #[test]
-    fn recording_counts_opens_and_keeps_the_latest_time() {
-        let mut history = temp_history();
-        let path = Path::new("/docs/report.pdf");
-        history.record(path, ts(10));
-        history.record(path, ts(20));
-        assert_eq!(
-            history.get(path),
-            Some(OpenRecord {
-                last_opened: ts(20),
-                count: 2
-            })
-        );
-        assert_eq!(history.len, 1);
-    }
-
-    #[test]
-    fn records_survive_a_reload_and_can_be_removed() {
+    fn older_records_come_in_from_egui_s_own_database() {
         let db = sled::Config::new().temporary(true).open().expect("temp db");
-        let path = Path::new("/docs/a.txt");
-        {
-            let mut history = OpenHistory::load(db.open_tree("open_history").ok());
-            history.record(path, ts(5));
-        }
-        let mut history = OpenHistory::load(db.open_tree("open_history").ok());
-        assert_eq!(history.get(path).map(|record| record.count), Some(1));
-        history.remove(path);
-        assert_eq!(history.get(path), None);
-        assert!(history.by_dir.is_empty());
-        let history = OpenHistory::load(db.open_tree("open_history").ok());
-        assert_eq!(history.len, 0);
+        let tree = db.open_tree("open_history").expect("tree");
+        let record = OpenRecord {
+            last_opened: ts(70),
+            count: 3,
+        };
+        let bytes = bincode::encode_to_vec(record, bincode::config::standard()).expect("encodes");
+        tree.insert("/old/a.txt", bytes).expect("inserts");
+        let records = legacy_records(&tree);
+        assert_eq!(
+            records,
+            [(
+                PathBuf::from("/old/a.txt"),
+                Kept {
+                    last_opened: 70,
+                    count: 3
+                }
+            )]
+        );
+        let history = OpenHistory::shared(None);
+        history.import(records);
+        assert_eq!(
+            history.get(Path::new("/old/a.txt")).map(OpenRecord::from),
+            Some(record)
+        );
     }
 
     #[test]
-    fn the_cap_drops_the_least_recently_opened() {
-        let mut history = temp_history();
-        for index in 0..=MAX_RECORDS as u64 {
-            history.record(&PathBuf::from(format!("/many/{index}.txt")), ts(index + 1));
-        }
-        assert!(history.len < MAX_RECORDS);
-        assert_eq!(history.get(Path::new("/many/0.txt")), None);
-        let newest = PathBuf::from(format!("/many/{MAX_RECORDS}.txt"));
-        assert!(history.get(&newest).is_some());
+    fn egui_s_records_are_the_ones_the_core_sorts_by() {
+        let path = Path::new("/shared_history/report.pdf");
+        record(path);
+        record(path);
+        assert_eq!(get(path).map(|record| record.count), Some(2));
+        let listing = dirfleet_core::listing::Listing::from_entries(&[
+            crate::data::files::DirEntry::test_new("/shared_history/report.pdf"),
+            crate::data::files::DirEntry::test_new("/shared_history/other.pdf"),
+        ]);
+        let keys = dirfleet_effects::sort::OpeningHistory::keys(&**HISTORY, &listing);
+        let counts: Vec<u32> = keys.iter().map(|(count, _)| *count).collect();
+        assert_eq!(counts, [2, 0]);
+        assert!(forget([path]));
     }
 
     #[test]

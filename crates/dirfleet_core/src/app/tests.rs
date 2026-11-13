@@ -135,6 +135,32 @@ fn a_listing_shows_its_rows() {
 }
 
 #[test]
+fn a_tab_view_shares_its_listing_and_order_with_rust_shells() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    open(
+        &app,
+        &mut model,
+        tab,
+        "/a",
+        &[entry("sub", true), entry("x.txt", false)],
+    );
+    let view = shown(&app, &model);
+    let shared = &view.shared;
+    let names: Vec<&str> = shared
+        .order
+        .iter()
+        .map(|&index| shared.listing.name(index as usize))
+        .collect();
+    let rows: Vec<&str> = view.rows.iter().map(|row| row.name.as_str()).collect();
+    assert_eq!(names, rows, "the order is the rows'");
+    assert_eq!(view, shown(&app, &model), "the same listing compares equal");
+    let json = serde_json::to_string(&view).expect("serializes");
+    assert!(!json.contains("shared"), "it never leaves Rust");
+}
+
+#[test]
 fn a_folder_that_cannot_be_read_shows_why() {
     let app = DirFleet;
     let mut model = Model::default();
@@ -7652,9 +7678,10 @@ fn renamed_and_moved_items_keep_their_open_counts_and_chosen_thumbnails() {
         &mut model,
         &mut cmd,
         crate::fileops::Outcome {
+            // As the worker reports it: the rename back.
             undo: Some(crate::fileops::Undo::Rename {
-                from: PathBuf::from("/x/a.mp4"),
-                to: PathBuf::from("/x/b.mp4"),
+                from: PathBuf::from("/x/b.mp4"),
+                to: PathBuf::from("/x/a.mp4"),
             }),
             ..outcome(0, crate::fileops::Origin::User)
         },
@@ -9881,7 +9908,7 @@ fn sizes_asked(cmd: &mut Command<Effect, Event>) -> (Vec<Request<FolderSize>>, V
     for effect in cmd.effects() {
         match effect {
             Effect::FolderSize(request) => asked.push(request),
-            Effect::StopFolderSize(request) => stopped.push(request.operation.path.clone()),
+            Effect::StopFolderSize(request) => stopped.push(request.operation.path),
             _ => {}
         }
     }
@@ -12935,9 +12962,10 @@ fn tags_follow_what_is_renamed_and_are_searched_for_by_name() {
         &mut model,
         &mut cmd,
         crate::fileops::Outcome {
+            // As the worker reports it: the rename back.
             undo: Some(crate::fileops::Undo::Rename {
-                from: PathBuf::from("/x/a.mp4"),
-                to: PathBuf::from("/x/z.mp4"),
+                from: PathBuf::from("/x/z.mp4"),
+                to: PathBuf::from("/x/a.mp4"),
             }),
             ..outcome(0, crate::fileops::Origin::User)
         },
@@ -12948,4 +12976,234 @@ fn tags_follow_what_is_renamed_and_are_searched_for_by_name() {
         .map(|request| request.operation)
         .collect();
     assert_eq!(ops, [TagOp::Rename(pairs)]);
+}
+
+#[test]
+fn a_rust_shells_own_operation_is_queued_and_its_outcome_shared() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    let before = app.view(&model).shared_operations;
+    let op = crate::fileops::FileOp::Trash(vec![PathBuf::from("/a/x.txt")]);
+    let mut cmd = app.update(
+        Event::RunOperation {
+            tab: Some(tab),
+            operation: ShellOperation {
+                op: op.clone(),
+                origin: crate::fileops::Origin::User,
+            },
+        },
+        &mut model,
+    );
+    let mut runs = file_ops(&mut cmd);
+    assert_eq!(runs.len(), 1, "a small operation goes at once");
+    let id = runs[0].operation.id;
+    assert_eq!(runs[0].operation.op, op);
+    let view = app.view(&model);
+    assert_eq!(
+        view.shared_operations.last_id, id,
+        "the shell learns its id"
+    );
+    assert_ne!(view.shared_operations, before);
+    assert_eq!(view.operations.len(), 1);
+
+    let _ = finish_op(&app, &mut model, &mut cmd, runs.remove(0), &["/a"]);
+    let shared = app.view(&model).shared_operations;
+    assert_eq!(shared.finished.len(), 1);
+    assert_eq!(shared.finished[0].id, id);
+    assert_eq!(shared.finished[0].affected_dirs, [PathBuf::from("/a")]);
+    assert_eq!(app.view(&model).operations, Vec::new());
+}
+
+#[test]
+fn a_shell_can_take_the_other_systems_shortcuts_on_a_mac_too() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let _ = app.update(Event::UseOtherShortcuts, &mut model);
+    let back = |model: &Model| {
+        app.view(model)
+            .commands
+            .into_iter()
+            .find(|command| command.id == CommandId::Back)
+            .expect("Back")
+    };
+    let key = back(&model).key.expect("a key");
+    assert_eq!(
+        (key.key.as_str(), key.alt, key.command),
+        ("Left", true, false)
+    );
+    assert!(!back(&model).customized);
+    let _ = app.update(
+        Event::SetShortcut {
+            command: CommandId::Back,
+            text: "Ctrl+B".into(),
+        },
+        &mut model,
+    );
+    assert!(back(&model).customized);
+    let _ = app.update(Event::ResetAllShortcuts, &mut model);
+    let key = back(&model).key.expect("a key");
+    assert_eq!(
+        key.key, "Left",
+        "resetting keeps the other systems' shortcuts"
+    );
+    let _ = app.update(
+        Event::SetShortcut {
+            command: CommandId::Back,
+            text: "Alt+Left".into(),
+        },
+        &mut model,
+    );
+    assert!(
+        !back(&model).customized,
+        "the default given again is no customization"
+    );
+}
+
+#[test]
+fn a_rust_shell_starts_batch_rename_of_the_items_it_names() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    let source = |path: &str| BatchSource {
+        path: PathBuf::from(path),
+        folder: false,
+        modified: 0,
+        created: 0,
+    };
+    let start = |model: &mut Model, items: Vec<BatchSource>| {
+        let _ = app.update(
+            Event::StartBatchRenameOf {
+                tab,
+                sources: BatchSources {
+                    items,
+                    taken: vec![PathBuf::from("/deep/a/x2.txt")],
+                },
+            },
+            model,
+        );
+    };
+    start(&mut model, vec![source("/deep/a/x.txt")]);
+    assert!(
+        shown(&app, &model).batch_rename.is_none(),
+        "one item: no batch"
+    );
+
+    // From two folders, as a search through subfolders finds them.
+    start(
+        &mut model,
+        vec![source("/deep/a/x.txt"), source("/deep/b/y.txt")],
+    );
+    assert_eq!(batch(&app, &model).total, 2);
+    let _ = app.update(
+        Event::SetBatchRename {
+            tab,
+            fields: BatchFields {
+                template: "{name}2{ext}".into(),
+                ..BatchFields::default()
+            },
+        },
+        &mut model,
+    );
+    let view = batch(&app, &model);
+    assert_eq!(view.changes, 2);
+    assert_eq!(view.problems, 1, "x2.txt is taken in its folder");
+}
+
+#[test]
+fn a_rust_shells_whole_search_filters_and_walks_without_recording_undo() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    open(
+        &app,
+        &mut model,
+        tab,
+        "/x",
+        &[entry("report.pdf", false), entry("notes.txt", false)],
+    );
+    let set = |model: &mut Model, search: Option<Search>| {
+        app.update(
+            Event::SetSearch {
+                tab,
+                search: SharedSearch(search),
+            },
+            model,
+        )
+    };
+    let mut cmd = set(
+        &mut model,
+        Some(Search {
+            value: "notes".into(),
+            ..Search::default()
+        }),
+    );
+    let requests = reorders(&mut cmd);
+    assert_eq!(requests.len(), 1, "filtered without reading again");
+    assert!(walks(&mut cmd).is_empty());
+    let filter = requests[0].operation.view.filter.clone();
+    assert!(filter.is_some(), "the order is made for the search");
+    assert_eq!(shown(&app, &model).search.expect("open").text, "notes");
+    assert_eq!(app.view(&model).undo, None, "egui keeps its own history");
+
+    let mut cmd = set(
+        &mut model,
+        Some(Search {
+            value: "notes".into(),
+            depth: 3,
+            ..Search::default()
+        }),
+    );
+    assert_eq!(
+        walks(&mut cmd).len(),
+        1,
+        "a search through subfolders walks"
+    );
+    let _ = set(&mut model, None);
+    assert!(shown(&app, &model).search.is_none());
+}
+
+#[test]
+fn a_shell_with_its_own_windows_loads_the_state_but_opens_none() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let mut cmd = app.update(
+        Event::StartedWithShellWindows {
+            home: "/home".into(),
+        },
+        &mut model,
+    );
+    let mut load = cmd
+        .effects()
+        .find_map(|effect| match effect {
+            Effect::LoadState(request) => Some(request),
+            _ => None,
+        })
+        .expect("the state is read");
+    let saved = PersistedState {
+        windows: vec![PersistedWindow {
+            tabs: vec!["/saved".into()],
+            ..PersistedWindow::default()
+        }],
+        keymap: [("Back".to_owned(), "Ctrl+B".to_owned())].into(),
+        ..PersistedState::default()
+    };
+    load.resolve(LoadedState::Found(saved)).expect("resolves");
+    let event = cmd.events().next().expect("the state comes back");
+    let mut cmd = app.update(event, &mut model);
+    let effects: Vec<Effect> = cmd.effects().collect();
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::OpenWindow(_) | Effect::LoadPlugins(_))),
+        "no window and no plugins: the shell has its own"
+    );
+    let view = app.view(&model);
+    assert_eq!(view.windows.len(), 0, "no window opened");
+    let back = view
+        .commands
+        .iter()
+        .find(|command| command.id == CommandId::Back)
+        .expect("Back");
+    assert!(back.customized, "the saved keymap is loaded");
 }

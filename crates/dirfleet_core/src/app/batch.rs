@@ -144,6 +144,29 @@ impl Operation for LocalOffsets {
     type Output = Vec<i32>;
 }
 
+/// An item a Rust shell renames with others: what the core would read from
+/// its own listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchSource {
+    pub path: PathBuf,
+    pub folder: bool,
+    /// When it was changed and made, in Unix seconds.
+    pub modified: u64,
+    pub created: u64,
+}
+
+/// The items of a batch rename a Rust shell starts.
+///
+/// The egui app's tab may show what the core's doesn't. `taken` is every
+/// item in their folders, to tell names that are taken. Opaque to facet:
+/// it never leaves Rust.
+#[derive(Clone, Debug, PartialEq, Eq, Default, Facet)]
+#[facet(opaque)]
+pub struct BatchSources {
+    pub items: Vec<BatchSource>,
+    pub taken: Vec<PathBuf>,
+}
+
 /// An item being renamed.
 #[derive(Clone, Debug)]
 struct Item {
@@ -600,16 +623,26 @@ impl Tab {
                 })
             })
             .collect();
-        let taken = (0..self.order.len())
+        let taken: Vec<PathBuf> = (0..self.order.len())
             .filter_map(|row| self.row_path(row))
+            .collect();
+        Some(BatchRename::of(items, &taken))
+    }
+}
+
+impl BatchRename {
+    /// Renaming `items`, where the paths in `taken` exist.
+    fn of(items: Vec<Item>, taken: &[PathBuf]) -> Self {
+        let taken = taken
+            .iter()
             .map(|path| {
                 (
                     path.parent().map(Path::to_path_buf).unwrap_or_default(),
-                    folded(&name_of(&path)),
+                    folded(&name_of(path)),
                 )
             })
             .collect();
-        let mut batch = BatchRename {
+        let mut batch = Self {
             items,
             fields: BatchFields::default(),
             taken,
@@ -617,7 +650,26 @@ impl Tab {
             renamed: Renamed::default(),
         };
         batch.rename();
-        Some(batch)
+        batch
+    }
+
+    /// The batch rename a Rust shell asked for: of two items or more.
+    fn of_sources(sources: BatchSources) -> Option<Self> {
+        if sources.items.len() < 2 {
+            return None;
+        }
+        let items = sources
+            .items
+            .into_iter()
+            .map(|source| Item {
+                path: source.path,
+                folder: source.folder,
+                modified: source.modified,
+                created: source.created,
+                offsets: (0, 0),
+            })
+            .collect();
+        Some(Self::of(items, &sources.taken))
     }
 }
 
@@ -626,6 +678,7 @@ impl DirFleet {
     pub(super) fn batch_event(model: &mut Model, event: Event) -> Command<Effect, Event> {
         let tab = match &event {
             Event::StartBatchRename { tab }
+            | Event::StartBatchRenameOf { tab, .. }
             | Event::SetBatchRename { tab, .. }
             | Event::ApplyBatchRename { tab }
             | Event::CancelBatchRename { tab }
@@ -638,6 +691,9 @@ impl DirFleet {
         let state = model.tabs.get_mut(&id).expect("checked above");
         match event {
             Event::StartBatchRename { .. } => state.batch = state.start_batch(),
+            Event::StartBatchRenameOf { sources, .. } => {
+                state.batch = BatchRename::of_sources(sources);
+            }
             Event::SetBatchRename { fields, .. } => {
                 let Some(batch) = state.batch.as_mut() else {
                     return Command::done();

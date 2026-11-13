@@ -71,6 +71,18 @@ pub enum ModalWindow {
     PluginResults,
     /// Choose which overview frame is a video's thumbnail.
     SelectThumbnail,
+    /// Select the rows a name pattern matches (the core's dialog).
+    SelectPattern,
+    /// Make an archive of the selection (the core's dialog).
+    Compress,
+    /// The password a locked archive asks for.
+    ArchivePassword,
+    /// Connect to a server (the core's dialog).
+    Connect,
+    /// Is a server's key the right one?
+    HostKey,
+    /// A tag's name and colour (the core's editor).
+    TagEditor,
 }
 impl Display for ModalWindow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -89,6 +101,12 @@ impl Display for ModalWindow {
             Self::EditSavedSearch => write!(f, "Saved search"),
             Self::BatchRename => write!(f, "Rename items"),
             Self::SelectThumbnail => write!(f, "Select thumbnail"),
+            Self::SelectPattern => write!(f, "Select by pattern"),
+            Self::Compress => write!(f, "Compress"),
+            Self::ArchivePassword => write!(f, "Archive password"),
+            Self::Connect => write!(f, "Connect to server"),
+            Self::HostKey => write!(f, "Server key"),
+            Self::TagEditor => write!(f, "Tag"),
         }
     }
 }
@@ -201,7 +219,11 @@ pub enum ActionToPerform {
     /// Run a file operation on the background worker.
     FileOp(crate::fileops::FileOp),
     /// Progress or completion reported by the file operation worker.
-    FileOpEvent(crate::fileops::FileOpEvent),
+    /// Stop the file operation with this id.
+    CancelFileOp(u64),
+    /// Send this event to the shared core (from drawing code, which has no
+    /// hold of it).
+    CoreEvent(Box<dirfleet_core::app::Event>),
     /// Copy (or move) items into a folder, asking about name conflicts.
     Transfer {
         srcs: Vec<PathBuf>,
@@ -321,7 +343,8 @@ impl From<&ActionToPerform> for Cow<'static, str> {
             ActionToPerform::SystemOpen(path) => Cow::Owned(format!("Open {path}")),
             ActionToPerform::RunCommand(command) => Cow::Borrowed(command.label()),
             ActionToPerform::FileOp(op) => Cow::Owned(op.describe()),
-            ActionToPerform::FileOpEvent(_) => Cow::Borrowed("File operation progress"),
+            ActionToPerform::CancelFileOp(_) => Cow::Borrowed("Cancel file operation"),
+            ActionToPerform::CoreEvent(_) => Cow::Borrowed("Core event"),
             ActionToPerform::Transfer { moving, .. }
             | ActionToPerform::DropTransfer { moving, .. } => {
                 Cow::Borrowed(if *moving { "Move" } else { "Copy" })

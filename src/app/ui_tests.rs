@@ -2046,10 +2046,9 @@ fn dropping_items_on_a_folder_asks_first() {
             .any(|action| matches!(action, ActionToPerform::CloseActiveModalWindow))
     );
     assert!(
-        !queued.iter().any(|action| matches!(
-            action,
-            ActionToPerform::FileOp(_) | ActionToPerform::FileOpEvent(_)
-        )),
+        !queued
+            .iter()
+            .any(|action| matches!(action, ActionToPerform::FileOp(_))),
         "nothing was moved: {queued:?}"
     );
 
@@ -2091,10 +2090,9 @@ fn dropping_items_into_their_own_folder_does_nothing() {
     assert!(harness.state().pending_drop.is_none());
     let queued: Vec<_> = std::iter::from_fn(|| COMMANDS_QUEUE.pop()).collect();
     assert!(
-        !queued.iter().any(|action| matches!(
-            action,
-            ActionToPerform::FileOp(_) | ActionToPerform::FileOpEvent(_)
-        )),
+        !queued
+            .iter()
+            .any(|action| matches!(action, ActionToPerform::FileOp(_))),
         "nothing was moved: {queued:?}"
     );
 
@@ -3699,5 +3697,217 @@ fn windows_context_menu_needs_one_parent_folder() {
     harness.run_steps(4);
     assert!(has_label(&harness, "Rename"), "the menu is open");
     assert!(!has_label(&harness, "Windows context menu"));
+    while COMMANDS_QUEUE.pop().is_some() {}
+}
+
+#[test]
+fn the_list_draws_the_core_s_groups_under_headings_and_rows_stay_clickable() {
+    let _guard = egui_mev_test::snapshot_lock();
+    while COMMANDS_QUEUE.pop().is_some() {}
+    let folder = std::env::temp_dir().join(format!("dirfleet_groups_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(folder.join("sub")).expect("creates");
+    for name in ["notes.txt", "photo.png"] {
+        std::fs::write(folder.join(name), name).expect("writes");
+    }
+    let mut tabs = Workspace::from_tabs(vec![TabData::from_path(&folder)]);
+    tabs.focused = true;
+    let app = App {
+        tabs,
+        ..Default::default()
+    };
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(900.0, 600.0))
+        .build_ui_state(
+            |root, app: &mut App| {
+                let ctx = root.ctx().clone();
+                ui::configure_test(&ctx, false);
+                app.drain_command_queue(&ctx);
+                app.render_browser(root);
+                ctx.request_repaint();
+            },
+            app,
+        );
+    let listed = |harness: &mut Harness<'_, App>| {
+        harness
+            .state_mut()
+            .tabs
+            .get_current_tab()
+            .is_some_and(|tab| tab.visible_entries.len() == 3 && tab.view.group_by.is_some())
+    };
+    for _ in 0..3000 {
+        if listed(&mut harness) {
+            break;
+        }
+        harness.step();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(listed(&mut harness), "the core listed the folder");
+    let id = harness.state_mut().tabs.get_current_index().expect("tab");
+    // As the Group by menu does.
+    ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::SetGroupBy {
+        tab: id.number(),
+        group: dirfleet_core::GroupBy::Kind,
+    }))
+    .schedule();
+    let grouped = |harness: &mut Harness<'_, App>| {
+        harness
+            .state_mut()
+            .tabs
+            .get_current_tab()
+            .is_some_and(|tab| tab.view.headings.len() == 3)
+    };
+    for _ in 0..3000 {
+        if grouped(&mut harness) {
+            break;
+        }
+        harness.step();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(grouped(&mut harness), "one heading for each kind");
+    let labels: Vec<String> = harness.state().tabs.core_cells[&id]
+        .groups
+        .iter()
+        .map(|group| group.label.clone())
+        .collect();
+    harness.run_steps(2);
+    for label in &labels {
+        assert!(
+            harness.query_by_label(label).is_some(),
+            "the {label} heading is drawn"
+        );
+    }
+    // The last row sits below three headings; clicking it selects it.
+    harness.get_by_label("photo.png").click();
+    harness.run_steps(2);
+    let tab = harness.state_mut().tabs.get_current_tab().expect("tab");
+    let selected: Vec<&str> = tab
+        .selection
+        .rows()
+        .filter_map(|row| tab.entry_at(row).map(|entry| entry.file_name))
+        .collect();
+    assert_eq!(selected, ["photo.png"]);
+
+    // Clicking a heading selects its group, in the core and so in egui.
+    let photos = labels
+        .iter()
+        .position(|label| label != &labels[0])
+        .expect("another group");
+    harness.get_by_label(&labels[photos]).click();
+    for _ in 0..20 {
+        harness.step();
+    }
+    let tab = harness.state_mut().tabs.get_current_tab().expect("tab");
+    let first = tab.view.headings[photos];
+    let rows: Vec<usize> = tab.selection.rows().collect();
+    assert_eq!(rows, [first], "the group's one row");
+    drop(harness);
+    let _ = std::fs::remove_dir_all(&folder);
+    while COMMANDS_QUEUE.pop().is_some() {}
+}
+
+#[test]
+fn the_grid_puts_each_group_on_lines_of_its_own_and_arrows_keep_the_column() {
+    let _guard = egui_mev_test::snapshot_lock();
+    while COMMANDS_QUEUE.pop().is_some() {}
+    let folder = std::env::temp_dir().join(format!("dirfleet_grid_groups_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).expect("creates");
+    for name in ["a.txt", "b.txt", "c.txt", "d.png"] {
+        std::fs::write(folder.join(name), name).expect("writes");
+    }
+    let shown = folder.clone();
+    let mut tabs = Workspace::from_tabs(vec![TabData::from_path(&folder)]);
+    tabs.focused = true;
+    let app = App {
+        tabs,
+        ..Default::default()
+    };
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(900.0, 700.0))
+        .build_ui_state(
+            move |root, app: &mut App| {
+                let ctx = root.ctx().clone();
+                ui::configure_test(&ctx, false);
+                // The folder shows as a grid, as its view settings say.
+                ctx.data_set_path(
+                    &CurrentPath::One(shown.clone()),
+                    DirectoryViewSettings {
+                        display_type: DisplayType::Icons,
+                        ..Default::default()
+                    },
+                );
+                app.drain_command_queue(&ctx);
+                app.render_browser(root);
+                ctx.request_repaint();
+            },
+            app,
+        );
+    let ready = |harness: &mut Harness<'_, App>, what: &dyn Fn(&TabData) -> bool| {
+        for _ in 0..3000 {
+            let tab = harness.state_mut().tabs.get_current_tab().expect("tab");
+            if what(tab) {
+                return;
+            }
+            harness.step();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("never ready");
+    };
+    ready(&mut harness, &|tab| {
+        tab.visible_entries.len() == 4 && tab.view.group_by.is_some()
+    });
+    let id = harness.state_mut().tabs.get_current_index().expect("tab");
+    ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::SetGroupBy {
+        tab: id.number(),
+        group: dirfleet_core::GroupBy::Kind,
+    }))
+    .schedule();
+    ready(&mut harness, &|tab| {
+        tab.view
+            .grid_layout
+            .as_ref()
+            .is_some_and(|layout| layout.lines.len() >= 2)
+    });
+    let labels: Vec<String> = harness.state().tabs.core_cells[&id]
+        .groups
+        .iter()
+        .map(|group| group.label.clone())
+        .collect();
+    harness.run_steps(2);
+    for label in &labels {
+        assert!(
+            harness.query_by_label(label).is_some(),
+            "the {label} heading"
+        );
+    }
+
+    // The cursor on the first group's first row; down goes to the next
+    // group's line, past its heading, as near the column as it has.
+    let layout = harness
+        .state_mut()
+        .tabs
+        .get_current_tab()
+        .and_then(|tab| tab.view.grid_layout.clone())
+        .expect("a layout");
+    let first = harness
+        .state_mut()
+        .tabs
+        .get_current_tab()
+        .expect("tab")
+        .view
+        .headings
+        .first()
+        .copied();
+    let first = first.unwrap_or(0);
+    let tab = harness.state_mut().tabs.get_current_tab().expect("tab");
+    tab.selection.select_only(first);
+    harness.run_steps(2);
+    harness.key_press(egui::Key::ArrowDown);
+    harness.run_steps(2);
+    let tab = harness.state_mut().tabs.get_current_tab().expect("tab");
+    assert_eq!(tab.selection.cursor(), Some(layout.step(first, 1)));
+    drop(harness);
+    let _ = std::fs::remove_dir_all(&folder);
     while COMMANDS_QUEUE.pop().is_some() {}
 }

@@ -3,7 +3,8 @@
 //! exist, every feature marked done must name a core test and a Swift test,
 //! and every core event must belong to some feature. The native Windows shell
 //! has a status of its own per feature (`windows`), and the unit tests it
-//! names must exist too.
+//! names must exist too. So does the egui app for the features it never had
+//! (`egui`, on entries without an `egui_ref`).
 //!
 //! `just parity` runs it and prints how far the Mac and Windows apps have come.
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,12 +27,14 @@ struct Feature {
     #[allow(dead_code, reason = "for people reading the ledger")]
     summary: String,
     #[serde(default)]
-    #[allow(dead_code, reason = "for people reading the ledger")]
     egui_ref: String,
     status: Status,
     na_mac: Option<String>,
     #[serde(default)]
     egui_on_core: bool,
+    /// The egui app's status, for a feature it never had (no `egui_ref`).
+    egui: Option<Status>,
+    na_egui: Option<String>,
     #[serde(default)]
     events: Vec<String>,
     #[serde(default)]
@@ -201,6 +204,26 @@ fn problems(ledger: &Ledger, rust: &BTreeSet<String>, swift: &BTreeSet<String>) 
         if f.egui_on_core && f.core_test.is_empty() {
             problems.push(format!("{id}: egui_on_core needs a core_test"));
         }
+        match (f.egui_ref.is_empty(), f.egui, &f.na_egui) {
+            (true, None, _) => problems.push(format!(
+                "{id}: without an egui_ref, `egui` must say \"open\", \"done\" or \"na\""
+            )),
+            (false, Some(_), _) => problems.push(format!(
+                "{id}: `egui` is for features the egui app never had; this one has an egui_ref"
+            )),
+            (_, Some(Status::Na), None) => {
+                problems.push(format!("{id}: egui \"na\" needs na_egui saying why"));
+            }
+            (_, Some(Status::Open | Status::Done) | None, Some(_)) => {
+                problems.push(format!("{id}: na_egui is only for egui \"na\""));
+            }
+            (_, Some(Status::Done), _) if !f.egui_on_core || f.egui_test.is_empty() => {
+                problems.push(format!(
+                    "{id}: egui \"done\" needs egui_on_core and an egui_test"
+                ));
+            }
+            _ => {}
+        }
         match (f.windows, &f.na_windows) {
             (Status::Na, None) => {
                 problems.push(format!("{id}: windows \"na\" needs na_windows saying why"));
@@ -280,6 +303,20 @@ fn the_parity_ledger_matches_the_code() {
             .filter(|f| f.windows == status)
             .count()
     };
+    let new = |status| {
+        ledger
+            .feature
+            .iter()
+            .filter(|f| f.egui == Some(status))
+            .count()
+    };
+    eprintln!(
+        "parity: of the {} features the egui app never had, it has {} ({} open, {} not wanted)",
+        new(Status::Open) + new(Status::Done) + new(Status::Na),
+        new(Status::Done),
+        new(Status::Open),
+        new(Status::Na),
+    );
     eprintln!(
         "parity: the Windows app has {} of {} features ({} open, {} not wanted on Windows)",
         windows(Status::Done),
@@ -305,6 +342,13 @@ fn the_check_catches_a_missing_test_and_an_uncovered_event() {
         .windows_test
         .push("a_windows_test_that_does_not_exist".into());
     navigate.na_windows = Some("a reason without the status".into());
+    let new = ledger
+        .feature
+        .iter_mut()
+        .find(|f| f.egui_ref.is_empty())
+        .expect("some feature the egui app never had");
+    new.egui = None;
+    let new_id = new.id.clone();
     let problems = problems(&ledger, &rust, &swift);
     assert!(
         problems
@@ -328,6 +372,12 @@ fn the_check_catches_a_missing_test_and_an_uncovered_event() {
         problems
             .iter()
             .any(|p| p.contains("na_windows is only for windows")),
+        "{problems:?}"
+    );
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.starts_with(&format!("{new_id}: without an egui_ref"))),
         "{problems:?}"
     );
 }

@@ -33,11 +33,12 @@ mod mirror;
 mod quick_look;
 mod workspace;
 
+mod results_bar;
 pub use columns::ListColumns;
 pub use columns::kind_label;
 #[cfg(test)]
 pub use columns::{CELL_PADDING, Column};
-pub use workspace::{SavedWindow, WindowId, Workspace, viewport};
+pub use workspace::{CoreListing, CoreRow, SavedWindow, WindowId, Workspace, viewport};
 
 thread_local! {
     pub static TIME_POOL: RefCell<LruCache<ElapsedTime, Arc<Galley>>> =
@@ -286,6 +287,10 @@ pub struct TabData {
     /// shown, so tabs left in the background never touch the disk (nor make
     /// macOS ask for folder access) at launch.
     pub(crate) unloaded: bool,
+    /// What a scan the core runs found, when the tab shows that rather
+    /// than a folder: duplicates, or two folders compared. The core makes
+    /// such tabs and fills them.
+    pub results: Option<dirfleet_core::app::ResultsView>,
 }
 
 /// Whether a tab's listing is being read in the background.
@@ -367,6 +372,15 @@ pub struct ViewState {
     /// Grid tiles when last drawn: left edge of the first column, tile
     /// size and the gaps between tiles. For hit-testing drag selection.
     pub tiles: Option<GridGeometry>,
+    /// How the core groups the folder, while it lists it; `None` otherwise.
+    pub group_by: Option<dirfleet_core::GroupBy>,
+    /// How a grouped grid was laid out when last drawn: each group on lines
+    /// of its own, its heading in the first cell. `None` when ungrouped.
+    pub grid_layout: Option<std::sync::Arc<GridLayout>>,
+    /// The list's group headings, as of the last draw: each is drawn on a
+    /// line of its own before the row (a position in `visible_entries`)
+    /// that starts its group. Ascending; empty when nothing is grouped.
+    pub headings: Vec<usize>,
     /// The folder shown when last drawn: a new one starts at the top.
     shown_path: Option<CurrentPath>,
     /// Where to scroll once the listing has loaded (Back / Forward).
@@ -399,16 +413,123 @@ impl Default for PopupOpened {
     }
 }
 
+/// What a cell of a grouped grid holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridCell {
+    /// The heading of the group at this place among the groups.
+    Heading(usize),
+    /// The row (a position in `visible_entries`).
+    Entry(usize),
+}
+
+/// A grouped grid: each group starts a line, its heading in the first cell,
+/// its rows after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridLayout {
+    pub lines: Vec<Vec<GridCell>>,
+    /// Where each row is: `(line, cell)`.
+    at: Vec<(usize, usize)>,
+}
+
+impl GridLayout {
+    /// The layout of `len` rows in `columns` columns, groups starting at the
+    /// rows in `headings` (ascending). Rows before the first heading go
+    /// first, without one.
+    pub fn new(headings: &[usize], len: usize, columns: usize) -> Self {
+        let columns = columns.max(1);
+        let mut lines: Vec<Vec<GridCell>> = Vec::new();
+        let mut at = vec![(0, 0); len];
+        let mut starts: Vec<(Option<usize>, usize)> = Vec::new();
+        if headings.first().is_none_or(|&first| first > 0) {
+            starts.push((None, 0));
+        }
+        starts.extend(
+            headings
+                .iter()
+                .enumerate()
+                .map(|(group, &row)| (Some(group), row)),
+        );
+        for (index, &(group, start)) in starts.iter().enumerate() {
+            let end = starts
+                .get(index + 1)
+                .map_or(len, |&(_, next)| next)
+                .min(len);
+            let mut line: Vec<GridCell> = group.map(GridCell::Heading).into_iter().collect();
+            for (row, place) in at.iter_mut().enumerate().take(end).skip(start) {
+                if line.len() == columns {
+                    lines.push(std::mem::take(&mut line));
+                }
+                *place = (lines.len(), line.len());
+                line.push(GridCell::Entry(row));
+            }
+            if !line.is_empty() {
+                lines.push(line);
+            }
+        }
+        Self { lines, at }
+    }
+
+    /// The line row `row` is on.
+    pub fn line_of(&self, row: usize) -> usize {
+        self.at.get(row).map_or(0, |&(line, _)| line)
+    }
+
+    /// The row `lines` lines down (up when negative) from `from`, in the
+    /// same cell or as near as that line has, past a heading.
+    pub fn step(&self, from: usize, lines: isize) -> usize {
+        let Some(&(line, cell)) = self.at.get(from) else {
+            return from;
+        };
+        let last = self.lines.len().saturating_sub(1);
+        let target = line.saturating_add_signed(lines).min(last);
+        let cells = &self.lines[target];
+        let cell = cell.min(cells.len().saturating_sub(1));
+        match cells.get(cell) {
+            Some(&GridCell::Entry(row)) => row,
+            // A heading's cell: the group's first row beside it.
+            _ => match cells.get(cell + 1) {
+                Some(&GridCell::Entry(row)) => row,
+                _ => from,
+            },
+        }
+    }
+}
+
+/// The line the list draws row `row` on, after the group headings
+/// (`headings`, ascending rows that start a group) above it.
+pub fn line_of(headings: &[usize], row: usize) -> usize {
+    row + headings.iter().filter(|&&heading| heading <= row).count()
+}
+
+/// What the list draws on `line`: a row, or (`Err`) the heading of the
+/// group at that place among `headings`.
+pub fn row_or_heading(headings: &[usize], line: usize) -> Result<usize, usize> {
+    let mut above = 0;
+    for (index, &heading) in headings.iter().enumerate() {
+        match (heading + index).cmp(&line) {
+            std::cmp::Ordering::Less => above += 1,
+            std::cmp::Ordering::Equal => return Err(index),
+            std::cmp::Ordering::Greater => break,
+        }
+    }
+    Ok(line - above)
+}
+
 /// Where egui memory keeps the tab's open row menu.
 fn popup_memory_id(tab: TabId) -> Id {
     Id::unique(("popup_opened", tab))
 }
 
 impl ViewState {
+    /// The row the list draws on `line`; `None` for a heading's line.
+    pub fn row_at_line(&self, line: usize) -> Option<usize> {
+        row_or_heading(&self.headings, line).ok()
+    }
+
     /// Whether the whole of row `index` was on screen when last drawn.
     #[cfg(test)]
     pub fn shows(&self, index: usize) -> bool {
-        let top = (index / self.columns.max(1)) as f32 * self.row_pitch;
+        let top = (line_of(&self.headings, index) / self.columns.max(1)) as f32 * self.row_pitch;
         top >= self.scroll_y - 0.5
             && top + self.row_pitch - self.row_gap <= self.scroll_y + self.viewport_height + 0.5
     }
@@ -674,10 +795,11 @@ impl TabData {
     }
 }
 
+/// The next tab id egui gives; ids the core gave are never given again.
+static NEXT_TAB_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
 fn next_tab_id() -> TabId {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static COUNTER: AtomicU32 = AtomicU32::new(1);
-    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let id = NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     TabId::new(std::num::NonZeroU32::new(id).expect("tab ids start at 1"))
 }
 
@@ -723,6 +845,18 @@ impl TabData {
         new
     }
 
+    /// A tab the core made itself (a scan's results), with the core's id.
+    pub fn from_core(id: TabId) -> Self {
+        NEXT_TAB_ID.fetch_max(
+            id.number().saturating_add(1),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Self {
+            id,
+            ..Self::blank(Path::new(""))
+        }
+    }
+
     /// A tab showing `path` that reads it only once it is first drawn.
     pub fn unloaded(path: &Path) -> Self {
         let mut tab = Self::blank(path);
@@ -764,6 +898,7 @@ impl TabData {
             quick_look: false,
             view: ViewState::default(),
             unloaded: false,
+            results: None,
         }
     }
 }
@@ -783,6 +918,12 @@ pub struct MyTabViewer<'a> {
     tab_requests: TabRequests,
     /// Grid tooltips show full paths (search results can share names).
     show_full_paths: bool,
+    /// What the core's rows add to the entries of the tabs it shows.
+    core_cells: &'a std::collections::HashMap<TabId, workspace::CoreCells>,
+    /// The window has a second pane, for the two-pane commands.
+    other_pane: bool,
+    /// Every tag, for the item menu.
+    tags: &'a [dirfleet_core::app::TagView],
 }
 
 /// Tab-bar actions that change the dock layout, which can't be done while
@@ -1063,6 +1204,10 @@ impl TabViewer for MyTabViewer<'_> {
         let Some(tab) = self.tabs.get(tab) else {
             return WidgetText::default();
         };
+        // What a scan found is named after it.
+        if let Some(results) = &tab.results {
+            return results.title.clone().into();
+        }
         if tab.is_searching() {
             tab.search
                 .as_ref()
@@ -1089,6 +1234,10 @@ impl TabViewer for MyTabViewer<'_> {
         };
         if std::mem::take(&mut data.unloaded) {
             TabAction::ChangePaths(data.current_path.clone()).schedule_tab(data.id);
+        }
+        if let Some(results) = &data.results {
+            results_bar::results_bar(ui, data.id, results);
+            ui.separator();
         }
         match data.display_type {
             DisplayType::List => self.list_view(ui, &mut data),
@@ -1780,5 +1929,72 @@ pub mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod heading_tests {
+    use super::{GridCell, GridLayout, line_of, row_or_heading};
+
+    #[test]
+    fn a_grouped_grid_starts_each_group_on_a_line_under_its_heading() {
+        use GridCell::{Entry as E, Heading as H};
+        // Groups of 4 rows (0..4) and 2 rows (4..6), three columns.
+        let layout = GridLayout::new(&[0, 4], 6, 3);
+        assert_eq!(
+            layout.lines,
+            [
+                vec![H(0), E(0), E(1)],
+                vec![E(2), E(3)],
+                vec![H(1), E(4), E(5)],
+            ]
+        );
+        // Down keeps the cell, past the heading, or as near as the line has.
+        assert_eq!(
+            layout.step(0, 1),
+            3,
+            "row 0 is in the second cell, as row 3 is"
+        );
+        assert_eq!(
+            layout.step(1, 1),
+            3,
+            "row 1's cell is past row 3's line: its last"
+        );
+        assert_eq!(
+            layout.step(2, 1),
+            4,
+            "under row 2 is the heading: the row beside it"
+        );
+        assert_eq!(
+            layout.step(5, -1),
+            3,
+            "row 3's line is short: its last cell"
+        );
+        assert_eq!(layout.step(0, -1), 0, "nothing above the first line");
+        assert_eq!(
+            layout.step(3, 5),
+            4,
+            "down past the end: the same cell of the last line"
+        );
+        assert_eq!(layout.line_of(4), 2);
+        // Rows before the first heading go first, under none.
+        let layout = GridLayout::new(&[2], 4, 2);
+        assert_eq!(
+            layout.lines,
+            [vec![E(0), E(1)], vec![H(0), E(2)], vec![E(3)]]
+        );
+    }
+
+    #[test]
+    fn group_headings_take_lines_of_their_own_before_their_rows() {
+        // Groups start at rows 0 and 3: lines are H, 0, 1, 2, H, 3, 4.
+        let headings = [0, 3];
+        let lines: Vec<Result<usize, usize>> =
+            (0..7).map(|line| row_or_heading(&headings, line)).collect();
+        assert_eq!(lines, [Err(0), Ok(0), Ok(1), Ok(2), Err(1), Ok(3), Ok(4)]);
+        for row in 0..5 {
+            assert_eq!(row_or_heading(&headings, line_of(&headings, row)), Ok(row));
+        }
+        assert_eq!(row_or_heading(&[], 4), Ok(4), "ungrouped: lines are rows");
     }
 }

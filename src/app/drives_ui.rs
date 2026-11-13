@@ -150,7 +150,7 @@ impl App {
             }
             self.drives.ejecting.remove(&drive.mount);
             for id in self.file_ops.running_on(&drive.mount) {
-                self.file_ops.cancel(id);
+                self.cancel_file_op(id);
             }
             let moved = self.release_drive(ctx, &drive.mount, &latest);
             if notify && (drive.ejectable() || moved > 0) {
@@ -238,7 +238,7 @@ impl App {
             return;
         }
         for id in busy {
-            self.file_ops.cancel(id);
+            self.cancel_file_op(id);
         }
         // Our own watches, listings and thumbnail readers would veto the
         // eject, so let go of everything on the drive first.

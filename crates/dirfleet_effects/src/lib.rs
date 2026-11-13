@@ -170,11 +170,11 @@ impl Handlers {
     {
         let keeps_files = state_file.is_some();
         configure_media(state_file.as_deref());
-        let history = Arc::new(open_history::OpenHistory::load(
+        let history = open_history::OpenHistory::shared(
             state_file
                 .as_ref()
                 .map(|file| file.with_file_name("open_history.json")),
-        ));
+        );
         let choices = Arc::new(thumbnail_choices::ThumbnailChoices::load(
             state_file
                 .as_ref()

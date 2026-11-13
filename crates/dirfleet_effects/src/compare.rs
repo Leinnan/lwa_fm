@@ -650,7 +650,10 @@ mod tests {
             tempfile::tempdir().expect("temp dir"),
             tempfile::tempdir().expect("temp dir"),
         );
-        let (left, right) = (a.path(), b.path());
+        // As the walk reports them: on macOS the temporary folder is a link
+        // to /private/var.
+        let canonical = |dir: &Path| dir.canonicalize().expect("a real folder");
+        let (left, right) = (&*canonical(a.path()), &*canonical(b.path()));
         write(left, "same.txt", b"same", 1000);
         write(right, "same.txt", b"same", 1001);
         write(left, "deep/down/same too.txt", b"x", 1000);

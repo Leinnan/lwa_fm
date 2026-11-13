@@ -4,6 +4,6 @@
 pub mod trash_bin;
 
 pub use dirfleet_effects::fileops::{
-    ConflictPolicy, FileOp, FileOpEvent, Origin, Outcome, Undo, UndoStack, Worker, display_name,
-    is_respelling, validate_name,
+    ConflictPolicy, FileOp, Origin, Outcome, Undo, UndoStack, display_name, is_respelling,
+    validate_name,
 };

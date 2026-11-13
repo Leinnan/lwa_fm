@@ -636,6 +636,9 @@ impl DirFleet {
 
     /// The events that change a tab's search.
     pub(super) fn search_event(model: &mut Model, event: Event) -> Command<Effect, Event> {
+        if let Event::SetSearch { tab, search } = event {
+            return Self::set_whole_search(model, tab, search.0);
+        }
         if let Event::Walked {
             tab,
             generation,
@@ -739,6 +742,31 @@ impl DirFleet {
     }
 }
 
+impl DirFleet {
+    /// A Rust shell's whole search for the tab: the shell keeps its own
+    /// history of searches, so nothing is recorded here.
+    fn set_whole_search(
+        model: &mut Model,
+        tab: u32,
+        search: Option<Search>,
+    ) -> Command<Effect, Event> {
+        let Some(state) = tab_id(tab).and_then(|id| model.tabs.get_mut(&id)) else {
+            return Command::done();
+        };
+        if state.search == search {
+            return Command::done();
+        }
+        state.set_search(search);
+        render().and(Self::refilter(state, tab, &mut model.generation))
+    }
+}
+
+/// A Rust shell's search for a tab, or none. Opaque to facet: it never
+/// leaves Rust.
+#[derive(Clone, Debug, PartialEq, Eq, Default, facet::Facet)]
+#[facet(opaque)]
+pub struct SharedSearch(pub Option<Search>);
+
 /// Turns the filter `token` on or off in `search`, as the "+ Filter" menu
 /// does; `false` when the token isn't a filter.
 fn toggle_filter(search: &mut Search, token: &str) -> bool {
@@ -772,7 +800,8 @@ const fn search_tab(event: &Event) -> Option<u32> {
         | Event::StopSearch { tab }
         | Event::SetSearchFavorites { tab, .. }
         | Event::SearchPaused { tab, .. }
-        | Event::SearchEscape { tab } => Some(*tab),
+        | Event::SearchEscape { tab }
+        | Event::SetSearch { tab, .. } => Some(*tab),
         _ => None,
     }
 }

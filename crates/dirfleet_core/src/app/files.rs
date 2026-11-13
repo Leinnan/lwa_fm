@@ -34,6 +34,35 @@ pub struct RunFileOp {
     pub verify: bool,
 }
 
+/// A Rust shell's own file operation (the egui app's drops, transfers and
+/// undo): queued and run as the core's own are. Opaque to facet: it never
+/// leaves Rust.
+#[derive(Clone, Debug, PartialEq, Eq, Facet)]
+#[facet(opaque)]
+pub struct ShellOperation {
+    pub op: FileOp,
+    pub origin: Origin,
+}
+
+/// What file operations did, for a shell in Rust that follows them up
+/// itself (the egui app). Skipped by serde and facet.
+#[derive(Clone, Debug, Default, Facet)]
+#[facet(opaque)]
+pub struct SharedOperations {
+    /// The id the latest operation was given.
+    pub last_id: u64,
+    /// The outcomes of the latest finished operations, oldest first.
+    pub finished: std::sync::Arc<[Outcome]>,
+}
+
+impl PartialEq for SharedOperations {
+    fn eq(&self, other: &Self) -> bool {
+        self.last_id == other.last_id && std::sync::Arc::ptr_eq(&self.finished, &other.finished)
+    }
+}
+
+impl Eq for SharedOperations {}
+
 /// A file operation's report. Opaque to facet: it never leaves the core.
 #[derive(Clone, Debug, PartialEq, Facet)]
 #[facet(opaque)]
@@ -293,6 +322,8 @@ pub(super) struct Files {
     pending: Option<PendingTransfer>,
     /// Finished operations, oldest first, at most [`ACTIVITY_KEPT`].
     activity: std::collections::VecDeque<Finished>,
+    /// What the latest operations did, newest last, for Rust shells.
+    outcomes: std::sync::Arc<[Outcome]>,
 }
 
 /// A folder the selection can be copied or moved to from the Move to /
@@ -379,6 +410,25 @@ impl Files {
     /// Items cut to the clipboard and not pasted yet.
     pub(super) fn cut_count(&self) -> u32 {
         u32::try_from(self.cut.len()).unwrap_or(u32::MAX)
+    }
+
+    pub(super) fn shared(&self) -> SharedOperations {
+        SharedOperations {
+            last_id: self.next_id,
+            finished: std::sync::Arc::clone(&self.outcomes),
+        }
+    }
+
+    /// Keeps `outcome` for Rust shells, with the latest [`ACTIVITY_KEPT`].
+    fn keep_outcome(&mut self, outcome: &Outcome) {
+        let skip = (self.outcomes.len() + 1).saturating_sub(ACTIVITY_KEPT);
+        self.outcomes = self
+            .outcomes
+            .iter()
+            .skip(skip)
+            .cloned()
+            .chain(std::iter::once(outcome.clone()))
+            .collect();
     }
 
     pub(super) fn operations(&self) -> Vec<OperationView> {
@@ -908,6 +958,7 @@ impl DirFleet {
         if matches!(
             event,
             Event::StartBatchRename { .. }
+                | Event::StartBatchRenameOf { .. }
                 | Event::SetBatchRename { .. }
                 | Event::ApplyBatchRename { .. }
                 | Event::CancelBatchRename { .. }
@@ -1183,6 +1234,13 @@ impl DirFleet {
                 render()
             }
             Event::FileOpUpdated { id, update } => Self::file_op_updated(model, id, update.0),
+            Event::RunOperation { tab, operation } => Self::run(
+                model,
+                operation.op,
+                operation.origin,
+                tab.and_then(tab_id),
+                false,
+            ),
             Event::DropItems {
                 tab,
                 paths,
@@ -1314,6 +1372,10 @@ impl DirFleet {
     /// reads the changed folders again.
     fn finished(model: &mut Model, id: u64, outcome: &Outcome) -> Command<Effect, Event> {
         let mut running = model.files.running.remove(&id);
+        model.files.keep_outcome(&Outcome {
+            id,
+            ..outcome.clone()
+        });
         let (state, text) = if !outcome.errors.is_empty() {
             (ActivityState::Failed, outcome.description.clone())
         } else if outcome.cancelled {
@@ -1464,7 +1526,8 @@ impl DirFleet {
     fn follow_renames(model: &Model, outcome: &Outcome) -> Command<Effect, Event> {
         let text = |path: &Path| path.to_string_lossy().into_owned();
         let renamed: Vec<(String, String)> = match &outcome.undo {
-            Some(Undo::Rename { from, to }) => vec![(text(from), text(to))],
+            // The undo renames back: from the new name to the old one.
+            Some(Undo::Rename { from, to }) => vec![(text(to), text(from))],
             Some(Undo::Moves(pairs)) => pairs
                 .iter()
                 .map(|(now, was)| (text(was), text(now)))

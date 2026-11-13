@@ -81,7 +81,8 @@ impl MyTabViewer<'_> {
         } = header;
 
         let in_trash = tab.current_path.is_trash();
-        let with_folder = tab.is_searching() || tab.deep_or_multiple_paths();
+        let with_folder =
+            tab.is_searching() || tab.deep_or_multiple_paths() || tab.results.is_some();
         let highlights = tab
             .search
             .as_ref()
@@ -101,7 +102,16 @@ impl MyTabViewer<'_> {
         };
         let row_height = crate::app::ui::control_height(ui);
         let mut columns: ListColumns = ui.data_get_persisted().unwrap_or_default();
-        let layout = columns.layout(ui.available_width(), with_folder);
+        let core_cells = self.core_cells.get(&tab.id);
+        let mut layout = columns.layout(ui.available_width(), with_folder);
+        // A content search's matching lines follow the names (and folders).
+        if core_cells.is_some_and(|cells| cells.show_match) {
+            let at = 1 + usize::from(with_folder);
+            layout.insert(
+                at.min(layout.len()),
+                (Column::Match, columns.width(Column::Match)),
+            );
+        }
         let last_column = layout.len() - 1;
         let template: Vec<_> = layout
             .iter()
@@ -115,6 +125,25 @@ impl MyTabViewer<'_> {
             .collect();
 
         let entries_len = tab.visible_entries.len();
+        // The core's group headings, while the rows are the core's own.
+        let headings: Vec<(usize, String)> = core_cells
+            .filter(|cells| {
+                Arc::ptr_eq(&cells.listing, &tab.listing) && cells.order_len == entries_len
+            })
+            .map(|cells| {
+                cells
+                    .groups
+                    .iter()
+                    .map(|group| (group.first_row as usize, group.label.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        tab.view.headings = headings.iter().map(|(row, _)| *row).collect();
+        // A grid's layout is the grid's; the list goes by its lines.
+        tab.view.grid_layout = None;
+        let heading_rows = tab.view.headings.clone();
+        let line_of = |row: usize| crate::app::dock::line_of(&heading_rows, row);
+        let at_line = |line: usize| crate::app::dock::row_or_heading(&heading_rows, line);
         let view_settings: DirectoryViewSettings =
             ui.data_get_path_or_persisted(&tab.current_path).data;
         let mut events = HeaderEvents::default();
@@ -195,7 +224,7 @@ impl MyTabViewer<'_> {
                     VirtualGridRowHelper::show(
                         VirtualGridRowHelperParams {
                             header_row_count,
-                            row_count: entries_len,
+                            row_count: entries_len + headings.len(),
                         },
                         tui,
                         |tui, info| {
@@ -205,7 +234,53 @@ impl MyTabViewer<'_> {
                             let mut idgen = info.id_gen();
                             let grid_row_param = info.grid_row_setter();
 
-                            let row_index = info.idx;
+                            let line = info.idx;
+                            let row_index = match at_line(line) {
+                                Ok(row) => row,
+                                Err(group) => {
+                                    let label = &headings[group].1;
+                                    for (position, _) in layout.iter().enumerate() {
+                                        tui.id(idgen())
+                                            .mut_style(&grid_row_param)
+                                            .mut_style(|style| {
+                                                style.padding = cell_padding();
+                                                style.min_size = taffy::Size {
+                                                    width: length(0.0_f32),
+                                                    height: length(row_height),
+                                                };
+                                                style.overflow.x = taffy::Overflow::Hidden;
+                                                style.align_items = Some(taffy::AlignItems::End);
+                                            })
+                                            .ui(|ui: &mut Ui| {
+                                                if position == 0 {
+                                                    let heading = ui
+                                                        .add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(label)
+                                                                    .strong()
+                                                                    .color(cells.weak),
+                                                            )
+                                                            .sense(Sense::click()),
+                                                        )
+                                                        .on_hover_text("Select this group");
+                                                    if heading.clicked() {
+                                                        // The core selects it; egui takes
+                                                        // the selection back.
+                                                        ActionToPerform::CoreEvent(Box::new(
+                                                            dirfleet_core::app::Event::SelectGroup {
+                                                                tab: tab_id.number(),
+                                                                group: u32::try_from(group)
+                                                                    .unwrap_or(u32::MAX),
+                                                            },
+                                                        ))
+                                                        .schedule();
+                                                    }
+                                                }
+                                            });
+                                    }
+                                    return;
+                                }
+                            };
                             let Some(val) = tab.entry_at(row_index) else {
                                 return;
                             };
@@ -264,7 +339,14 @@ impl MyTabViewer<'_> {
                                                     if is_cut {
                                                         ui.multiply_opacity(0.5);
                                                     }
-                                                    self.list_cell(ui, column, &val, &cells);
+                                                    let core_row = core_cells.and_then(|core| {
+                                                        let entry =
+                                                            tab.visible_entries.get(row_index)?;
+                                                        core.rows.get(entry)
+                                                    });
+                                                    self.list_cell(
+                                                        ui, column, &val, &cells, core_row,
+                                                    );
                                                 });
                                             },
                                         )
@@ -301,7 +383,7 @@ impl MyTabViewer<'_> {
                                 let content_top = tui.current_viewport_content().top();
                                 // The sticky header row sits above the first row
                                 // and covers the top of the scrolled area.
-                                let header_height = (row_index as f32)
+                                let header_height = (line as f32)
                                     .mul_add(-pitch, row_rect.top() - content_top)
                                     .max(0.0);
                                 let rows_area = egui::Rect::from_min_max(
@@ -324,7 +406,7 @@ impl MyTabViewer<'_> {
                                 let x = row_rect.left();
                                 let target = match scroll_request.take() {
                                     Some(ScrollRequest::Cursor(row)) => {
-                                        let top = (row as f32)
+                                        let top = (line_of(row) as f32)
                                             .mul_add(pitch, content_top + header_height);
                                         // Grown upward so the row is never left
                                         // under the sticky header.
@@ -479,9 +561,10 @@ impl MyTabViewer<'_> {
             return None;
         }
         let pointer = ui.ctx().pointer_hover_pos()?;
-        let row = ((pointer.y - area.top() + tab.view.scroll_y) / tab.view.row_pitch).floor();
-        (row >= 0.0)
-            .then_some(row as usize)
+        let line = ((pointer.y - area.top() + tab.view.scroll_y) / tab.view.row_pitch).floor();
+        (line >= 0.0)
+            .then(|| tab.view.row_at_line(line as usize))
+            .flatten()
             .filter(|&row| row < tab.visible_entries.len())
     }
 
@@ -492,9 +575,15 @@ impl MyTabViewer<'_> {
         column: Column,
         val: &EntryRef<'_>,
         cells: &CellContext<'_>,
+        core_row: Option<&crate::app::dock::CoreRow>,
     ) {
         match column {
-            Column::Name => self.name_cell(ui, val, cells),
+            Column::Name => {
+                self.name_cell(ui, val, cells);
+                if let Some(row) = core_row.filter(|row| !row.tags.is_empty()) {
+                    crate::app::tags_ui::paint_tag_dots(ui, ui.max_rect(), &row.tags);
+                }
+            }
             Column::Folder => {
                 let (dir, _) = val.get_splitted_path();
                 let shown = relative_dir(dir, cells.scope_root);
@@ -564,6 +653,10 @@ impl MyTabViewer<'_> {
                 }
             }
             Column::Size => {
+                // A folder's size is the core's, added up when the setting asks.
+                if !val.is_file() {
+                    core_cell(ui, column, core_row, cells);
+                }
                 // A package's own size is its directory record's, not its contents'.
                 if val.is_file() && !val.is_package() {
                     populate_sizes_pool(std::iter::once(val.meta.size), ui.ctx());
@@ -574,9 +667,11 @@ impl MyTabViewer<'_> {
                     }
                 }
             }
-            // Only the native apps search file contents and read what
-            // media files say of themselves.
-            Column::Match | Column::Dimensions | Column::Duration => {}
+            // The core searches file contents and reads what media files say
+            // of themselves, for the rows in view.
+            Column::Match | Column::Dimensions | Column::Duration => {
+                core_cell(ui, column, core_row, cells);
+            }
         }
     }
 
@@ -609,6 +704,35 @@ impl MyTabViewer<'_> {
                 ui.painter().galley(rect.min, galley, cells.text);
             }
         });
+    }
+}
+
+/// A cell only the core's rows fill: a content search's matching line, or
+/// what a media file says of itself.
+fn core_cell(
+    ui: &mut Ui,
+    column: Column,
+    row: Option<&crate::app::dock::CoreRow>,
+    cells: &CellContext<'_>,
+) {
+    let Some(row) = row else {
+        return;
+    };
+    let text = match column {
+        Column::Match => &row.matched,
+        Column::Dimensions => &row.dimensions,
+        Column::Size => &row.size,
+        _ => &row.duration,
+    };
+    if !text.is_empty() {
+        let galley = text_fit::label(
+            ui,
+            &("core_cell", column, text.as_str()),
+            || text.clone(),
+            &cells.font,
+            cells.weak,
+        );
+        paint_text(ui, galley, column.right_aligned(), cells.weak);
     }
 }
 
@@ -766,11 +890,7 @@ fn header_cell_background(
 /// The header's context menu: show or hide columns, reset their widths.
 fn header_menu(response: &egui::Response, columns: &ListColumns, events: &mut HeaderEvents) {
     response.context_menu(|ui| {
-        // Only the native apps fill these two.
-        let offered = Column::OPTIONAL
-            .into_iter()
-            .filter(|column| !matches!(column, Column::Dimensions | Column::Duration));
-        for column in offered {
+        for column in Column::OPTIONAL {
             let mut shown = columns.is_shown(column);
             if ui.checkbox(&mut shown, column.title(false)).clicked() {
                 events.toggle = Some(column);

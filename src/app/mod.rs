@@ -26,6 +26,8 @@ mod central_panel;
 pub mod command_palette;
 pub mod commands;
 mod core_link;
+pub use core_link::{core_state_file, use_core_state_file};
+mod archives_ui;
 pub mod database;
 pub mod dir_handling;
 pub mod directory_path_info;
@@ -35,6 +37,10 @@ mod disk_access;
 pub mod dock;
 mod drives_ui;
 pub mod file_ops;
+mod keyboard_ui;
+mod remote_ui;
+mod tags_ui;
+mod two_pane;
 pub use dirfleet_core::history;
 mod inspector;
 pub mod keymap;
@@ -135,10 +141,6 @@ pub struct App {
     disk_access: disk_access::DiskAccessPrompt,
     #[serde(skip)]
     tabs: crate::app::dock::Workspace,
-    /// The shared core, started on the first frame. Nothing reads it yet:
-    /// the app moves onto it in steps.
-    #[serde(skip)]
-    core: Option<core_link::CoreLink>,
     /// Folders of the open tabs, saved so they come back after a restart.
     #[serde(default)]
     open_tabs: Vec<PathBuf>,
@@ -156,6 +158,9 @@ pub struct App {
     pub settings: ApplicationSettings,
     #[serde(skip)]
     display_modal: Option<ModalWindow>,
+    /// The id of the latest of the core's toasts looked at.
+    #[serde(skip)]
+    core_toasts_seen: u64,
     /// The window showing the open dialog; the others wait behind it.
     #[serde(skip)]
     modal_window: Option<WindowId>,
@@ -220,6 +225,11 @@ impl App {
         if let Some(modal) = &self.display_modal {
             match modal {
                 ModalWindow::Settings => {
+                    let view = self.tabs.core_view();
+                    self.settings.keyboard = keyboard_ui::KeyboardCore {
+                        commands: view.commands.clone(),
+                        keymap: view.keymap.clone(),
+                    };
                     self.settings.display(ctx, &mut self.plugins);
                 }
                 ModalWindow::Commands => {
@@ -237,6 +247,12 @@ impl App {
                 ModalWindow::ChooseFolder => self.choose_folder_ui(ctx),
                 ModalWindow::EditSavedSearch => self.saved_search_editor_ui(ctx),
                 ModalWindow::BatchRename => self.batch_rename_ui(ctx),
+                ModalWindow::SelectPattern => self.select_pattern_ui(ctx),
+                ModalWindow::Compress => self.compress_ui(ctx),
+                ModalWindow::ArchivePassword => self.archive_password_ui(ctx),
+                ModalWindow::Connect => self.connect_ui(ctx),
+                ModalWindow::HostKey => self.host_key_ui(ctx),
+                ModalWindow::TagEditor => self.tag_editor_ui(ctx),
                 ModalWindow::ConfirmEject => self.confirm_eject_ui(ctx),
                 ModalWindow::PluginForm => {
                     if self.plugins.form_ui(ctx) {
@@ -488,6 +504,27 @@ impl App {
 
     /// Runs queued actions, each in the window it came from.
     fn drain_command_queue(&mut self, ctx: &egui::Context) {
+        // What the core's handlers did since the last frame comes first.
+        self.tabs.begin_frame(ctx);
+        self.follow_core(ctx);
+        self.tabs.sync_selections();
+        self.follow_file_ops();
+        self.follow_core_toasts();
+        self.follow_core_dialogs();
+        keymap::follow_core(&self.tabs.core_view().commands);
+        let columns: crate::app::dock::ListColumns = ctx.data_get_persisted().unwrap_or_default();
+        self.tabs
+            .sync_core_rows(&columns, self.settings.folder_sizes);
+        let inspector = self.settings.inspector_visible || self.tabs.window().inspector_overlay;
+        if self.tabs.core_view().inspector_shown != inspector {
+            self.tabs
+                .send_to_core(dirfleet_core::app::Event::SetInspector { shown: inspector });
+        }
+        let settings = self.settings.for_core(&self.tabs.core_view().settings);
+        if settings != self.tabs.core_view().settings {
+            self.tabs
+                .send_to_core(dirfleet_core::app::Event::ChangeSettings { settings });
+        }
         let current = self.tabs.current_window();
         while let Some(queued) = COMMANDS_QUEUE.pop_queued() {
             self.tabs
@@ -531,7 +568,6 @@ impl Default for App {
             chrome: egui_mev_app::NativeChrome::new(egui_mev_theme::AccentShades::system()),
             user_locations: Locations::get_user_dirs(),
             tabs: crate::app::dock::Workspace::new(&get_starting_path()),
-            core: None,
             open_tabs: Vec::new(),
             windows: Vec::new(),
             recent_folders: Vec::new(),
@@ -539,6 +575,7 @@ impl Default for App {
             window_focused: true,
             settings: ApplicationSettings::default(),
             display_modal: None,
+            core_toasts_seen: 0,
             modal_window: None,
             focused_window: WindowId::MAIN,
             command_palette,
@@ -692,6 +729,11 @@ impl App {
                             tab.search_committed = None;
                         }
                         tab.set_path(path);
+                        let shown = tab.current_path.clone();
+                        self.tabs.navigated(tab_id, &shown);
+                        let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
+                            return;
+                        };
                         tab.refresh_generation
                             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         if let Some(edit) = &tab.path_edit {
@@ -740,6 +782,19 @@ impl App {
                         };
                         tab.update_settings(ctx);
                         tab.update_visible_entries();
+                        if core_lists(tab) {
+                            let show_hidden = tab.show_hidden;
+                            let search = tab.search.clone();
+                            let settings = ctx.data_get_path_or_persisted::<DirectoryViewSettings>(
+                                &tab.current_path,
+                            );
+                            self.tabs.set_core_view(tab_id, &settings.data, show_hidden);
+                            if self.tabs.set_core_search(tab_id, search)
+                                && let Some(tab) = self.tabs.get_tab_by_id(tab_id)
+                            {
+                                tab.load = crate::app::dock::LoadState::loading(None);
+                            }
+                        }
                     }
                     commands::TabAction::ForceRefresh => {
                         #[cfg(feature = "profiling")]
@@ -790,6 +845,14 @@ impl App {
                             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         tab.cancel_token
                             .store(true, std::sync::atomic::Ordering::SeqCst);
+                        let core_lists = core_lists(tab);
+                        if core_lists && self.tabs.shown_in_core(tab_id).is_some() {
+                            self.refresh_from_core(ctx, tab_id);
+                            return;
+                        }
+                        let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
+                            return;
+                        };
                         if tab.load.defer_refresh() {
                             return;
                         }
@@ -957,6 +1020,17 @@ impl App {
 
                         let settings = ctx
                             .data_get_path_or_persisted::<DirectoryViewSettings>(&tab.current_path);
+                        if core_lists(tab) {
+                            let show_hidden = tab.show_hidden;
+                            if self.tabs.shown_in_core(tab_id).is_some() {
+                                // The core sorts; the new order comes with its next render.
+                                self.tabs.set_core_view(tab_id, &settings.data, show_hidden);
+                                return;
+                            }
+                        }
+                        let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
+                            return;
+                        };
                         tab.sort_entries(&settings.data);
                         tab.update_visible_entries();
                     }
@@ -1186,7 +1260,8 @@ impl App {
             ActionToPerform::FileOp(op) => {
                 self.submit_file_op(ctx, op, file_ops::AfterOp::Select);
             }
-            ActionToPerform::FileOpEvent(event) => self.handle_file_op_event(event),
+            ActionToPerform::CancelFileOp(id) => self.cancel_file_op(id),
+            ActionToPerform::CoreEvent(event) => self.tabs.send_to_core(*event),
             ActionToPerform::Transfer { srcs, dst, moving } => {
                 self.transfer(ctx, srcs, dst, moving);
             }
@@ -1221,6 +1296,102 @@ impl App {
 }
 
 impl App {
+    /// Shows in egui where the core moved tabs by itself, and the listings
+    /// it read for them.
+    fn follow_core(&mut self, ctx: &egui::Context) {
+        for (id, path) in self.tabs.take_follows() {
+            self.handle_action(
+                ctx,
+                ActionToPerform::TabAction(TabTarget::TabWithId(id), TabAction::ChangePaths(path)),
+            );
+        }
+        for (id, listing) in self.tabs.take_listings() {
+            self.take_core_listing(id, listing);
+        }
+    }
+
+    /// A refresh of a tab the core lists: egui's sort and hidden-files
+    /// settings go to the core, and the core's listing is shown as soon as
+    /// it has one for the folder.
+    fn refresh_from_core(&mut self, ctx: &egui::Context, id: crate::app::dock::TabId) {
+        let Some(tab) = self.tabs.get_tab_by_id(id) else {
+            return;
+        };
+        tab.update_settings(ctx);
+        let path = tab.current_path.clone();
+        let show_hidden = tab.show_hidden;
+        let search = tab.search.clone();
+        // A scan's results are found again only when asked (Refresh).
+        let results = tab.results.is_some();
+        let settings = ctx.data_get_path_or_persisted::<DirectoryViewSettings>(&path);
+        // Waiting first, so whatever the core finishes from here on, even at
+        // once, is shown with the next frame, as egui's own reads were.
+        tab.load = crate::app::dock::LoadState::loading(None);
+        self.tabs.navigated(id, &path);
+        let reordering = self.tabs.set_core_view(id, &settings.data, show_hidden)
+            | self.tabs.set_core_search(id, search);
+        // A refresh reads the folder again, unless the core already is.
+        if !reordering && !results && !self.tabs.shown_in_core(id).is_some_and(|tab| tab.loading) {
+            self.tabs
+                .send_to_core(dirfleet_core::app::Event::Refresh { tab: id.number() });
+        }
+        // Queued even when the core finished before egui waited.
+        self.tabs.note_core_listings();
+    }
+
+    /// Shows a listing the core read, filtered by egui's search.
+    fn take_core_listing(
+        &mut self,
+        id: crate::app::dock::TabId,
+        listing: crate::app::dock::CoreListing,
+    ) {
+        let Some(tab) = self.tabs.get_tab_by_id(id) else {
+            return;
+        };
+        if !core_lists(tab) || tab.current_path != listing.path {
+            return;
+        }
+        let (listing_loading, progress) = (listing.loading, listing.progress);
+        let dirfleet_core::app::SharedListing { listing, order } = listing.shared;
+        let visible = crate::app::dir_handling::filter_visible(
+            &listing,
+            &order,
+            tab.show_hidden,
+            tab.search.as_ref(),
+        );
+        tab.set_listing(listing, order.to_vec(), visible);
+        // A search through subfolders shows what it found so far.
+        tab.load = if listing_loading {
+            crate::app::dock::LoadState::loading((!progress.is_empty()).then_some(progress))
+        } else {
+            crate::app::dock::LoadState::Idle
+        };
+    }
+
+    /// Up, when the core shows the current tab's folder too: the core goes
+    /// up and egui follows. False when egui must go up itself (several
+    /// folders, the Trash, or a folder the core doesn't show).
+    fn up_in_core(&mut self, ctx: &egui::Context) -> bool {
+        let Some(id) = self.tabs.get_current_index() else {
+            return false;
+        };
+        let Some(path) = self
+            .tabs
+            .get_tab_by_id(id)
+            .map(|tab| tab.current_path.clone())
+        else {
+            return false;
+        };
+        if !matches!(path, CurrentPath::One(_)) || self.tabs.core_path(id) != Some(&path) {
+            return false;
+        }
+        self.tabs
+            .send_to_core(dirfleet_core::app::Event::Up { tab: id.number() });
+        let moved = self.tabs.core_path(id) != Some(&path);
+        self.follow_core(ctx);
+        moved
+    }
+
     /// Runs an app-wide command from the keymap (shortcut or mouse button).
     #[allow(clippy::too_many_lines)]
     pub(crate) fn run_command(&mut self, ctx: &egui::Context, command: keymap::Command) {
@@ -1244,6 +1415,7 @@ impl App {
             }
         }
         match command {
+            Command::Up if self.up_in_core(ctx) => {}
             Command::Back | Command::Forward | Command::Up => {
                 let Some(tab) = self.tabs.get_current_tab() else {
                     return;
@@ -1262,6 +1434,7 @@ impl App {
                     action.schedule();
                 }
             }
+            // A tab the core lists is read again by the core (`refresh_from_core`).
             Command::Refresh => TabAction::ForceRefresh.schedule_active_tab(),
             Command::FocusSearch => {
                 let Some(tab) = self.tabs.get_current_tab() else {
@@ -1386,6 +1559,14 @@ impl App {
             Command::Rename => self.rename_selection(),
             Command::NewFolder => self.new_item(ctx, true),
             Command::Duplicate => self.duplicate_selection(ctx),
+            Command::CopyToOtherPane
+            | Command::MoveToOtherPane
+            | Command::SwapPanes
+            | Command::MirrorPane
+            | Command::SelectByPattern
+            | Command::SelectSameExtension
+            | Command::FindDuplicates
+            | Command::CompareFolders => self.run_core_command(command),
             Command::Cut => self.copy_selection(crate::clipboard::Mode::Cut),
             Command::Copy => self.copy_selection(crate::clipboard::Mode::Copy),
             Command::Paste => {
@@ -1555,9 +1736,6 @@ impl eframe::App for App {
     #[allow(unused_variables)]
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.core
-            .get_or_insert_with(core_link::CoreLink::default)
-            .begin_frame(&ctx);
         #[cfg(feature = "profiling")]
         {
             puffin::profile_function!("my_update");
@@ -1615,6 +1793,21 @@ impl eframe::App for App {
         #[cfg(feature = "profiling")]
         self.frame_tracker.end_frame();
     }
+}
+
+/// Whether the core lists `tab`'s folder: one folder, searched (if at all)
+/// from it, as deep as asked. Several folders, the Trash and a search that
+/// takes in other folders too are read by egui until they move to the core.
+fn core_lists(tab: &crate::app::dock::TabData) -> bool {
+    // A scan's results are the core's alone.
+    if tab.results.is_some() {
+        return true;
+    }
+    matches!(tab.current_path, CurrentPath::One(_))
+        && tab
+            .search
+            .as_ref()
+            .is_none_or(|search| search.extra_dirs().next().is_none())
 }
 
 /// Tabs to open at startup: a folder given on the command line, otherwise

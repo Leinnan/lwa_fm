@@ -176,6 +176,11 @@ impl App {
         let window = self.tabs.window();
         let sidebar = layout.sidebar || window.sidebar_overlay;
         let inspector = layout.inspector || window.inspector_overlay;
+        let other_pane = self
+            .tabs
+            .core_view()
+            .window(window.id.number())
+            .is_some_and(|window| window.other_pane.is_some());
         let undo = self
             .file_ops
             .undo
@@ -264,6 +269,7 @@ impl App {
                                 with_view: !with_view,
                                 sidebar,
                                 inspector,
+                                other_pane,
                             },
                         );
                         if with_view {
@@ -382,6 +388,7 @@ impl App {
                     }
                     if subfolders {
                         let before = search.depth;
+                        let mut ignored_changed = false;
                         let selected = format!("{} levels deep", search.depth);
                         let depth = egui::ComboBox::from_id_salt(("search_depth", tab_id))
                             .selected_text(&selected)
@@ -393,10 +400,25 @@ impl App {
                                         format!("{depth} levels deep"),
                                     );
                                 }
+                                ui.separator();
+                                if ui
+                                    .checkbox(&mut search.skip_ignored, "Skip .gitignore'd items")
+                                    .on_hover_text(
+                                        "Leave out what a .gitignore file in the searched \
+                                         folders leaves out",
+                                    )
+                                    .changed()
+                                {
+                                    ignored_changed = true;
+                                }
                             })
                             .response
                             .on_hover_text("How many folder levels to search");
                         labelled_combo(&depth, "Search depth", &selected);
+                        if ignored_changed {
+                            out.rescan = true;
+                            out.commit = Some("search ignored items".to_owned());
+                        }
                         if before != search.depth {
                             out.rescan = true;
                             out.commit = Some("search depth".to_owned());
@@ -614,6 +636,31 @@ pub fn sort_options(ui: &mut Ui, view: &mut DirectoryViewSettings) {
     });
 }
 
+/// The ways the core can group the folder, while it lists it.
+pub fn group_options(ui: &mut Ui, tab: &TabData) {
+    let Some(mut group) = tab.view.group_by else {
+        return;
+    };
+    let before = group;
+    for choice in dirfleet_core::GroupBy::ALL {
+        ui.selectable_value(&mut group, choice, choice.label());
+    }
+    if group != before {
+        ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::SetGroupBy {
+            tab: tab.id.number(),
+            group,
+        }))
+        .schedule();
+    }
+}
+
+/// The Group by submenu, while the core lists the folder.
+pub fn group_submenu(ui: &mut Ui, tab: &TabData) {
+    if tab.view.group_by.is_some() {
+        ui.menu_button("Group by", |ui| group_options(ui, tab));
+    }
+}
+
 /// The Sort submenu used in context menus; saves the change for the folder.
 pub fn sort_submenu(ui: &mut Ui, tab: &TabData) {
     let mut view = ui
@@ -654,6 +701,11 @@ fn view_group(ui: &mut Ui, tab: &TabData) {
     ui::icon_menu_button(ui, Icon::ArrowUpDown, "Sort files", |ui| {
         ui.strong("Sort by");
         sort_options(ui, &mut view);
+        if tab.view.group_by.is_some() {
+            ui.separator();
+            ui.strong("Group by");
+            group_options(ui, tab);
+        }
     });
     let grid = view.display_type == DisplayType::Icons;
     ui.scope(|ui| {
@@ -680,6 +732,7 @@ fn view_menu_items(ui: &mut Ui, tab: &TabData) {
     ui.selectable_value(&mut view.display_type, DisplayType::List, "List view");
     ui.selectable_value(&mut view.display_type, DisplayType::Icons, "Grid view");
     ui.menu_button("Sort by", |ui| sort_options(ui, &mut view));
+    group_submenu(ui, tab);
     if old != (view.display_type, view.sorting, view.invert_sort) {
         ui.data_set_path(&tab.current_path, view);
         ActionToPerform::ViewSettingsChanged(DataSource::Local).schedule();
@@ -688,6 +741,10 @@ fn view_menu_items(ui: &mut Ui, tab: &TabData) {
 
 /// What the More menu shows besides its fixed entries.
 #[derive(Clone, Copy)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "what the menu shows, entry by entry"
+)]
 struct MoreMenu<'a> {
     undo: Option<&'a str>,
     redo: Option<&'a str>,
@@ -696,6 +753,8 @@ struct MoreMenu<'a> {
     /// Whether the sidebar and the inspector are on screen.
     sidebar: bool,
     inspector: bool,
+    /// The window has a second pane, for the two-pane commands.
+    other_pane: bool,
 }
 
 fn more_menu(ui: &mut Ui, tab: &TabData, more: MoreMenu<'_>) {
@@ -705,6 +764,7 @@ fn more_menu(ui: &mut Ui, tab: &TabData, more: MoreMenu<'_>) {
         with_view,
         sidebar,
         inspector,
+        other_pane,
     } = more;
     ui::icon_menu_button(ui, Icon::Ellipsis, "More actions", |ui| {
         if with_view {
@@ -731,6 +791,20 @@ fn more_menu(ui: &mut Ui, tab: &TabData, more: MoreMenu<'_>) {
         keymap::menu_button(ui, Command::Refresh);
         keymap::menu_button(ui, Command::FocusAddress);
         keymap::menu_button(ui, Command::NewFolder);
+        keymap::menu_button(ui, Command::SelectByPattern);
+        if tab.current_path.single_path().is_some() {
+            keymap::menu_button(ui, Command::FindDuplicates);
+        }
+        let shown = tab
+            .current_path
+            .single_path()
+            .map(|path| path.to_string_lossy().into_owned());
+        crate::app::remote_ui::server_menu_items(ui, tab.id.number(), shown.as_deref());
+        if other_pane {
+            keymap::menu_button(ui, Command::SwapPanes);
+            keymap::menu_button(ui, Command::MirrorPane);
+            keymap::menu_button(ui, Command::CompareFolders);
+        }
         keymap::menu_button_labeled(
             ui,
             Command::Undo,

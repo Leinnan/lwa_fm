@@ -32,8 +32,13 @@ pub struct OpenHistory {
     file: Option<PathBuf>,
     /// The tags kept beside the history: whoever orders a listing has
     /// both at hand.
-    tags: std::sync::OnceLock<std::sync::Arc<crate::tags::TagStore>>,
+    tags: RwLock<Option<std::sync::Arc<crate::tags::TagStore>>>,
 }
+
+/// The histories kept in files, one for each file, so every user of a file
+/// (the core's handlers, and the egui app's own views) sees the same records.
+static SHARED: std::sync::Mutex<Vec<(PathBuf, std::sync::Weak<OpenHistory>)>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// The folder (as listings name it, symlinks resolved) and the name.
 fn split(path: &Path) -> Option<(PathBuf, String)> {
@@ -67,13 +72,66 @@ impl OpenHistory {
         Self {
             by_dir: RwLock::new(by_dir),
             file,
-            tags: std::sync::OnceLock::new(),
+            tags: RwLock::new(None),
         }
     }
 
-    /// Keeps the tags beside the history, once.
+    /// The history kept in `file`, shared with everyone else who asks for
+    /// that file while it is held; a history of its own without a file.
+    pub fn shared(file: Option<PathBuf>) -> std::sync::Arc<Self> {
+        let Some(path) = file else {
+            return std::sync::Arc::new(Self::load(None));
+        };
+        let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+        shared.retain(|(_, history)| history.strong_count() > 0);
+        if let Some(history) = shared
+            .iter()
+            .find(|(kept, _)| *kept == path)
+            .and_then(|(_, history)| history.upgrade())
+        {
+            return history;
+        }
+        let history = std::sync::Arc::new(Self::load(Some(path.clone())));
+        shared.push((path, std::sync::Arc::downgrade(&history)));
+        history
+    }
+
+    /// Keeps the tags beside the history; the latest given count.
     pub fn attach_tags(&self, tags: std::sync::Arc<crate::tags::TagStore>) {
-        let _ = self.tags.set(tags);
+        *self.tags.write().unwrap_or_else(PoisonError::into_inner) = Some(tags);
+    }
+
+    /// The record of `name` in `dir` (as listings name folders), with no
+    /// file system call: cheap enough for every row drawn.
+    pub fn record_in(&self, dir: &Path, name: &str) -> Option<OpenRecord> {
+        let by_dir = self.by_dir.read().unwrap_or_else(PoisonError::into_inner);
+        if by_dir.is_empty() {
+            return None;
+        }
+        by_dir.get(&canonical_form(dir))?.get(name).copied()
+    }
+
+    /// The records of every file in `dir` (as listings name folders), by
+    /// name; `None` when there are none.
+    pub fn records_in(&self, dir: &Path) -> Option<HashMap<String, OpenRecord>> {
+        let by_dir = self.by_dir.read().unwrap_or_else(PoisonError::into_inner);
+        by_dir.get(&canonical_form(dir)).cloned()
+    }
+
+    /// Takes in records kept elsewhere before (the egui app's own history),
+    /// leaving alone the files already recorded here.
+    pub fn import(&self, records: Vec<(PathBuf, OpenRecord)>) {
+        if records.is_empty() {
+            return;
+        }
+        self.change(|by_dir| {
+            for (path, record) in records {
+                if let Some((dir, name)) = split(&path) {
+                    by_dir.entry(dir).or_default().entry(name).or_insert(record);
+                }
+            }
+            trim(by_dir);
+        });
     }
 
     pub fn get(&self, path: &Path) -> Option<OpenRecord> {
@@ -173,7 +231,7 @@ impl OpenHistory {
         }
     }
 
-    fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.by_dir
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -207,7 +265,10 @@ fn trim(by_dir: &mut HashMap<PathBuf, HashMap<String, OpenRecord>>) {
 
 impl OpeningHistory for OpenHistory {
     fn tags(&self) -> Option<std::sync::Arc<crate::tags::TagStore>> {
-        self.tags.get().cloned()
+        self.tags
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// `(times opened, last opened)` for each entry; last opened is the later
@@ -260,6 +321,36 @@ impl OpenHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_file_s_history_is_shared_and_takes_in_older_records() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("open_history.json");
+        let doc = dir.path().join("a.txt");
+        let first = OpenHistory::shared(Some(file.clone()));
+        let second = OpenHistory::shared(Some(file));
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        first.record(std::slice::from_ref(&doc));
+        assert_eq!(second.get(&doc).map(|r| r.count), Some(1));
+        let older = OpenRecord {
+            last_opened: 7,
+            count: 9,
+        };
+        let other = dir.path().join("b.txt");
+        second.import(vec![(doc.clone(), older), (other.clone(), older)]);
+        assert_eq!(
+            first.get(&doc).map(|r| r.count),
+            Some(1),
+            "what is here stays"
+        );
+        assert_eq!(first.get(&other), Some(older), "what was not here comes in");
+        // By the folder as listings of it name it: symlinks resolved.
+        let resolved = dir.path().canonicalize().expect("resolves");
+        assert!(first.records_in(&resolved).is_some());
+        assert_eq!(first.record_in(&resolved, "b.txt"), Some(older));
+        let alone = OpenHistory::shared(None);
+        assert!(alone.is_empty(), "no file: a history of its own");
+    }
 
     #[test]
     fn opens_are_counted_kept_and_forgotten() {

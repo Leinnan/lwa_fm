@@ -136,11 +136,25 @@ pub struct ApplicationSettings {
     pub collapsed_sections: Vec<SidebarSection>,
     /// Suggest Full Disk Access at launch while the app lacks it (macOS).
     pub ask_full_disk_access: bool,
+    /// How copies, moves and deletions take turns (the core's queue).
+    pub queue_mode: dirfleet_core::app::QueueMode,
+    /// Read each copied file back and compare it with its original.
+    pub verify_copies: bool,
+    /// Open archives as folders rather than in their app.
+    pub browse_archives: bool,
+    /// Add up the folders in view, for the Size column.
+    pub folder_sizes: bool,
     /// Each plugin's enabled state, approval, shortcuts and form values.
     pub plugins: crate::plugins::host::SettingsMap,
     /// The page shown when the dialog opens: the last one used.
     #[serde(skip)]
     category: SettingsCategory,
+    /// The core's commands and keyboard settings, while the dialog is open.
+    #[serde(skip)]
+    pub keyboard: crate::app::keyboard_ui::KeyboardCore,
+    /// The command whose shortcut the Keyboard page is changing.
+    #[serde(skip)]
+    shortcut_choice: Option<dirfleet_core::app::CommandId>,
     /// "Restore defaults" was clicked once on this page at this time and
     /// waits for the confirming click.
     #[serde(skip)]
@@ -175,8 +189,14 @@ impl Default for ApplicationSettings {
             sidebar_order: SidebarSection::ALL.to_vec(),
             collapsed_sections: Vec::new(),
             ask_full_disk_access: true,
+            queue_mode: dirfleet_core::app::QueueMode::default(),
+            verify_copies: false,
+            browse_archives: true,
+            folder_sizes: false,
             plugins: crate::plugins::host::SettingsMap::new(),
             category: SettingsCategory::General,
+            keyboard: crate::app::keyboard_ui::KeyboardCore::default(),
+            shortcut_choice: None,
             restore_armed: None,
             clear_history_armed: None,
         }
@@ -440,7 +460,13 @@ impl ApplicationSettings {
                             SettingsCategory::Appearance => self.appearance_page(ui),
                             SettingsCategory::Files => self.files_page(ui),
                             SettingsCategory::Previews => self.previews_page(ui),
-                            SettingsCategory::Keyboard => crate::app::keymap::shortcut_rows(ui),
+                            SettingsCategory::Keyboard => {
+                                crate::app::keyboard_ui::keyboard_page(
+                                    ui,
+                                    &self.keyboard,
+                                    &mut self.shortcut_choice,
+                                );
+                            }
                             SettingsCategory::Plugins => {
                                 crate::plugins::ui::settings_page(ui, plugins, &mut self.plugins);
                             }
@@ -671,6 +697,61 @@ impl ApplicationSettings {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(250));
         }
+        self.file_operations_group(ui);
+    }
+
+    /// How the core's queue runs file operations, and whether copies are checked.
+    fn file_operations_group(&mut self, ui: &mut Ui) {
+        ui::settings_group(ui, "File operations", |group| {
+            group.row(
+                "Copies and moves",
+                Some("Which run together; the others wait their turn"),
+                |ui| {
+                    choice(
+                        ui,
+                        "queue_mode",
+                        &mut self.queue_mode,
+                        &dirfleet_core::app::QueueMode::ALL,
+                        dirfleet_core::app::QueueMode::label,
+                    );
+                },
+            );
+            let title = "Check copied files";
+            group.row(
+                title,
+                Some("Read each copy back and compare it with its original"),
+                |ui| {
+                    ui::toggle_switch(ui, &mut self.verify_copies, title);
+                },
+            );
+        });
+        ui::settings_group(ui, "Archives and folders", |group| {
+            let title = "Open archives as folders";
+            group.row(title, Some("Zip, 7z, rar, tar and the like"), |ui| {
+                ui::toggle_switch(ui, &mut self.browse_archives, title);
+            });
+            let title = "Show folder sizes";
+            group.row(
+                title,
+                Some("Adds up the folders in view: every one is read to its last file"),
+                |ui| {
+                    ui::toggle_switch(ui, &mut self.folder_sizes, title);
+                },
+            );
+        });
+    }
+
+    /// The core's settings with egui's choices for what the core does: how
+    /// file operations take turns, whether copies are checked, archives
+    /// browsed and folders added up.
+    pub fn for_core(&self, core: &dirfleet_core::app::Settings) -> dirfleet_core::app::Settings {
+        dirfleet_core::app::Settings {
+            queue_mode: self.queue_mode,
+            verify_copies: self.verify_copies,
+            browse_archives: self.browse_archives,
+            folder_sizes: self.folder_sizes,
+            ..core.clone()
+        }
     }
 
     fn previews_page(&mut self, ui: &mut Ui) {
@@ -770,6 +851,10 @@ impl ApplicationSettings {
                 self.confirm_trash = defaults.confirm_trash;
                 self.confirm_drop = defaults.confirm_drop;
                 self.track_open_history = defaults.track_open_history;
+                self.queue_mode = defaults.queue_mode;
+                self.verify_copies = defaults.verify_copies;
+                self.browse_archives = defaults.browse_archives;
+                self.folder_sizes = defaults.folder_sizes;
                 ui.data_set_persisted(DirectoryViewSettings::default());
                 ui.data_set_persisted(DirectoryShowHidden::default());
                 ActionToPerform::ViewSettingsChanged(crate::app::DataSource::Settings).schedule();

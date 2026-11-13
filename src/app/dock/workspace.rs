@@ -7,14 +7,20 @@
 //! pane) are read back from the mirror and sent to the core.
 //!
 //! Tab data lives in one store keyed by [`TabId`], as before; the core
-//! adopts the ids egui gives its tabs. Until the listing moves to the core
-//! (step 4 of `docs/crux-migration/workspace.md`) the core runs here
-//! without effect handlers: egui still reads folders itself.
+//! adopts the ids egui gives its tabs. The core runs with its effect
+//! handlers ([`CoreLink`]) and owns where each tab is: egui tells it of
+//! every folder it opens, and follows it when the core moves a tab itself
+//! (step 3 of `docs/crux-migration/workspace.md`).
 
+use super::columns::{Column, ListColumns};
 use super::mirror::{dock_from_flat, flat_from_dock, focused_tab};
 use super::{MyTabViewer, TabData, TabId, TabRequests, TabStore};
 use crate::app::assets::AssetManager;
-use dirfleet_core::app::{AdoptedTab, DirFleet, Effect, Event, FlatLayout, TabTarget, ViewModel};
+use crate::app::core_link::CoreLink;
+use dirfleet_core::CurrentPath;
+use dirfleet_core::app::{
+    AdoptedTab, Effect, Event, FlatLayout, SharedListing, TabTarget, TabViewModel, ViewModel,
+};
 use egui::Ui;
 use egui_dock::{DockArea, DockState, Style};
 use std::num::NonZeroU32;
@@ -98,17 +104,35 @@ struct TearOff {
     size: egui::Vec2,
 }
 
-/// The core, run here without effect handlers (see the module docs).
-struct Structure(crux_core::Core<DirFleet>);
-
-impl std::fmt::Debug for Structure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Structure").finish_non_exhaustive()
-    }
-}
-
 fn tab_id(number: u32) -> Option<TabId> {
     NonZeroU32::new(number).map(TabId::new)
+}
+
+/// Where the core shows `tab`, when egui can show the same place: a folder
+/// on this machine or the Trash. Places inside archives and on servers come
+/// with the listing (step 4 of `docs/crux-migration/workspace.md`).
+fn followable(tab: &dirfleet_core::app::TabViewModel) -> Option<CurrentPath> {
+    if tab.in_trash {
+        return Some(CurrentPath::Trash);
+    }
+    // What a scan found is in no one folder.
+    if tab.results.is_some() {
+        return Some(CurrentPath::None);
+    }
+    let location = dirfleet_core::Location::parse(&tab.path);
+    match location.kind() {
+        // A place inside an archive or on a server is egui's too, written
+        // as the core writes it ("archive:/a.zip!/inner", "sftp://id/dir");
+        // the core lists it.
+        dirfleet_core::location::LocationKind::Archive
+        | dirfleet_core::location::LocationKind::Remote => {
+            Some(CurrentPath::One(PathBuf::from(&tab.path)))
+        }
+        dirfleet_core::location::LocationKind::Local => location
+            .as_local()
+            .filter(|path| !path.is_empty())
+            .map(|path| CurrentPath::One(PathBuf::from(path))),
+    }
 }
 
 fn adopted(tab: &TabData) -> AdoptedTab {
@@ -121,6 +145,72 @@ fn adopted(tab: &TabData) -> AdoptedTab {
     }
 }
 
+/// Where each of `entries` (indices into a listing of `len` entries) is in
+/// `order`, in order; entries `order` leaves out are left out.
+fn positions(order: &[u32], entries: &[u32], len: usize) -> Vec<u32> {
+    let mut wanted = vec![false; len];
+    for &entry in entries {
+        if let Some(slot) = wanted.get_mut(entry as usize) {
+            *slot = true;
+        }
+    }
+    order
+        .iter()
+        .zip(0u32..)
+        .filter(|&(&entry, _)| wanted.get(entry as usize).copied().unwrap_or(false))
+        .map(|(_, position)| position)
+        .collect()
+}
+
+/// What the core's rows say of the entries a tab shows that egui doesn't
+/// work out itself: a content search's matching line, and media facts.
+#[derive(Debug, Default)]
+pub struct CoreCells {
+    /// File contents are searched: the list shows the Match column.
+    pub show_match: bool,
+    /// By index into the tab's listing.
+    pub rows: std::collections::HashMap<u32, CoreRow>,
+    /// The groups the core's order is in, each with its heading.
+    pub groups: Vec<dirfleet_core::app::GroupView>,
+    /// The tags every selected item has.
+    pub selection_tags: Vec<u32>,
+    /// Extract has something to take: archives are selected, or the tab
+    /// is inside one.
+    pub can_extract: bool,
+    /// What the tab shows can be changed (not the inside of an archive).
+    pub writable: bool,
+    /// The listing and how many rows the core shows of it: the groups'
+    /// rows are egui's while egui shows the same.
+    pub listing: Arc<crate::data::files::Listing>,
+    pub order_len: usize,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct CoreRow {
+    /// The first line of the file the content search matched, or "".
+    pub matched: String,
+    /// "1920 × 1080", or "".
+    pub dimensions: String,
+    /// "3:07", or "".
+    pub duration: String,
+    /// The colours of the entry's tags, in the tags' order.
+    pub tags: Vec<dirfleet_core::app::TagColor>,
+    /// A folder's size, added up by the core, or "".
+    pub size: String,
+}
+
+/// A listing the core read for a tab egui shows.
+#[derive(Debug, Clone)]
+pub struct CoreListing {
+    /// The folder it is of.
+    pub path: CurrentPath,
+    pub shared: SharedListing,
+    /// What a search through subfolders found so far: more follows.
+    pub loading: bool,
+    /// What the search is doing ("Scanning 12 folders…"), or "".
+    pub progress: String,
+}
+
 /// Every window and every tab. Methods without a window argument act on the
 /// current window: the one being drawn, or the one a command came from.
 #[derive(Debug)]
@@ -128,7 +218,26 @@ pub struct Workspace {
     tabs: TabStore,
     /// The core's windows, in its order; `windows[0]` is the main window.
     windows: Vec<Window>,
-    core: Structure,
+    core: CoreLink,
+    /// Where the core last showed each shown tab; a change is the core
+    /// moving the tab, which egui then follows.
+    core_paths: std::collections::HashMap<TabId, CurrentPath>,
+    /// Tabs the core moved somewhere egui has yet to follow.
+    follows: Vec<(TabId, CurrentPath)>,
+    /// The listing the core last showed in each shown tab, and the folder.
+    core_listings: std::collections::HashMap<TabId, (CurrentPath, SharedListing)>,
+    /// Listings the core read or re-ordered that egui has yet to take.
+    listings: Vec<(TabId, CoreListing)>,
+    /// Each tab's selection as egui and as the core had it when they last
+    /// agreed, as sorted indices into the listing they share. They differ
+    /// where egui's search hides some of the core's selection.
+    selections: std::collections::HashMap<TabId, (Vec<u32>, Vec<u32>)>,
+    /// What the core's rows add to each shown tab's entries.
+    pub core_cells: std::collections::HashMap<TabId, CoreCells>,
+    /// The rows last said to be in view of each tab, `(first, count)`.
+    viewports: std::collections::HashMap<TabId, (u32, u32)>,
+    /// The search last given to the core for each tab.
+    core_searches: std::collections::HashMap<TabId, Option<crate::app::Search>>,
     current: WindowId,
     /// Closed tabs whose watchers and loads still need releasing.
     retired: Vec<TabData>,
@@ -158,7 +267,15 @@ impl Workspace {
         Self {
             tabs: TabStore::default(),
             windows: Vec::new(),
-            core: Structure(crux_core::Core::new()),
+            core: CoreLink::default(),
+            core_paths: std::collections::HashMap::new(),
+            core_listings: std::collections::HashMap::new(),
+            listings: Vec::new(),
+            selections: std::collections::HashMap::new(),
+            core_searches: std::collections::HashMap::new(),
+            core_cells: std::collections::HashMap::new(),
+            viewports: std::collections::HashMap::new(),
+            follows: Vec::new(),
             current: WindowId::MAIN,
             retired: Vec::new(),
             focused: false,
@@ -173,30 +290,423 @@ impl Workspace {
     /// Sends `event` to the core and brings the mirrors up to date. Returns
     /// the window the core opened for it, if any.
     fn send(&mut self, event: Event) -> Option<WindowId> {
+        self.core.send(event);
         let opened = self
             .core
-            .0
-            .process_event(event)
+            .take_shell_effects()
             .into_iter()
             .find_map(|effect| match effect {
                 Effect::OpenWindow(request) => {
                     NonZeroU32::new(request.operation.window).map(WindowId::new)
                 }
-                // No handlers here: other requests are dropped (module docs).
+                // The shell's own requests come with the features that make them.
                 _ => None,
             });
         self.sync();
         opened
     }
 
-    fn view(&self) -> ViewModel {
-        self.core.0.view()
+    const fn view(&self) -> &ViewModel {
+        self.core.view()
+    }
+
+    /// Called at the start of every frame: takes what the core's handlers
+    /// did since the last one.
+    pub fn begin_frame(&mut self, ctx: &egui::Context) {
+        if self.core.begin_frame(ctx) {
+            drop(self.core.take_shell_effects());
+            self.sync();
+        }
+    }
+
+    /// The core's view model as of its last render.
+    pub const fn core_view(&self) -> &ViewModel {
+        self.core.view()
+    }
+
+    /// Sends an event about a tab or window to the core.
+    pub fn send_to_core(&mut self, event: Event) {
+        self.send(event);
+    }
+
+    /// Takes the tabs the core moved to another folder since the last call,
+    /// for egui to show there too.
+    pub fn take_follows(&mut self) -> Vec<(TabId, CurrentPath)> {
+        std::mem::take(&mut self.follows)
+    }
+
+    /// egui showed `path` in tab `id`: the core goes there too, unless it
+    /// already is.
+    pub fn navigated(&mut self, id: TabId, path: &CurrentPath) {
+        if self.core_paths.get(&id) == Some(path) {
+            return;
+        }
+        let event = match path {
+            CurrentPath::One(folder) => Event::Navigate {
+                tab: id.number(),
+                path: folder.to_string_lossy().into_owned(),
+            },
+            CurrentPath::Trash => Event::OpenTrash { tab: id.number() },
+            // Several folders at once are egui's alone for now.
+            CurrentPath::None | CurrentPath::Multiple(_) => return,
+        };
+        self.send(event);
+    }
+
+    /// Where the core shows `id`, when it is a place egui can show too.
+    pub fn core_path(&self, id: TabId) -> Option<&CurrentPath> {
+        self.core_paths.get(&id)
+    }
+
+    /// Notes where the core shows each shown tab, and queues the tabs it
+    /// moved for egui to follow.
+    fn note_core_paths(&mut self) {
+        let shown: Vec<(TabId, CurrentPath)> = self
+            .core
+            .view()
+            .windows
+            .iter()
+            .flat_map(|window| window.panes.iter().map(|pane| &pane.shown))
+            .filter_map(|tab| Some((tab_id(tab.id)?, followable(tab)?)))
+            .collect();
+        self.note_core_listings();
+        for (id, path) in shown {
+            let before = self.core_paths.insert(id, path.clone());
+            if before.is_some_and(|before| before != path)
+                && let Some(data) = self.tabs.get(&id)
+                && data.current_path != path
+            {
+                self.follows.retain(|(tab, _)| *tab != id);
+                self.follows.push((id, path));
+            }
+        }
+    }
+
+    /// Queues the listings the core finished for its shown tabs since the
+    /// last look, and those of tabs egui waits for, for egui to take.
+    pub fn note_core_listings(&mut self) {
+        // A search through subfolders is shown as it goes.
+        let searching = |tab: &TabViewModel| {
+            tab.search.as_ref().is_some_and(|s| s.searching)
+                || tab.results.as_ref().is_some_and(|results| results.running)
+        };
+        let finished: Vec<(TabId, CurrentPath, SharedListing, bool, Option<String>)> = self
+            .core
+            .view()
+            .windows
+            .iter()
+            .flat_map(|window| window.panes.iter().map(|pane| &pane.shown))
+            .filter(|tab| (!tab.loading || searching(tab)) && !tab.in_trash)
+            .filter_map(|tab| {
+                let path = followable(tab)?;
+                let going = tab.loading.then(|| tab.progress.clone());
+                Some((
+                    tab_id(tab.id)?,
+                    path,
+                    tab.shared.clone(),
+                    tab.error.is_some(),
+                    going,
+                ))
+            })
+            .collect();
+        for (id, path, shared, failed, going) in finished {
+            let seen = self
+                .core_listings
+                .get(&id)
+                .is_some_and(|(seen_path, seen)| *seen_path == path && *seen == shared);
+            // A tab still waiting takes the listing even when it is the one
+            // before: re-sorting an empty folder changes nothing. While the
+            // core still searches, only what changed is taken.
+            let waiting =
+                going.is_none() && self.tabs.get(&id).is_some_and(|tab| tab.load.is_loading());
+            // A folder the core could not read reaches egui only when asked
+            // for, as egui's own reads did.
+            if (seen || failed) && !waiting {
+                continue;
+            }
+            self.core_listings
+                .insert(id, (path.clone(), shared.clone()));
+            self.listings.retain(|(tab, _)| *tab != id);
+            self.listings.push((
+                id,
+                CoreListing {
+                    path,
+                    shared,
+                    loading: going.is_some(),
+                    progress: going.unwrap_or_default(),
+                },
+            ));
+        }
+    }
+
+    /// Takes the listings the core finished since the last call.
+    pub fn take_listings(&mut self) -> Vec<(TabId, CoreListing)> {
+        std::mem::take(&mut self.listings)
+    }
+
+    /// Keeps each shown tab's selection the same in egui and the core while
+    /// both show the same listing: what egui changed since the last call is
+    /// sent (`SetSelection`), and otherwise what the core changed is taken.
+    pub fn sync_selections(&mut self) {
+        let shown: Vec<(TabId, SharedListing, Vec<dirfleet_core::app::RowRange>)> = self
+            .core
+            .view()
+            .windows
+            .iter()
+            .flat_map(|window| window.panes.iter().map(|pane| &pane.shown))
+            .filter_map(|tab| Some((tab_id(tab.id)?, tab.shared.clone(), tab.selection.clone())))
+            .collect();
+        for (id, shared, ranges) in shown {
+            let Some(tab) = self.tabs.get_mut(&id) else {
+                continue;
+            };
+            if !Arc::ptr_eq(&tab.listing, &shared.listing) || shared.listing.is_empty() {
+                continue;
+            }
+            let mut in_egui: Vec<u32> = tab
+                .selection
+                .rows()
+                .filter_map(|row| tab.visible_entries.get(row).copied())
+                .collect();
+            in_egui.sort_unstable();
+            let mut in_core: Vec<u32> = ranges
+                .iter()
+                .flat_map(|range| range.start..range.end)
+                .filter_map(|row| shared.order.get(row as usize).copied())
+                .collect();
+            in_core.sort_unstable();
+            let (egui_was, core_was) = self.selections.get(&id).cloned().unzip();
+            if egui_was.as_ref() != Some(&in_egui) {
+                let rows = positions(&shared.order, &in_egui, shared.listing.len());
+                self.selections.insert(id, (in_egui.clone(), in_egui));
+                if egui_was.is_some() || !rows.is_empty() {
+                    self.send(Event::SetSelection {
+                        tab: id.number(),
+                        rows,
+                    });
+                }
+            } else if core_was.as_ref() != Some(&in_core) {
+                let rows = positions(&tab.visible_entries, &in_core, shared.listing.len());
+                let mut shown: Vec<u32> = rows
+                    .iter()
+                    .filter_map(|&row| tab.visible_entries.get(row as usize).copied())
+                    .collect();
+                tab.selection
+                    .set_rows(rows.into_iter().map(|row| row as usize));
+                shown.sort_unstable();
+                self.selections.insert(id, (shown, in_core));
+            }
+        }
+    }
+
+    /// The core's view of tab `id`, while a pane shows it.
+    pub fn shown_in_core(&self, id: TabId) -> Option<&TabViewModel> {
+        self.core
+            .view()
+            .windows
+            .iter()
+            .flat_map(|window| window.panes.iter().map(|pane| &pane.shown))
+            .find(|tab| tab.id == id.number())
+    }
+
+    /// Takes what the core's rows say of each shown tab's entries.
+    fn note_core_cells(&mut self) {
+        let view = self.core.view();
+        // Cells follow the optional columns the core shows, in their order.
+        let shown: Vec<Column> = view
+            .optional_columns
+            .iter()
+            .filter(|choice| choice.shown)
+            .map(|choice| choice.column)
+            .collect();
+        let at = |column: Column| shown.iter().position(|&c| c == column);
+        let (dimensions, duration) = (at(Column::Dimensions), at(Column::Duration));
+        let size = at(Column::Size);
+        let mut cells = std::collections::HashMap::new();
+        let mut groupings = Vec::new();
+        for tab in view
+            .windows
+            .iter()
+            .flat_map(|window| window.panes.iter().map(|pane| &pane.shown))
+        {
+            let Some(id) = tab_id(tab.id) else {
+                continue;
+            };
+            let cell = |row: &dirfleet_core::app::RowView, at: Option<usize>| {
+                at.and_then(|at| row.cells.get(at).cloned())
+                    .unwrap_or_default()
+            };
+            let rows = tab
+                .rows
+                .iter()
+                .filter_map(|row| {
+                    let entry = *tab.shared.order.get(row.index as usize)?;
+                    Some((
+                        entry,
+                        CoreRow {
+                            matched: row.matched.clone(),
+                            dimensions: cell(row, dimensions),
+                            duration: cell(row, duration),
+                            tags: row.tags.clone(),
+                            size: if row.is_dir {
+                                cell(row, size)
+                            } else {
+                                String::new()
+                            },
+                        },
+                    ))
+                })
+                .collect();
+            cells.insert(
+                id,
+                CoreCells {
+                    show_match: tab.show_match,
+                    rows,
+                    groups: tab.groups.clone(),
+                    selection_tags: tab.selection_tags.clone(),
+                    can_extract: tab.can_extract,
+                    writable: tab.location.caps.writable,
+                    listing: Arc::clone(&tab.shared.listing),
+                    order_len: tab.shared.order.len(),
+                },
+            );
+            groupings.push((id, tab.view.group, tab.results.clone()));
+        }
+        self.core_cells = cells;
+        for tab in self.tabs.values_mut() {
+            tab.view.group_by = None;
+        }
+        for (id, group, results) in groupings {
+            if let Some(tab) = self.tabs.get_mut(&id) {
+                tab.view.group_by = Some(group);
+                tab.results = results;
+            }
+        }
+    }
+
+    /// Tells the core which rows of each shown tab are in view, and shows
+    /// the media columns there that egui shows, while egui shows something
+    /// only the core's rows fill: a content search's matches, dimensions or
+    /// durations. Otherwise nothing is said, so the core makes no
+    /// thumbnails egui makes too.
+    pub fn sync_core_rows(&mut self, columns: &ListColumns, folder_sizes: bool) {
+        for column in [Column::Dimensions, Column::Duration] {
+            let in_core = self
+                .core
+                .view()
+                .optional_columns
+                .iter()
+                .any(|choice| choice.column == column && choice.shown);
+            if in_core != columns.is_shown(column) {
+                self.send(Event::ToggleColumn { column });
+            }
+        }
+        // Tag dots come from the core's rows too, while anything is tagged.
+        let tagged = self.core.view().tags.iter().any(|tag| tag.count > 0);
+        // So do folder sizes, while the core adds them up.
+        let media = tagged
+            || (folder_sizes && columns.is_shown(Column::Size))
+            || columns.is_shown(Column::Dimensions)
+            || columns.is_shown(Column::Duration);
+        let mut wanted = Vec::new();
+        for (id, cells) in &self.core_cells {
+            if !(media || cells.show_match) {
+                continue;
+            }
+            let (Some(tab), Some(shown)) = (self.tabs.get(id), self.shown_in_core(*id)) else {
+                continue;
+            };
+            // Rows match the core's only while egui filters nothing more out.
+            if !Arc::ptr_eq(&tab.listing, &shown.shared.listing)
+                || tab.visible_entries.len() != shown.shared.order.len()
+                || tab.view.row_pitch <= 0.0
+            {
+                continue;
+            }
+            let per_row = tab.view.columns.max(1);
+            let first =
+                (tab.view.scroll_y / tab.view.row_pitch).floor().max(0.0) as usize * per_row;
+            let count =
+                ((tab.view.viewport_height / tab.view.row_pitch).ceil() as usize + 1) * per_row;
+            let viewport = (
+                u32::try_from(first).unwrap_or(u32::MAX),
+                u32::try_from(count).unwrap_or(u32::MAX),
+            );
+            if self.viewports.get(id) != Some(&viewport) {
+                wanted.push((*id, viewport));
+            }
+        }
+        for (id, (first_row, rows)) in wanted {
+            self.viewports.insert(id, (first_row, rows));
+            self.send(Event::ViewportChanged {
+                tab: id.number(),
+                first_row,
+                rows,
+            });
+        }
+    }
+
+    /// Gives the core egui's search for tab `id`. Returns whether it changed,
+    /// so the core's new results follow.
+    pub fn set_core_search(&mut self, id: TabId, search: Option<crate::app::Search>) -> bool {
+        // An empty search shows the folder as no search does.
+        let search = search.filter(|search| search.has_query() || search.depth > 1);
+        if self.core_searches.get(&id).unwrap_or(&None) == &search {
+            return false;
+        }
+        self.core_searches.insert(id, search.clone());
+        self.send(Event::SetSearch {
+            tab: id.number(),
+            search: dirfleet_core::app::SharedSearch(search),
+        });
+        true
+    }
+
+    /// Has the core sort and filter tab `id` as egui's settings for its
+    /// folder say. Returns whether anything changed, so a new order follows.
+    pub fn set_core_view(
+        &mut self,
+        id: TabId,
+        settings: &crate::app::directory_view_settings::DirectoryViewSettings,
+        show_hidden: bool,
+    ) -> bool {
+        let Some(view) = self.shown_in_core(id).map(|tab| tab.view) else {
+            return false;
+        };
+        let tab = id.number();
+        let mut events = Vec::new();
+        if view.sort != settings.sorting {
+            // Sorting by another column keeps the direction.
+            events.push(Event::SortBy {
+                tab,
+                sort: settings.sorting,
+            });
+        }
+        if view.invert != settings.invert_sort || view.sort != settings.sorting {
+            events.push(Event::SetReverse {
+                tab,
+                reverse: settings.invert_sort,
+            });
+        }
+        if view.show_hidden != show_hidden {
+            events.push(Event::SetShowHidden {
+                tab,
+                show: show_hidden,
+            });
+        }
+        let changed = !events.is_empty();
+        for event in events {
+            self.send(event);
+        }
+        changed
     }
 
     /// Makes each window's mirror match the core where the core changed,
     /// and retires the tabs the core no longer has.
     fn sync(&mut self) {
-        let view = self.view();
+        self.note_core_paths();
+        self.note_core_cells();
+        let view = self.core.view();
         let mut old = std::mem::take(&mut self.windows);
         for window in &view.windows {
             let Some(id) = NonZeroU32::new(window.id).map(WindowId::new) else {
@@ -220,6 +730,12 @@ impl Workspace {
             .iter()
             .flat_map(|window| window.tabs.iter().filter_map(|t| tab_id(t.id)))
             .collect();
+        // Tabs the core made itself (a scan's results) are egui's too.
+        for &id in &kept {
+            self.tabs
+                .entry(id)
+                .or_insert_with(|| TabData::from_core(id));
+        }
         let gone: Vec<TabId> = self
             .tabs
             .keys()
@@ -228,6 +744,12 @@ impl Workspace {
             .collect();
         for id in gone {
             self.retire(id);
+            self.core_paths.remove(&id);
+            self.core_listings.remove(&id);
+            self.selections.remove(&id);
+            self.core_searches.remove(&id);
+            self.core_cells.remove(&id);
+            self.viewports.remove(&id);
         }
         self.set_current_window(self.current);
     }
@@ -591,6 +1113,11 @@ impl Workspace {
         let Some(active_tab) = self.get_current_index() else {
             return;
         };
+        let other_pane = self
+            .core
+            .view()
+            .window(self.current.number())
+            .is_some_and(|window| window.other_pane.is_some());
         let index = self.window_index(self.current).unwrap_or(0);
         let window = &mut self.windows[index];
         let tabs_len = window.tab_count();
@@ -607,6 +1134,9 @@ impl Workspace {
             cut: Arc::clone(&self.cut),
             tab_requests: TabRequests::default(),
             show_full_paths: false,
+            core_cells: &self.core_cells,
+            other_pane,
+            tags: &self.core.view().tags,
         };
         ui.spacing_mut().item_spacing = [0.0, 0.0].into();
         DockArea::new(&mut window.dock_state)
@@ -966,6 +1496,425 @@ mod tests {
         assert_eq!(restored.get_tab_ids().len(), 2);
         let current = restored.get_current_tab().expect("a current tab");
         assert_eq!(current.current_path, CurrentPath::One("src/data".into()));
+    }
+
+    #[test]
+    fn egui_follows_the_core_when_it_moves_a_tab() {
+        let _guard = lock();
+        let here = std::env::current_dir().expect("cwd");
+        let folder = here.join("src/app");
+        let mut workspace = Workspace::from_tabs(vec![tab(&folder.to_string_lossy())]);
+        let id = workspace.get_current_index().expect("a tab");
+        assert_eq!(
+            workspace.core_path(id),
+            Some(&CurrentPath::One(folder)),
+            "the core shows the folder egui adopted"
+        );
+        // egui going somewhere itself tells the core, and follows nothing.
+        let src = here.join("src");
+        workspace.get_tab_by_id(id).expect("tab").current_path = CurrentPath::One(src.clone());
+        workspace.navigated(id, &CurrentPath::One(src.clone()));
+        assert_eq!(workspace.core_path(id), Some(&CurrentPath::One(src)));
+        assert_eq!(workspace.take_follows(), Vec::new());
+        // The core going up by itself is followed.
+        workspace.send_to_core(Event::Up { tab: id.number() });
+        assert_eq!(workspace.take_follows(), vec![(id, CurrentPath::One(here))]);
+        drain();
+    }
+
+    /// Frames until the core has finished a listing of `id`.
+    fn listed(workspace: &mut Workspace, id: TabId) -> SharedListing {
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            workspace.begin_frame(&ctx);
+            if let Some((_, listing)) = workspace
+                .take_listings()
+                .into_iter()
+                .rfind(|(tab, _)| *tab == id)
+            {
+                return listing.shared;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the core listed nothing"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn names(shared: &SharedListing) -> Vec<&str> {
+        shared
+            .order
+            .iter()
+            .map(|&index| shared.listing.name(index as usize))
+            .collect()
+    }
+
+    /// The order egui's own reader gave the same listing.
+    fn egui_order(
+        shared: &SharedListing,
+        settings: &crate::app::directory_view_settings::DirectoryViewSettings,
+        show_hidden: bool,
+    ) -> Vec<u32> {
+        let order = crate::app::dir_handling::sort_order(&shared.listing, settings);
+        crate::app::dir_handling::filter_visible(&shared.listing, &order, show_hidden, None)
+    }
+
+    #[test]
+    fn the_core_lists_a_shown_tab_and_sorts_it_as_egui_says() {
+        let _guard = lock();
+        let folder =
+            std::env::temp_dir().join(format!("dirfleet_core_lists_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("sub")).expect("creates");
+        for name in ["b.txt", "a.txt", ".hidden"] {
+            std::fs::write(folder.join(name), name).expect("writes");
+        }
+        let mut workspace = Workspace::from_tabs(vec![tab(&folder.to_string_lossy())]);
+        let id = workspace.get_current_index().expect("a tab");
+        let shared = listed(&mut workspace, id);
+        assert_eq!(names(&shared), ["sub", "a.txt", "b.txt"]);
+        let defaults = crate::app::directory_view_settings::DirectoryViewSettings::default();
+        assert_eq!(*shared.order, *egui_order(&shared, &defaults, false));
+
+        let reversed = crate::app::directory_view_settings::DirectoryViewSettings {
+            invert_sort: true,
+            ..Default::default()
+        };
+        assert!(workspace.set_core_view(id, &reversed, true));
+        let shared = listed(&mut workspace, id);
+        assert_eq!(names(&shared).len(), 4, "hidden items show");
+        assert_eq!(
+            *shared.order,
+            *egui_order(&shared, &reversed, true),
+            "the core sorts as egui's reader did"
+        );
+        assert!(
+            !workspace.set_core_view(id, &reversed, true),
+            "nothing to change"
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+        drain();
+    }
+
+    #[test]
+    fn selections_go_both_ways_between_egui_and_the_core() {
+        let _guard = lock();
+        let folder =
+            std::env::temp_dir().join(format!("dirfleet_core_selects_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).expect("creates");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(folder.join(name), name).expect("writes");
+        }
+        let mut workspace = Workspace::from_tabs(vec![tab(&folder.to_string_lossy())]);
+        let id = workspace.get_current_index().expect("a tab");
+        let shared = listed(&mut workspace, id);
+        // As the app shows it, with a search leaving out "a.txt".
+        let visible: Vec<u32> = shared.order.iter().copied().skip(1).collect();
+        let data = workspace.get_tab_by_id(id).expect("tab");
+        data.set_listing(Arc::clone(&shared.listing), shared.order.to_vec(), visible);
+        workspace.sync_selections();
+
+        // egui selects "c.txt", second of what it shows, third in the core.
+        workspace
+            .get_tab_by_id(id)
+            .expect("tab")
+            .selection
+            .set_rows([1]);
+        workspace.sync_selections();
+        let core = workspace.shown_in_core(id).expect("shown");
+        assert_eq!(core.selected_count, 1);
+        assert_eq!(
+            core.selection,
+            [dirfleet_core::app::RowRange { start: 2, end: 3 }]
+        );
+
+        // The core selects everything; egui takes what it shows of that.
+        workspace.send_to_core(Event::SelectAll { tab: id.number() });
+        workspace.sync_selections();
+        let rows: Vec<usize> = workspace
+            .get_tab_by_id(id)
+            .expect("tab")
+            .selection
+            .rows()
+            .collect();
+        assert_eq!(rows, [0, 1]);
+        workspace.sync_selections();
+        assert_eq!(
+            workspace.shown_in_core(id).expect("shown").selected_count,
+            3,
+            "taking the core's selection sends nothing back"
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+        drain();
+    }
+
+    #[test]
+    fn egui_s_search_is_walked_and_searched_by_content_in_the_core() {
+        use crate::app::{Search, SearchTermType};
+        use dirfleet_core::search::Chip;
+        let _guard = lock();
+        let folder =
+            std::env::temp_dir().join(format!("dirfleet_core_searches_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("sub/deeper")).expect("creates");
+        std::fs::write(folder.join("sub/deeper/needle.txt"), "hello").expect("writes");
+        std::fs::write(folder.join("hay.txt"), "hello there").expect("writes");
+        std::fs::write(folder.join("straw.txt"), "nothing").expect("writes");
+        let mut workspace = Workspace::from_tabs(vec![tab(&folder.to_string_lossy())]);
+        let id = workspace.get_current_index().expect("a tab");
+        listed(&mut workspace, id);
+
+        // Through subfolders, by name.
+        assert!(workspace.set_core_search(
+            id,
+            Some(Search {
+                value: "needle".into(),
+                depth: 3,
+                ..Search::default()
+            })
+        ));
+        let mut found = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !found.iter().any(|name: &String| name == "needle.txt") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the walk found nothing"
+            );
+            found = names(&listed(&mut workspace, id))
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        }
+
+        // In the folder, by what the files say.
+        assert!(workspace.set_core_search(
+            id,
+            Some(Search {
+                chips: vec![Chip::Content {
+                    pattern: "hello".into(),
+                    kind: SearchTermType::Plain,
+                }],
+                ..Search::default()
+            })
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let shared = listed(&mut workspace, id);
+            if names(&shared) == ["hay.txt"] {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "content search found {:?}",
+                names(&shared)
+            );
+        }
+        assert!(
+            !workspace.set_core_search(
+                id,
+                Some(Search {
+                    chips: vec![Chip::Content {
+                        pattern: "hello".into(),
+                        kind: SearchTermType::Plain,
+                    }],
+                    ..Search::default()
+                })
+            ),
+            "the same search again changes nothing"
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+        drain();
+    }
+
+    #[test]
+    fn the_core_fills_match_and_dimensions_for_the_rows_in_view() {
+        use crate::app::{Search, SearchTermType};
+        use dirfleet_core::search::Chip;
+        let _guard = lock();
+        let folder =
+            std::env::temp_dir().join(format!("dirfleet_core_cells_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).expect("creates");
+        std::fs::write(folder.join("hay.txt"), "first\nhello there").expect("writes");
+        image::RgbImage::new(3, 2)
+            .save(folder.join("dot.png"))
+            .expect("writes a picture");
+        let mut workspace = Workspace::from_tabs(vec![tab(&folder.to_string_lossy())]);
+        let id = workspace.get_current_index().expect("a tab");
+        let show = |workspace: &mut Workspace, shared: &SharedListing| {
+            let data = workspace.get_tab_by_id(id).expect("tab");
+            data.set_listing(
+                Arc::clone(&shared.listing),
+                shared.order.to_vec(),
+                shared.order.to_vec(),
+            );
+            data.view.row_pitch = 20.0;
+            data.view.viewport_height = 200.0;
+        };
+        let shared = listed(&mut workspace, id);
+        show(&mut workspace, &shared);
+        let entry_of = |shared: &SharedListing, name: &str| {
+            (0..shared.listing.len())
+                .find(|&index| shared.listing.name(index) == name)
+                .and_then(|index| u32::try_from(index).ok())
+                .expect("listed")
+        };
+        let ctx = egui::Context::default();
+        let wait = |workspace: &mut Workspace, what: &str, done: &dyn Fn(&Workspace) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !done(workspace) {
+                assert!(std::time::Instant::now() < deadline, "never {what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                workspace.begin_frame(&ctx);
+            }
+        };
+
+        // Dimensions, once the column is shown.
+        let mut columns = ListColumns::default();
+        columns.toggle(Column::Dimensions);
+        workspace.sync_core_rows(&columns, false);
+        let dot = entry_of(&shared, "dot.png");
+        wait(&mut workspace, "measured", &|workspace| {
+            workspace
+                .core_cells
+                .get(&id)
+                .and_then(|cells| cells.rows.get(&dot))
+                .is_some_and(|row| !row.dimensions.is_empty())
+        });
+        assert_eq!(workspace.core_cells[&id].rows[&dot].dimensions, "3 × 2");
+
+        // The matching line, when the contents are searched.
+        workspace.set_core_search(
+            id,
+            Some(Search {
+                chips: vec![Chip::Content {
+                    pattern: "hello".into(),
+                    kind: SearchTermType::Plain,
+                }],
+                ..Search::default()
+            }),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let shared = loop {
+            let shared = listed(&mut workspace, id);
+            if names(&shared) == ["hay.txt"] {
+                break shared;
+            }
+            assert!(std::time::Instant::now() < deadline, "nothing matched");
+        };
+        show(&mut workspace, &shared);
+        workspace.sync_core_rows(&columns, false);
+        let hay = entry_of(&shared, "hay.txt");
+        wait(&mut workspace, "matched", &|workspace| {
+            workspace.core_cells.get(&id).is_some_and(|cells| {
+                cells.show_match
+                    && cells
+                        .rows
+                        .get(&hay)
+                        .is_some_and(|row| !row.matched.is_empty())
+            })
+        });
+        assert!(
+            workspace.core_cells[&id].rows[&hay]
+                .matched
+                .contains("hello there")
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+        drain();
+    }
+
+    #[test]
+    fn what_gitignore_leaves_out_is_left_out_of_a_search_when_asked() {
+        use crate::app::Search;
+        let _guard = lock();
+        let folder = std::env::temp_dir()
+            .canonicalize()
+            .expect("temp dir")
+            .join(format!("dirfleet_core_gitignore_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("sub")).expect("creates");
+        std::fs::create_dir_all(folder.join(".git")).expect("creates");
+        std::fs::write(folder.join(".gitignore"), "*.log\n").expect("writes");
+        for name in ["sub/keep.txt", "sub/noise.log"] {
+            std::fs::write(folder.join(name), name).expect("writes");
+        }
+        let mut workspace = Workspace::from_tabs(vec![tab(&folder.to_string_lossy())]);
+        let id = workspace.get_current_index().expect("a tab");
+        listed(&mut workspace, id);
+        let search = |skip_ignored| Search {
+            value: "e".into(),
+            depth: 3,
+            skip_ignored,
+            ..Search::default()
+        };
+        let found = |workspace: &mut Workspace, wanted: &[&str]| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                let shared = listed(workspace, id);
+                let mut names = names(&shared);
+                names.sort_unstable();
+                if names == wanted {
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline, "found {names:?}");
+            }
+        };
+        workspace.set_core_search(id, Some(search(false)));
+        found(&mut workspace, &["keep.txt", "noise.log"]);
+        workspace.set_core_search(id, Some(search(true)));
+        found(&mut workspace, &["keep.txt"]);
+        let _ = std::fs::remove_dir_all(&folder);
+        drain();
+    }
+
+    #[test]
+    fn folders_in_view_get_the_size_the_core_adds_up() {
+        let _guard = lock();
+        let folder = std::env::temp_dir()
+            .canonicalize()
+            .expect("temp dir")
+            .join(format!("dirfleet_core_sizes_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("sub")).expect("creates");
+        std::fs::write(folder.join("sub/data.bin"), vec![7_u8; 4096]).expect("writes");
+        let mut workspace = Workspace::from_tabs(vec![tab(&folder.to_string_lossy())]);
+        let id = workspace.get_current_index().expect("a tab");
+        let settings = dirfleet_core::app::Settings {
+            folder_sizes: true,
+            ..workspace.core_view().settings.clone()
+        };
+        workspace.send_to_core(Event::ChangeSettings { settings });
+        let shared = listed(&mut workspace, id);
+        let data = workspace.get_tab_by_id(id).expect("tab");
+        data.set_listing(
+            Arc::clone(&shared.listing),
+            shared.order.to_vec(),
+            shared.order.to_vec(),
+        );
+        data.view.row_pitch = 20.0;
+        data.view.viewport_height = 200.0;
+        workspace.sync_core_rows(&ListColumns::default(), true);
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            workspace.begin_frame(&ctx);
+            let size = workspace
+                .core_cells
+                .get(&id)
+                .and_then(|cells| cells.rows.get(&0))
+                .map(|row| row.size.clone())
+                .unwrap_or_default();
+            if size.contains("KB") || size.contains("kB") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "no size: {size:?}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+        drain();
     }
 
     #[test]

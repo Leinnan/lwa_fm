@@ -20,6 +20,10 @@
 #               `na_windows` saying why. That shell has no UI tests yet, so
 #               "done" asks for no test; `windows_test` names the unit tests
 #               of its pure parts
+# egui:         for a feature the egui app never had (no `egui_ref`): "open"
+#               (the default reading), "done" — the egui app draws it from the
+#               core's view model (needs egui_on_core and an egui_test); or
+#               "na" with `na_egui` saying why
 # *_test:       test function names; each must exist
 
 # 1. Listing
@@ -813,6 +817,7 @@ id = "nav.open_folder_dialog"
 area = 4
 summary = "File ▸ Open Folder… picks a folder with the system panel (Mac addition)"
 status = "done"
+egui = "open"
 events = ["OpenFolder"]
 core_test = ["opening_a_folder_asks_the_shell_and_shows_the_answer", "a_cancelled_pick_changes_nothing"]
 swift_test = ["testOpenFolderShowsThePickedFolder", "testCancelledPickChangesNothing"]
@@ -1413,10 +1418,12 @@ area = 9
 summary = "Batch rename: find & replace or {name}{n}{ext} pattern, live preview"
 egui_ref = "src/app/file_ops.rs:132"
 status = "done"
+egui_on_core = true
 windows = "done"
 windows_test = ["one_item_is_renamed_in_place_and_several_together"]
 events = ["StartBatchRename", "SetBatchRename", "ApplyBatchRename", "CancelBatchRename"]
-core_test = ["renaming_several_items_previews_names_and_flags_clashes"]
+core_test = ["renaming_several_items_previews_names_and_flags_clashes", "a_rust_shell_starts_batch_rename_of_the_items_it_names"]
+egui_test = ["batch_rename_is_the_core_s_and_renames_on_disk", "keyboard_selects_and_renames_without_hovering_the_list"]
 swift_test = ["testFileOperationsRenameManyMoveToDeleteAndListActivity"]
 notes = "Rename with several selected opens it; clashes are checked against the listing; one undoable RenameMany. Sheet opened by hand. Since the rows fileops.batch_rename_* the two modes are one line of steps and BatchFields has other fields (template for pattern, no mode): the Mac sheet and its test are to follow"
 
@@ -1496,8 +1503,10 @@ egui_ref = "src/app/file_ops.rs:930"
 status = "open"
 windows = "done"
 events = ["CancelOperation"]
-core_test = ["a_new_folder_is_made_selected_and_renamed_once_listed", "trash_delete_and_duplicate_act_on_the_selection_but_not_in_the_trash"]
-notes = "Core and a progress bar with Stop beside the path are in; no Swift test watches a long copy"
+egui_on_core = true
+core_test = ["a_new_folder_is_made_selected_and_renamed_once_listed", "trash_delete_and_duplicate_act_on_the_selection_but_not_in_the_trash", "a_rust_shells_own_operation_is_queued_and_its_outcome_shared"]
+egui_test = ["file_operations_run_in_the_core_s_queue_and_undo_through_it"]
+notes = "Core and a progress bar with Stop beside the path are in; no Swift test watches a long copy. egui: its operations run in the core's queue (RunOperation); progress and Cancel come from the core's view"
 
 [[feature]]
 id = "fileops.activity"
@@ -1525,41 +1534,53 @@ id = "fileops.queue"
 area = 9
 summary = "Copies, moves and deletions take turns on each drive; one that waits can be started now or dropped"
 status = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_status_bar_offers_what_the_core_s_queue_allows"]
 windows = "done"
 events = ["StartOperationNow"]
 core_test = ["copies_on_one_drive_take_turns_and_those_on_another_start_at_once", "a_waiting_operation_can_be_started_now_or_dropped"]
 windows_test = ["an_operation_s_button_follows_its_state"]
-notes = "Not in the egui app. Renames, new folders and undo never wait. Windows: a waiting line says so and has Start now beside Stop. Mac: a waiting line says so, with Start Now beside Stop; no Swift test holds a copy (APFS clones finish at once)"
+notes = "Not in the egui app before the core. egui: the status bar says Waiting, with Start now beside Cancel. Renames, new folders and undo never wait. Windows: a waiting line says so and has Start now beside Stop. Mac: a waiting line says so, with Start Now beside Stop; no Swift test holds a copy (APFS clones finish at once)"
 
 [[feature]]
 id = "fileops.pause_resume"
 area = 9
 summary = "Pause and resume a copy, move or deletion; a paused one lets the next go"
 status = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_status_bar_offers_what_the_core_s_queue_allows"]
 windows = "done"
 events = ["PauseOperation", "ResumeOperation", "PauseAllOperations", "ResumeAllOperations"]
 core_test = ["a_paused_operation_lets_the_next_go_and_resumes"]
 windows_test = ["an_operation_s_button_follows_its_state"]
-notes = "Not in the egui app. Windows: Pause or Resume beside each line's Stop; nothing there pauses or resumes all at once yet. Mac: Pause or Resume beside each line's Stop, and Pause All / Resume All in Activity; no Swift test holds a copy"
+notes = "Not in the egui app before the core. egui: Pause or Resume beside each status bar line's Cancel; nothing pauses all at once. Windows: Pause or Resume beside each line's Stop; nothing there pauses or resumes all at once yet. Mac: Pause or Resume beside each line's Stop, and Pause All / Resume All in Activity; no Swift test holds a copy"
 
 [[feature]]
 id = "fileops.progress_detail"
 area = 9
 summary = "A copy says how much is written and how fast"
 status = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_status_bar_offers_what_the_core_s_queue_allows"]
 windows = "done"
 core_test = ["a_copy_says_how_much_is_done_and_how_fast"]
 windows_test = ["an_operation_s_line_names_its_item_and_how_it_stands"]
-notes = "Not in the egui app. Mac: the detail under each progress bar; no Swift test watches a long copy"
+notes = "Not in the egui app before the core. egui: the status bar line shows OperationView.detail. Mac: the detail under each progress bar; no Swift test watches a long copy"
 
 [[feature]]
 id = "fileops.verify"
 area = 9
 summary = "Copies are read back and compared with their originals when the setting says so; one that differs is removed and reported"
 status = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["queue_and_verify_settings_reach_the_core"]
 windows = "done"
 core_test = ["copies_are_checked_when_the_setting_says_so"]
-notes = "Not in the egui app. An APFS clone is not read back, so an operation made of clones is not called verified. Windows: Settings > Files. Mac: Settings > General > Files; no Swift test reads a copy back"
+notes = "Not in the egui app before the core. egui: Settings > Files & folders > Check copied files. An APFS clone is not read back, so an operation made of clones is not called verified. Windows: Settings > Files. Mac: Settings > General > Files; no Swift test reads a copy back"
 
 
 # 10. Trash
@@ -2025,34 +2046,43 @@ id = "inspector.checksums"
 area = 15
 summary = "A file's CRC32, MD5, SHA-1, SHA-256 or BLAKE3, worked out on request with progress and Stop, and copied as text"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_inspector_shows_the_core_s_checksums_of_the_selected_file", "the_checksums_section_asks_the_core_for_what_is_clicked"]
 windows = "done"
 events = ["ComputeChecksum", "CancelChecksum", "CopyChecksum"]
 core_test = ["a_file_s_checksum_is_worked_out_on_request_and_copied", "reading_a_file_for_its_checksums_can_be_stopped_and_can_fail", "checksums_of_an_earlier_version_of_a_file_are_not_shown"]
 swift_test = ["testTheInspectorWorksOutChecksumsAndComparesThem"]
-notes = "Not in the egui app. Windows: a Checksums block under the inspector's facts. Mac: nothing drawn yet"
+notes = "Not in the egui app before the core. egui: a Checksums block under the inspector's Information, for a file the core's tab shows (one folder). Windows: a Checksums block under the inspector's facts"
 
 [[feature]]
 id = "inspector.checksums.verify"
 area = 15
 summary = "Compare a file with a pasted checksum: its length says which kind, and the verdict says match or not"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_checksums_section_asks_the_core_for_what_is_clicked"]
 windows = "done"
 events = ["VerifyChecksum"]
 core_test = ["a_pasted_checksum_is_compared_with_the_file_s"]
 swift_test = ["testTheInspectorWorksOutChecksumsAndComparesThem"]
 windows_test = ["a_checksum_s_verdict_is_marked_as_a_match_or_not"]
-notes = "Not in the egui app. Windows: the box keeps its text when another file is selected. Mac: nothing drawn yet"
+notes = "Not in the egui app before the core. egui: a Compare with box in the Checksums block. Windows: the box keeps its text when another file is selected"
 
 [[feature]]
 id = "inspector.checksums.sidecar"
 area = 15
 summary = "Compare a file with the checksum a checksum file beside it holds (name.sha256, SHA256SUMS, .sfv and the like)"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_checksums_section_asks_the_core_for_what_is_clicked"]
 windows = "done"
 events = ["VerifySidecar"]
 core_test = ["a_checksum_file_beside_a_file_is_offered_and_compared_with"]
 swift_test = ["testTheInspectorWorksOutChecksumsAndComparesThem"]
-notes = "Not in the egui app. Checking every file a checksum list names at once is not built. Mac: nothing drawn yet"
+notes = "Not in the egui app before the core. egui: a Compare with <file> button for each checksum file. Checking every file a checksum list names at once is not built"
 
 
 # 16. Previews & thumbnails
@@ -2460,9 +2490,11 @@ area = 19
 summary = "Default keyboard shortcuts for every command"
 egui_ref = "src/app/keymap.rs:13"
 status = "done"
+egui_on_core = true
+egui_test = ["the_core_s_shortcuts_are_the_ones_egui_always_had", "a_shortcut_the_user_gave_in_the_core_replaces_the_command_s_own"]
 windows = "done"
 windows_test = ["every_shortcut_the_core_lists_can_be_bound", "a_chord_finds_its_command"]
-core_test = ["the_palette_matches_commands_favorites_and_saved_searches"]
+core_test = ["the_palette_matches_commands_favorites_and_saved_searches", "a_shell_can_take_the_other_systems_shortcuts_on_a_mac_too"]
 swift_test = ["testThePaletteFindsAFavoriteAndRunsIt"]
 notes = "Every command has its platform shortcut in dirfleet_core::app::palette; the Mac menus use the same keys"
 
@@ -2482,6 +2514,8 @@ id = "commands.menu_bar"
 area = 19
 summary = "Commands in the macOS menu bar (Mac addition)"
 status = "done"
+egui = "na"
+na_egui = "The macOS menu bar is the native app's; egui draws its window and menus itself (the toolbar's More menu, item and background menus, the palette), as the Windows shell does without one"
 windows = "na"
 na_windows = "no menu bar: the More menu, context menus and the palette hold the commands"
 core_test = ["the_palette_matches_commands_favorites_and_saved_searches"]
@@ -2652,20 +2686,26 @@ id = "settings.browse_archives"
 area = 20
 summary = "Whether archives open as folders or in their app"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["queue_and_verify_settings_reach_the_core", "archives_are_made_browsed_extracted_and_kept_as_they_are"]
 windows = "done"
 core_test = ["archives_open_in_their_app_when_the_setting_says_so"]
 swift_test = ["testTheFilesSettingsComeBackOnTheNextStart"]
-notes = "Not in the egui app. Windows: Settings > Files. Mac: no control yet"
+notes = "Not in the egui app before the core. egui: Settings > Files & folders > Archives and folders. Windows: Settings > Files"
 
 [[feature]]
 id = "settings.queue_mode"
 area = 20
 summary = "How many copies, moves and deletions run at a time: one per drive, one in all, or all at once"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["queue_and_verify_settings_reach_the_core"]
 windows = "done"
 core_test = ["the_queue_setting_says_how_many_copies_run"]
 swift_test = ["testTheFilesSettingsComeBackOnTheNextStart"]
-notes = "Not in the egui app. Windows: Settings > Files. Mac: no control yet"
+notes = "Not in the egui app before the core. egui: Settings > Files & folders > File operations. Windows: Settings > Files"
 
 
 # 21. Toasts
@@ -2839,17 +2879,21 @@ id = "archive.browse"
 area = 24
 summary = "An archive (zip, 7z, rar, tar and its compressed forms, cab, cpio) opens as a folder; its crumb leads to its top and Up leaves it"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["archives_are_made_browsed_extracted_and_kept_as_they_are"]
 windows = "done"
 core_test = ["an_archive_opens_as_a_folder_and_up_leaves_it"]
 swift_test = ["testArchivesOpenAsFoldersAreExtractedMadeAndAskForTheirPassword"]
 windows_test = ["inside_an_archive_entries_only_open_and_nothing_is_made"]
-notes = "Not in the egui app. Read by crates/dirfleet_archive, a copy of uunpack's core; an archive inside an archive opens too. A password-protected list says so and stops there: there is no password prompt yet. Mac: nothing drawn yet"
+notes = "Not in the egui app before the core. egui: opening an archive (double click, Enter) goes to the core (OpenSelection) and the tab follows inside, its path written as the core writes it; the path bar shows that text split at slashes, not the core's crumbs, yet. Read by crates/dirfleet_archive, a copy of uunpack's core; an archive inside an archive opens too. A password-protected list says so and stops there: there is no password prompt yet"
 
 [[feature]]
 id = "archive.open_member"
 area = 24
 summary = "A file inside an archive is opened from a copy brought out of it"
 status = "open"
+egui = "open"
 windows = "done"
 core_test = ["a_file_inside_an_archive_is_brought_out_to_be_opened"]
 notes = "Not in the egui app. Copies go under the system's temporary folder and are not cleared by the app. Quick Look, the inspector and thumbnails show nothing for such a file yet. Mac: opening a file inside an archive opens its copy; no Swift test, since it launches an app"
@@ -2859,45 +2903,55 @@ id = "archive.readonly_gating"
 area = 24
 summary = "Inside an archive nothing is made, renamed, removed or pasted, and no path is handed to other programs"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["nothing_inside_an_archive_is_offered_for_changing", "archives_are_made_browsed_extracted_and_kept_as_they_are"]
 windows = "done"
 core_test = ["nothing_is_changed_or_handed_to_other_programs_inside_an_archive"]
 swift_test = ["testArchivesOpenAsFoldersAreExtractedMadeAndAskForTheirPassword"]
 windows_test = ["inside_an_archive_entries_only_open_and_nothing_is_made"]
-notes = "Not in the egui app. Windows: entries there can't be dragged out, and their menu only opens them"
+notes = "Not in the egui app before the core. egui: the core refuses changes and egui shows its reason as a toast; menus don't grey the changes out yet. Windows: entries there can't be dragged out, and their menu only opens them"
 
 [[feature]]
 id = "archive.extract"
 area = 24
 summary = "Extract Here and Extract To: selected archives whole, or inside an archive the selection or the folder shown, with progress, Stop and undo"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["archives_are_made_browsed_extracted_and_kept_as_they_are"]
 windows = "done"
 events = ["ExtractHere", "ExtractTo"]
 core_test = ["selected_archives_are_extracted_beside_them_or_where_asked", "inside_an_archive_the_selection_or_the_folder_shown_is_extracted"]
 swift_test = ["testArchivesOpenAsFoldersAreExtractedMadeAndAskForTheirPassword"]
 windows_test = ["inside_an_archive_entries_only_open_and_nothing_is_made"]
-notes = "Not in the egui app. A whole archive with several items at its top goes into a folder named after it; existing names are kept and the new ones numbered. An extraction waits its turn like a copy but can't be paused. Windows: in the selection's menu and, inside an archive, the folder's. Mac: nothing drawn yet"
+notes = "Not in the egui app before the core. egui: Extract here in the item menu's More; no Extract to yet. A whole archive with several items at its top goes into a folder named after it; existing names are kept and the new ones numbered. An extraction waits its turn like a copy but can't be paused. Windows: in the selection's menu and, inside an archive, the folder's"
 
 [[feature]]
 id = "archive.password"
 area = 24
 summary = "An archive that needs a password asks for it when listed, when a file in it is opened and when it is extracted, then goes on"
 status = "done"
+egui = "open"
 windows = "done"
 events = ["SubmitArchivePassword", "CancelArchivePassword"]
 core_test = ["an_archive_that_lists_nothing_without_its_password_asks_for_it", "opening_or_extracting_what_is_locked_asks_for_the_password_and_goes_on"]
 swift_test = ["testArchivesOpenAsFoldersAreExtractedMadeAndAskForTheirPassword"]
-notes = "Not in the egui app. The password is kept while the app runs and nowhere else, and never shows in a log. Windows: a dialog with a password box. Mac: nothing drawn yet"
+notes = "Not in the egui app. The password is kept while the app runs and nowhere else, and never shows in a log. Windows: a dialog with a password box"
 
 [[feature]]
 id = "archive.create"
 area = 24
 summary = "Compress: the selection becomes a zip, 7z or compressed tar beside it, named in a dialog, with progress, pause, Stop and undo"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["archives_are_made_browsed_extracted_and_kept_as_they_are"]
 windows = "done"
 events = ["StartCompress", "SetCompress", "ApplyCompress", "CancelCompress"]
 core_test = ["the_selection_is_compressed_into_an_archive_named_in_a_dialog"]
 swift_test = ["testArchivesOpenAsFoldersAreExtractedMadeAndAskForTheirPassword"]
-notes = "Not in the egui app. One item gives the archive its name, several the folder's; a name already there is refused in the dialog. Links are left out. A zip keeps times in UTC, as zips have no time zone. Windows: Compress… in the selection's menu. Mac: nothing drawn yet"
+notes = "Not in the egui app before the core. egui: Compress… in the item menu's More and the core's dialog. One item gives the archive its name, several the folder's; a name already there is refused in the dialog. Links are left out. A zip keeps times in UTC, as zips have no time zone. Windows: Compress… in the selection's menu"
 
 
 # 25. Remote locations
@@ -2907,16 +2961,20 @@ id = "remote.connect"
 area = 25
 summary = "Connect to a server over SFTP, FTP, WebDAV or S3 from a dialog; the tab goes to its top"
 status = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["a_server_is_connected_to_from_the_core_s_dialog_and_kept_in_the_sidebar"]
 windows = "done"
 events = ["OpenConnect", "SetConnect", "SubmitConnect", "CancelConnect"]
 core_test = ["a_server_is_connected_to_from_a_dialog_saved_and_shown_in_the_tab"]
-notes = "Not in the egui app. SFTP logs in with a password or a key file (the password then unlocks the key); no agent yet. Windows: Connect to Server… in the More menu. Mac: Go > Connect to Server… (⌘K) and the More menu; no Swift test, since it needs a server"
+notes = "Not in the egui app before the core. egui: Connect to server… (and Edit this server… on one) in the toolbar's More menu and the core's dialog; the server's key is asked about in a dialog of its own (no egui test). SFTP logs in with a password or a key file (the password then unlocks the key); no agent yet. Windows: Connect to Server… in the More menu. Mac: Go > Connect to Server… (⌘K) and the More menu; no Swift test, since it needs a server"
 
 [[feature]]
 id = "remote.host_key"
 area = 25
 summary = "An SFTP server's key is shown before it is trusted, and asked about again if it changes"
 status = "open"
+egui = "open"
 windows = "done"
 events = ["AcceptHostKey"]
 core_test = ["a_server_is_connected_to_from_a_dialog_saved_and_shown_in_the_tab"]
@@ -2927,16 +2985,18 @@ id = "remote.saved_connections"
 area = 25
 summary = "Connections are saved without their passwords and stand among the drives; one can be left, edited or removed"
 status = "open"
+egui = "open"
 windows = "done"
 events = ["RemoveConnection", "DisconnectServer"]
 core_test = ["a_server_is_connected_to_from_a_dialog_saved_and_shown_in_the_tab", "a_tab_whose_server_is_not_connected_connects_with_the_kept_password"]
-notes = "Not in the egui app. Windows: a server's sidebar row has Disconnect where a drive has Eject; Edit This Server… in the More menu while a tab is on it, with Remove in that dialog. Mac: servers stand among the drives with Disconnect; Edit This Server… in the Go and More menus; no Swift test"
+notes = "Not in the egui app. egui (drawn, not yet tested): the sidebar's Servers, with Disconnect and Edit server… in a server's menu; no egui test of Disconnect. Windows: a server's sidebar row has Disconnect where a drive has Eject; Edit This Server… in the More menu while a tab is on it, with Remove in that dialog. Mac: servers stand among the drives with Disconnect; Edit This Server… in the Go and More menus; no Swift test"
 
 [[feature]]
 id = "remote.credentials"
 area = 25
 summary = "A server's password is kept in the system's keychain when asked to, and used when a tab needs the server again"
 status = "open"
+egui = "open"
 windows = "done"
 core_test = ["a_tab_whose_server_is_not_connected_connects_with_the_kept_password"]
 notes = "Not in the egui app. Windows Credential Manager through the keyring crate; nothing has stored or read a real password in a test. Mac: \"Remember in the keychain\" in the dialog; keyring 4 registers the macOS Keychain itself. Nothing has stored a real password in a test"
@@ -2946,15 +3006,17 @@ id = "remote.browse"
 area = 25
 summary = "A server's folders list like any folder's, and a file there opens from a copy brought over"
 status = "open"
+egui = "open"
 windows = "done"
 core_test = ["a_tab_whose_server_is_not_connected_connects_with_the_kept_password"]
-notes = "Not in the egui app. A server's tab does not refresh by itself, only after something the app did there. Mac: no Swift test, since it needs a server"
+notes = "Not in the egui app. egui (drawn, not yet tested): the tab follows onto a server as into an archive, but no test reaches a real server. A server's tab does not refresh by itself, only after something the app did there. Mac: no Swift test, since it needs a server"
 
 [[feature]]
 id = "remote.transfer"
 area = 25
 summary = "Files and folders are copied and moved to, from and between servers, queued, paused, stopped and checked like any copy"
 status = "open"
+egui = "open"
 windows = "done"
 core_test = ["what_is_copied_on_a_server_is_kept_and_pasted_unless_the_clipboard_took_something_newer"]
 windows_test = ["on_a_server_entries_are_renamed_removed_copied_and_moved_but_handed_to_no_program"]
@@ -2965,6 +3027,7 @@ id = "remote.changes"
 area = 25
 summary = "On a server items are renamed, duplicated, deleted for good and new folders and files made; there is no Recycle Bin"
 status = "open"
+egui = "open"
 windows = "done"
 core_test = ["a_server_s_items_are_made_renamed_copied_beside_and_removed_there"]
 windows_test = ["on_a_server_entries_are_renamed_removed_copied_and_moved_but_handed_to_no_program"]
@@ -2975,6 +3038,7 @@ id = "remote.clipboard"
 area = 25
 summary = "Copy and cut on a server are kept in the app and pasted anywhere, until the system's clipboard takes something newer"
 status = "open"
+egui = "open"
 windows = "done"
 core_test = ["what_is_copied_on_a_server_is_kept_and_pasted_unless_the_clipboard_took_something_newer"]
 notes = "Not in the egui app. The system's clipboard takes only files of this machine, so other programs can't paste a server's items. Mac: no Swift test, since it needs a server"
@@ -2987,33 +3051,42 @@ id = "search.content"
 area = 6
 summary = "content:text and content:/expression/ find files by what they contain, once Enter commits the term"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["egui_s_search_is_walked_and_searched_by_content_in_the_core"]
 windows = "done"
 core_test = ["file_contents_are_searched_once_the_term_is_committed_and_rows_show_the_matching_line", "a_content_term_is_typed_shown_and_typed_again_the_same"]
 swift_test = ["testContentSearchReadsFilesShowsTheMatchAndSkipsIgnoredOnes"]
-notes = "Not in the egui app, which shows the chip but reads nothing. Folders on this machine only. Files over 64 MB and files that are not text are not read; UTF-16 with a byte order mark is. Every read of the folder reads the files again: nothing is kept between searches. Windows: a line under the box says to press Enter, then how many files were read"
+notes = "Not in the egui app before the core. egui: its search goes to the core (SetSearch) and the File contains chip has an editor; added by typing content:word, not from + Filter yet. Folders on this machine only. Files over 64 MB and files that are not text are not read; UTF-16 with a byte order mark is. Every read of the folder reads the files again: nothing is kept between searches. Windows: a line under the box says to press Enter, then how many files were read"
 
 [[feature]]
 id = "search.content.match_line"
 area = 6
 summary = "While file contents are searched, lists show a Match column: the first matching line with its number and the match in bold"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_core_fills_match_and_dimensions_for_the_rows_in_view"]
 windows = "done"
 core_test = ["file_contents_are_searched_once_the_term_is_committed_and_rows_show_the_matching_line"]
 swift_test = ["testContentSearchReadsFilesShowsTheMatchAndSkipsIgnoredOnes"]
 windows_test = ["results_from_several_folders_show_the_folder_after_the_name"]
-notes = "Not in the egui app. Lists only: grid tiles show no line. The column has a fixed width on Windows"
+notes = "Not in the egui app before the core. egui: the list shows a Match column while the core says show_match, from the core's rows in view (ViewportChanged). Lists only: grid tiles show no line. The column has a fixed width on Windows"
 
 [[feature]]
 id = "search.gitignore"
 area = 6
 summary = "A search through subfolders can leave out what .gitignore files ignore, and .git folders"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["what_gitignore_leaves_out_is_left_out_of_a_search_when_asked"]
 windows = "done"
 events = ["SetSearchIgnored"]
 core_test = ["file_contents_are_searched_once_the_term_is_committed_and_rows_show_the_matching_line"]
 swift_test = ["testContentSearchReadsFilesShowsTheMatchAndSkipsIgnoredOnes"]
 windows_test = ["switches_turn_what_is_on_off_and_back"]
-notes = "Not in the egui app. Holds for searches that read more than the folder itself, by name or by content. The .gitignore files from the folder up to the top of its repository count; .git/info/exclude and the user's global ignore file don't. Windows: Skip What Git Ignores in the search menu"
+notes = "Not in the egui app before the core. egui: a Skip .gitignore'd items box in the search depth menu. Holds for searches that read more than the folder itself, by name or by content. The .gitignore files from the folder up to the top of its repository count; .git/info/exclude and the user's global ignore file don't. Windows: Skip What Git Ignores in the search menu"
 
 
 # 1. Listing (continued): folder sizes and what media files say of themselves
@@ -3023,37 +3096,47 @@ id = "listing.folder_sizes"
 area = 1
 summary = "With the setting on, the Size column shows each folder's size, added up for the folders in view, two at a time"
 status = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["folders_in_view_get_the_size_the_core_adds_up", "queue_and_verify_settings_reach_the_core"]
 windows = "done"
 core_test = ["with_the_setting_on_folders_in_view_are_added_up_two_at_a_time_for_the_size_column", "folders_scrolled_out_of_view_are_no_longer_added_up", "a_size_asked_for_in_the_inspector_is_not_stopped_and_file_operations_make_sizes_stale"]
-notes = "Not in the egui app. Off by default (Settings.folder_sizes). Lists only, folders on this machine only; sorting by size still leaves folders as they were. A size is added up again when the folder itself changed, when a file operation touched it, and once it is a quarter of an hour old; the old size shows meanwhile. Folders that leave the view are stopped. Windows: Settings > Appearance., and the size is disk space there while a file's is its length. Mac: Settings > Appearance; no Swift test yet"
+notes = "Not in the egui app before the core. egui: Show folder sizes under Settings > Files & folders; the list's Size column shows the core's size for folders in view. Off by default (Settings.folder_sizes). Lists only, folders on this machine only; sorting by size still leaves folders as they were. A size is added up again when the folder itself changed, when a file operation touched it, and once it is a quarter of an hour old; the old size shows meanwhile. Folders that leave the view are stopped. Windows: Settings > Appearance. Mac: Settings > Appearance; no Swift test yet"
 
 [[feature]]
 id = "listing.columns.dimensions"
 area = 1
 summary = "A Dimensions column: a picture's or video's size in pixels, read for the files in view"
 status = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_core_fills_match_and_dimensions_for_the_rows_in_view"]
 windows = "done"
 core_test = ["the_dimensions_and_duration_columns_ask_about_the_media_in_view"]
-notes = "Not in the egui app, whose header menu leaves the column out. No sort. Pictures by their headers; videos through FFprobe, as stored (a turned phone video is not turned). Folders on this machine only. Mac: in the header menu like any optional column; no Swift test (videos need FFprobe)"
+notes = "Not in the egui app before the core. egui: offered in the header menu; the core shows the column (ToggleColumn) and fills it for the rows in view. No sort. Pictures by their headers; videos through FFprobe, as stored (a turned phone video is not turned). Folders on this machine only. Mac: in the header menu like any optional column; no Swift test (videos need FFprobe)"
 
 [[feature]]
 id = "listing.columns.duration"
 area = 1
 summary = "A Duration column: how long a video or a sound plays, read for the files in view"
 status = "open"
+egui = "open"
 windows = "done"
 core_test = ["the_dimensions_and_duration_columns_ask_about_the_media_in_view"]
-notes = "Not in the egui app, whose header menu leaves the column out. No sort. Needs FFmpeg's tools, which the app fetches; what could not be read is asked again once they arrive. GIFs show no duration. Mac: in the header menu like any optional column; no Swift test (needs FFprobe)"
+notes = "Not in the egui app before the core. egui: drawn the same way as Dimensions, but no egui test (it needs FFmpeg's tools). No sort. Needs FFmpeg's tools, which the app fetches; what could not be read is asked again once they arrive. GIFs show no duration. Mac: in the header menu like any optional column; no Swift test (needs FFprobe)"
 
 [[feature]]
 id = "inspector.media_info"
 area = 15
 summary = "The inspector shows a picture's or video's dimensions and a video's or sound's duration"
 status = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_inspector_shows_the_core_s_checksums_of_the_selected_file"]
 windows = "done"
 core_test = ["the_dimensions_and_duration_columns_ask_about_the_media_in_view", "the_inspector_alone_asks_about_its_media_item"]
 windows_test = ["a_media_file_s_pixels_and_playing_time_are_listed_once_known"]
-notes = "Not in the egui app. Read whether or not the columns are shown. Mac: Dimensions and Duration under Information; no Swift test (videos need FFprobe)"
+notes = "Not in the egui app before the core. egui: Dimensions and Duration in the inspector's Information, from the core's item. Read whether or not the columns are shown. Mac: Dimensions and Duration under Information; no Swift test (videos need FFprobe)"
 
 
 # 1. Listing (continued): groups
@@ -3063,31 +3146,40 @@ id = "listing.group"
 area = 1
 summary = "A folder's entries are put into groups by kind, age, size or first letter, each under a heading; kept with the folder's view"
 status = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_list_draws_the_core_s_groups_under_headings_and_rows_stay_clickable", "group_headings_take_lines_of_their_own_before_their_rows"]
 windows = "done"
 events = ["SetGroupBy"]
 core_test = ["a_folder_s_entries_are_put_into_groups_selected_by_group_and_ungrouped_again", "a_folder_s_grouping_is_kept_with_its_view", "kinds_come_by_name_after_the_folders_and_keep_the_order_inside", "ages_are_counted_from_now_or_else_from_the_newest_entry", "groups_run_the_way_the_same_sort_runs_with_folders_still_first", "names_go_by_their_first_letter_whatever_its_case", "what_would_make_too_many_groups_shares_the_last_one"]
 windows_test = ["in_the_list_each_group_s_heading_takes_a_line_of_its_own", "in_the_grid_a_heading_takes_the_first_cell_of_its_group", "the_folder_s_menu_offers_the_groupings_with_the_one_in_use_marked"]
-notes = "Not in the egui app. The core arranges the sorted order and sends the groups beside the rows (TabViewModel.groups); rows stay positions. Within a group the sort holds; groups run the way the sort runs when both go by the same thing. Ages are counted in whole days from now, not by the calendar: there is no local time in the core. At most 256 groups, the rest share Other. Groups are not folded. Windows: Group By in the folder's menu; a heading is a line of its own in the list and the first cell of its group in the grid, where every line keeps one height. Mac: Group by in the View menus; no headings drawn in the list or grid yet"
+notes = "Not in the egui app before the core. egui: Group by in the sort menu and the view menus (SetGroupBy, while the core lists the folder); the list draws each heading on a line of its own, and pointer, scrolling and drag selection skip those lines. The grid has no headings yet (grouped order only), and the choice is not kept between runs. The core arranges the sorted order and sends the groups beside the rows (TabViewModel.groups); rows stay positions. Within a group the sort holds; groups run the way the sort runs when both go by the same thing. Ages are counted in whole days from now, not by the calendar: there is no local time in the core. At most 256 groups, the rest share Other. Groups are not folded. Windows: Group By in the folder's menu; a heading is a line of its own in the list and the first cell of its group in the grid, where every line keeps one height. Mac: Group by in the View menus; no headings drawn in the list or grid yet"
 
 [[feature]]
 id = "listing.group.select"
 area = 1
 summary = "A press on a group's heading selects the group's rows"
 status = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_list_draws_the_core_s_groups_under_headings_and_rows_stay_clickable"]
 windows = "done"
 events = ["SelectGroup"]
 core_test = ["a_folder_s_entries_are_put_into_groups_selected_by_group_and_ungrouped_again"]
-notes = "Not in the egui app. A plain press only: Ctrl and Shift add nothing to it. Mac: not drawn yet (needs the headings)"
+notes = "Not in the egui app before the core. egui: clicking a heading in the list. A plain press only: Ctrl and Shift add nothing to it. Mac: not drawn yet (needs the headings)"
 
 [[feature]]
 id = "listing.group.grid_keys"
 area = 1
 summary = "Arrow and page keys pass over headings: up and down keep the column or go as near as the line has, left and right run across groups"
 status = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["a_grouped_grid_starts_each_group_on_a_line_under_its_heading", "the_grid_puts_each_group_on_lines_of_its_own_and_arrows_keep_the_column", "group_headings_take_lines_of_their_own_before_their_rows"]
 windows = "done"
 core_test = ["a_folder_s_entries_are_put_into_groups_selected_by_group_and_ungrouped_again"]
 windows_test = ["arrows_pass_over_headings_in_the_list", "in_the_grid_a_heading_takes_the_first_cell_of_its_group", "a_group_s_first_entry_brings_its_heading_into_sight"]
-notes = "Not in the egui app. The shell's own geometry (windows/src/files/layout.rs); the core only moves the cursor to the row it is told. Mac: not drawn yet (needs the headings)"
+notes = "Not in the egui app before the core. egui: dock::GridLayout starts each group on a line, its heading in the first cell (clicked, it selects the group); up, down and the page keys keep the cell or go as near as the line has, past a heading; left and right run across groups; drag selection and scrolling to the cursor go by the same lines. The list draws headings on lines of their own. The shell's own geometry (windows/src/files/layout.rs); the core only moves the cursor to the row it is told. Mac: not drawn yet (needs the headings)"
 
 
 # 26. Results
@@ -3097,81 +3189,102 @@ id = "results.tab"
 area = 26
 summary = "What a scan found shows in a tab of its own: a bar says how far the scan is and what it found, and the scan can be stopped and run again"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["duplicates_are_found_in_a_tab_of_their_own_and_selected_but_one", "two_panes_are_compared_and_copied_across_through_the_core", "the_bar_asks_the_core_to_stop_copy_across_and_answer"]
 windows = "done"
 events = ["StopResults"]
 core_test = ["looking_for_duplicates_opens_a_tab_that_shows_the_sets_found", "a_scan_is_stopped_started_over_and_ended_by_leaving", "a_file_found_is_previewed_by_its_own_path_and_its_tab_is_not_kept", "sets_stay_together_however_the_results_are_sorted_and_past_a_point_share_a_heading"]
 swift_test = ["testDuplicatesAreFoundAndAllButOneOfEachSelected"]
 windows_test = ["a_folder_has_no_results_bar", "a_running_scan_says_how_far_it_is_and_can_only_be_stopped", "what_a_scan_found_is_opened_and_removed_but_not_renamed_or_copied"]
-notes = "Not in the egui app. A results tab has no folder (TabViewModel.path is empty, TabViewModel.results is set): its rows carry the whole of their folders, so they are selected, previewed, opened, moved and deleted like a search's, but nothing is made, renamed or copied there. Its view (sort, list or icons) is kept under one key for every such tab. Refresh runs the scan again; going to a folder ends it. The tab is not kept between launches. Windows: the bar under the filters (windows/src/results.rs)"
+notes = "Not in the egui app before the core. egui: egui adopts the tab the core makes (TabData::from_core, egui's ids kept past the core's) and draws its listing with the Folder column under a results bar (title, progress and Stop, or what was found); its sets are the list's group headings. A results tab has no folder (TabViewModel.path is empty, TabViewModel.results is set): its rows carry the whole of their folders, so they are selected, previewed, opened, moved and deleted like a search's, but nothing is made, renamed or copied there. Its view (sort, list or icons) is kept under one key for every such tab. Refresh runs the scan again; going to a folder ends it. The tab is not kept between launches. Windows: the bar under the filters (windows/src/results.rs)"
 
 [[feature]]
 id = "duplicates.find"
 area = 26
 summary = "Find the files that hold the same bytes, in a folder or in the folders selected, shown set by set with the set that wastes the most space first"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["duplicates_are_found_in_a_tab_of_their_own_and_selected_but_one"]
 windows = "done"
 events = ["FindDuplicates"]
 core_test = ["the_folders_selected_are_the_ones_searched_for_duplicates", "files_holding_the_same_bytes_are_found_whatever_they_are_called", "hidden_files_count_only_when_they_are_shown", "a_file_with_two_names_is_not_a_copy_of_itself", "a_stopped_scan_finds_nothing_and_says_how_far_a_running_one_is", "duplicates_are_found_set_by_set_and_leave_the_results_when_deleted"]
 swift_test = ["testDuplicatesAreFoundAndAllButOneOfEachSelected"]
 windows_test = ["duplicates_are_looked_for_in_a_folder_of_this_machine_or_in_selected_folders"]
-notes = "Not in the egui app. Folders of this machine only. Files are told apart by size, then by their first 64 KB, then by a BLAKE3 of the whole file (crates/dirfleet_effects/src/duplicates.rs); empty files are no duplicates, links are not followed, a file with several names counts once, and files kept online are not fetched. Hidden files count only when the view shows them. Each set is a group under a heading with its size; within a set the tab's sort holds. At most 2000 sets have a heading of their own, the rest share one. Windows: Find Duplicates in the folder's menu, Find Duplicates in Selected Folders in the selection's"
+notes = "Not in the egui app before the core. egui: Find duplicates in the toolbar's More menu and the palette, and in selected folders from the item menu's More. Folders of this machine only. Files are told apart by size, then by their first 64 KB, then by a BLAKE3 of the whole file (crates/dirfleet_effects/src/duplicates.rs); empty files are no duplicates, links are not followed, a file with several names counts once, and files kept online are not fetched. Hidden files count only when the view shows them. Each set is a group under a heading with its size; within a set the tab's sort holds. At most 2000 sets have a heading of their own, the rest share one. Windows: Find Duplicates in the folder's menu, Find Duplicates in Selected Folders in the selection's"
 
 [[feature]]
 id = "duplicates.select_keep"
 area = 26
 summary = "Select every file of each set of duplicates but one: the newest, the oldest, or the one listed first"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["duplicates_are_found_in_a_tab_of_their_own_and_selected_but_one"]
 windows = "done"
 events = ["SelectDuplicates"]
 core_test = ["all_but_one_file_of_each_set_is_selected_and_whole_sets_are_counted"]
 swift_test = ["testDuplicatesAreFoundAndAllButOneOfEachSelected"]
 windows_test = ["what_was_found_can_be_selected_all_but_one_and_scanned_again", "what_a_scan_found_is_opened_and_removed_but_not_renamed_or_copied"]
-notes = "Not in the egui app. Only the rows shown are selected, so a search within the results narrows it. Of files changed at the same time the one listed first stays. Windows: buttons on the results bar, and Select All But in the tab's menu"
+notes = "Not in the egui app before the core. egui: the bar's Select duplicates menu; the core's selection comes back into egui's. Only the rows shown are selected, so a search within the results narrows it. Of files changed at the same time the one listed first stays. Windows: buttons on the results bar, and Select All But in the tab's menu"
 
 [[feature]]
 id = "duplicates.trash"
 area = 26
 summary = "Duplicates are deleted like any files; what is gone leaves the results without a new scan, and deleting every copy of a file is warned of"
 status = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["duplicates_are_found_in_a_tab_of_their_own_and_selected_but_one"]
 windows = "done"
 core_test = ["files_deleted_leave_the_results_and_a_set_of_one_is_no_set", "paths_are_checked_for_still_being_there", "duplicates_are_found_set_by_set_and_leave_the_results_when_deleted"]
 windows_test = ["deleting_every_copy_of_a_file_is_warned_of"]
-notes = "Not in the egui app. After a file operation the results' files in the folders it touched are asked about (the StillThere effect); a set left with one file is no longer shown, and a file Undo puts back shows again. The core counts the sets whose every file is selected (ResultsView.whole_sets) and the shell asks before deleting them: Windows always asks then, whatever the setting, and says that no copy will be left"
+notes = "Not in the egui app before the core. egui: trashing a selected copy leaves no set of one in the results tab. After a file operation the results' files in the folders it touched are asked about (the StillThere effect); a set left with one file is no longer shown, and a file Undo puts back shows again. The core counts the sets whose every file is selected (ResultsView.whole_sets) and the shell asks before deleting them: Windows always asks then, whatever the setting, and says that no copy will be left"
 
 [[feature]]
 id = "compare.run"
 area = 26
 summary = "Compare the two folders a window shows side by side: the files in one of them only, and the ones in both that are not alike, show in a tab of their own, each kind under its heading"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["two_panes_are_compared_and_copied_across_through_the_core"]
 windows = "done"
 events = ["CompareFolders"]
 core_test = ["two_folders_side_by_side_and_apart_are_what_a_window_compares", "comparing_two_panes_opens_a_tab_that_shows_what_differs_kind_by_kind", "folders_called_the_same_are_told_apart_by_their_paths", "files_are_told_apart_by_size_time_and_what_reading_them_said", "a_folder_is_not_compared_with_itself_or_one_inside_it", "files_in_one_folder_only_or_not_alike_are_what_differs", "names_written_in_another_case_are_one_file_where_disks_say_so", "a_stopped_comparison_finds_nothing_and_a_running_one_says_how_far_it_is", "two_folders_are_compared_and_brought_to_agree_by_copying"]
 swift_test = ["testTwoFoldersAreComparedAndSyncedOneWay"]
 windows_test = ["two_folders_side_by_side_are_compared_and_what_differs_is_copied", "compared_folders_are_copied_either_way_and_compared_again"]
-notes = "Not in the egui app. The folders are the one the focused pane shows and the next pane's, the pane further left being the left folder (WindowView.compare names them, None unless both are folders of this machine and neither is inside the other). A results tab like the duplicates' (results.tab), its view kept under a key of its own. Files are paired by their path below each folder, as written first, then without regard to case on Windows and macOS (crates/dirfleet_effects/src/compare.rs); links are not followed and folders are not rows, so a folder that holds no file does not show. A row is one path, shown by the file of one side: the left folder's where it is the only or the newer one, or as old as the other. Headings: only in the left, only in the right, newer in the left, newer in the right, different though changed at the same time (within two seconds). Folders called the same are named by their whole paths. Windows: Compare \u201ca\u201d with \u201cb\u201d in a folder's menu"
+notes = "Not in the egui app before the core. egui: Compare the two panes in the toolbar's More menu (with two panes) and the palette; refused with a toast when the panes can't be compared. The folders are the one the focused pane shows and the next pane's, the pane further left being the left folder (WindowView.compare names them, None unless both are folders of this machine and neither is inside the other). A results tab like the duplicates' (results.tab), its view kept under a key of its own. Files are paired by their path below each folder, as written first, then without regard to case on Windows and macOS (crates/dirfleet_effects/src/compare.rs); links are not followed and folders are not rows, so a folder that holds no file does not show. A row is one path, shown by the file of one side: the left folder's where it is the only or the newer one, or as old as the other. Headings: only in the left, only in the right, newer in the left, newer in the right, different though changed at the same time (within two seconds). Folders called the same are named by their whole paths. Windows: Compare \u201ca\u201d with \u201cb\u201d in a folder's menu"
 
 [[feature]]
 id = "compare.options"
 area = 26
 summary = "Tell files of the same size apart by reading them rather than by when they were changed; the folders are compared again"
 status = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["the_bar_asks_the_core_to_stop_copy_across_and_answer"]
 windows = "done"
 events = ["SetCompareOptions"]
 core_test = ["reading_the_files_compares_again_and_a_comparison_is_stopped_and_left", "files_of_one_size_are_read_when_contents_count"]
 windows_test = ["two_folders_side_by_side_are_compared_and_what_differs_is_copied", "compared_folders_are_copied_either_way_and_compared_again"]
-notes = "Not in the egui app. Off for every new comparison and not kept. Read, two files that hold the same bytes are the same whenever they were changed, and two of one size that do not differ even when changed at the same time. Files kept online are not fetched: they are told apart by size and time, and counted as not read. Windows: the Read files switch on the bar, and Read Files to Tell Them Apart in the tab's menu. Mac: Compare Contents in the results bar; no Swift test of it yet"
+notes = "Not in the egui app before the core. egui: Read files of one size on the results bar. Off for every new comparison and not kept. Read, two files that hold the same bytes are the same whenever they were changed, and two of one size that do not differ even when changed at the same time. Files kept online are not fetched: they are told apart by size and time, and counted as not read. Windows: the Read files switch on the bar, and Read Files to Tell Them Apart in the tab's menu. Mac: Compare Contents in the results bar; no Swift test of it yet"
 
 [[feature]]
 id = "compare.sync"
 area = 26
 summary = "Copy the selected differences, or all of them, to the left folder or the right one as one operation; asked about first when files would be replaced, and what was copied leaves the results without a new comparison"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["two_panes_are_compared_and_copied_across_through_the_core", "the_bar_asks_the_core_to_stop_copy_across_and_answer"]
 windows = "done"
 events = ["SyncSelection", "AnswerSync"]
 core_test = ["files_are_copied_to_the_other_folder_and_it_is_asked_before_any_is_replaced", "what_was_copied_is_compared_again_and_leaves_once_the_folders_agree", "a_path_that_differs_again_comes_back_to_the_results", "paths_are_compared_again_as_they_are_now", "files_are_copied_each_to_its_own_place_as_one_step", "two_folders_are_compared_and_brought_to_agree_by_copying"]
 swift_test = ["testTwoFoldersAreComparedAndSyncedOneWay"]
 windows_test = ["replacing_files_between_compared_folders_is_asked_about", "folders_named_by_their_paths_are_copied_to_by_side", "compared_folders_are_copied_either_way_and_compared_again"]
-notes = "Not in the egui app. Nothing is deleted: a file only in the folder copied to stays. CompareView.to_left and to_right count what a copy would do (files copied, files replaced, replaced files that are newer) for the selection, or for every row when nothing is selected. A copy that replaces nothing starts at once; otherwise CompareView.asking is set until AnswerSync says to replace, to skip the files that would replace any, or to copy nothing. The copy is one operation (FileOp::CopyPairs: queue, pause, progress, verify), makes the folders it needs, and gives copies the time their originals were changed at. Undo takes back the new files and the folders made, not the files replaced. After any file operation the paths in the folders it touched, on either side, are compared again (the Recompare effect): a path that no longer differs leaves, and one that differs again comes back. Windows: Copy to buttons on the bar and in the menus; the question is a dialog with Replace, Skip Those and Cancel"
+notes = "Not in the egui app before the core. egui: Copy N to <folder> buttons on the bar, and the replace question with Replace, Skip those and Cancel. Nothing is deleted: a file only in the folder copied to stays. CompareView.to_left and to_right count what a copy would do (files copied, files replaced, replaced files that are newer) for the selection, or for every row when nothing is selected. A copy that replaces nothing starts at once; otherwise CompareView.asking is set until AnswerSync says to replace, to skip the files that would replace any, or to copy nothing. The copy is one operation (FileOp::CopyPairs: queue, pause, progress, verify), makes the folders it needs, and gives copies the time their originals were changed at. Undo takes back the new files and the folders made, not the files replaced. After any file operation the paths in the folders it touched, on either side, are compared again (the Recompare effect): a path that no longer differs leaves, and one that differs again comes back. Windows: Copy to buttons on the bar and in the menus; the question is a dialog with Replace, Skip Those and Cancel"
 
 
 # Two panes together, and selecting by pattern (areas 2, 4 and 9)
@@ -3181,60 +3294,75 @@ id = "fileops.to_other_pane"
 area = 9
 summary = "Copy or move the selection into the folder the window's other pane shows"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["copying_to_the_other_pane_and_swapping_go_through_the_core"]
 windows = "done"
 events = ["CopyToOtherPane", "MoveToOtherPane"]
 core_test = ["the_selection_is_copied_or_moved_into_the_folder_the_other_pane_shows", "a_window_of_one_pane_has_no_other_pane_to_act_with", "no_two_commands_share_a_shortcut_and_each_has_a_name"]
 swift_test = ["testTwoPanesCopyIntoEachOtherAndRowsAreSelectedByPattern"]
 windows_test = ["the_other_pane_is_copied_and_moved_to_by_name_and_swapped_with"]
-notes = "Not in the egui app. The other pane is the one after the focused pane, the first again after the last (WindowView.other_pane: its tab, title, folder, whether files can be put there, and why not when they can't). The copy or move is CopyTo's and MoveTo's, so names that clash are asked about and the operation queues, shows progress and undoes as theirs do; servers are copied to and from as well. With one pane, or a pane that shows an archive, the Recycle Bin or a list of results, nothing is done and a message says why. Commands CopyToOtherPane (Shift+F5) and MoveToOtherPane (Shift+F6), no keys on the Mac yet; FindDuplicates and CompareFolders became commands too. Windows: Copy to and Move to with the folder's name in the selection's menu"
+notes = "Not in the egui app before the core. egui: Copy/Move to other pane in the item menu's More (with two panes), Shift+F5 and Shift+F6, refused with the reason in a toast. The other pane is the one after the focused pane, the first again after the last (WindowView.other_pane: its tab, title, folder, whether files can be put there, and why not when they can't). The copy or move is CopyTo's and MoveTo's, so names that clash are asked about and the operation queues, shows progress and undoes as theirs do; servers are copied to and from as well. With one pane, or a pane that shows an archive, the Recycle Bin or a list of results, nothing is done and a message says why. Commands CopyToOtherPane (Shift+F5) and MoveToOtherPane (Shift+F6), no keys on the Mac yet; FindDuplicates and CompareFolders became commands too. Windows: Copy to and Move to with the folder's name in the selection's menu"
 
 [[feature]]
 id = "workspace.swap_panes"
 area = 4
 summary = "Have the focused pane and the other pane change places, each with all its tabs"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["copying_to_the_other_pane_and_swapping_go_through_the_core"]
 windows = "done"
 events = ["SwapPanes"]
 core_test = ["panes_change_places_and_a_folder_is_shown_in_the_other_pane_too", "two_panes_change_places_with_all_their_tabs", "a_window_of_one_pane_has_no_other_pane_to_act_with"]
 swift_test = ["testTwoPanesCopyIntoEachOtherAndRowsAreSelectedByPattern"]
 windows_test = ["the_other_pane_is_copied_and_moved_to_by_name_and_swapped_with"]
-notes = "Not in the egui app. The split and its share stay; the focus stays with its tab, now on the other side. Nothing is read again. Command SwapPanes (Ctrl+U). Windows: in the folder's menu and the More menu"
+notes = "Not in the egui app before the core. egui: Swap panes in the toolbar's More menu (with two panes) and Ctrl+U. The split and its share stay; the focus stays with its tab, now on the other side. Nothing is read again. Command SwapPanes (Ctrl+U). Windows: in the folder's menu and the More menu"
 
 [[feature]]
 id = "workspace.mirror_pane"
 area = 4
 summary = "Show the focused pane's folder in the other pane too"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["copying_to_the_other_pane_and_swapping_go_through_the_core"]
 windows = "done"
 events = ["MirrorToOtherPane"]
 core_test = ["panes_change_places_and_a_folder_is_shown_in_the_other_pane_too"]
 swift_test = ["testTwoPanesCopyIntoEachOtherAndRowsAreSelectedByPattern"]
 windows_test = ["the_other_pane_is_copied_and_moved_to_by_name_and_swapped_with"]
-notes = "Not in the egui app. The other pane's shown tab goes there like after any visit, so Back returns; the focus stays. Nothing happens when it shows that folder already, or when the focused tab shows no folder. Command MirrorPane, without a key. Windows: Show This Folder in Other Pane in the folder's menu"
+notes = "Not in the egui app before the core. egui: Show this folder in the other pane in the toolbar's More menu and the palette; egui follows the other tab. The other pane's shown tab goes there like after any visit, so Back returns; the focus stays. Nothing happens when it shows that folder already, or when the focused tab shows no folder. Command MirrorPane, without a key. Windows: Show This Folder in Other Pane in the folder's menu"
 
 [[feature]]
 id = "selection.by_pattern"
 area = 2
 summary = "Select or deselect the rows a pattern matches, written as a search is"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["rows_are_selected_by_pattern_and_by_extension_in_the_core"]
 windows = "done"
 events = ["OpenSelectPattern", "SetSelectPattern", "ApplySelectPattern", "CloseSelectPattern"]
 core_test = ["rows_are_selected_and_deselected_by_a_pattern_written_as_a_search_is"]
 swift_test = ["testTwoPanesCopyIntoEachOtherAndRowsAreSelectedByPattern"]
 windows_test = ["the_pattern_dialog_says_what_matches_or_what_is_wrong", "the_other_pane_is_copied_and_moved_to_by_name_and_swapped_with"]
-notes = "Not in the egui app. A dialog of the tab (TabViewModel.select_pattern: the text, how many rows match, what is wrong with it). The pattern is read as the search field's text is: words of the name, globs, /regex/, ext:, kind:, size:, modified:, opened:, a leading - to leave names out; case does not count. Applying adds what matches to the selection or takes it out, and closes the dialog; the pattern used last is offered again, in any tab, until the app quits. Command SelectByPattern (Ctrl+Shift+A). Windows: a dialog with Select, Deselect and Cancel; Select by Pattern in the folder's menu"
+notes = "Not in the egui app before the core. egui: a dialog drawn from TabViewModel.select_pattern, from the toolbar's More menu and Ctrl+Shift+A; the core's selection comes back into egui's. A dialog of the tab (TabViewModel.select_pattern: the text, how many rows match, what is wrong with it). The pattern is read as the search field's text is: words of the name, globs, /regex/, ext:, kind:, size:, modified:, opened:, a leading - to leave names out; case does not count. Applying adds what matches to the selection or takes it out, and closes the dialog; the pattern used last is offered again, in any tab, until the app quits. Command SelectByPattern (Ctrl+Shift+A). Windows: a dialog with Select, Deselect and Cancel; Select by Pattern in the folder's menu"
 
 [[feature]]
 id = "selection.same_extension"
 area = 2
 summary = "Select every row that ends as one of the selected rows does"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["rows_are_selected_by_pattern_and_by_extension_in_the_core"]
 windows = "done"
 events = ["SelectSameExtension"]
 core_test = ["rows_that_end_as_the_selected_ones_do_are_selected", "a_name_ends_with_what_follows_its_last_dot"]
 swift_test = ["testTwoPanesCopyIntoEachOtherAndRowsAreSelectedByPattern"]
 windows_test = ["the_other_pane_is_copied_and_moved_to_by_name_and_swapped_with"]
-notes = "Not in the egui app. Goes by the selected rows, or the cursor's when none is selected: files by what follows their last dot, whatever its case; files without such an ending with their like; folders with folders. Command SelectSameExtension, without a key. Windows: in the selection's menu"
+notes = "Not in the egui app before the core. egui: in the item menu's More and the palette. Goes by the selected rows, or the cursor's when none is selected: files by what follows their last dot, whatever its case; files without such an ending with their like; folders with folders. Command SelectSameExtension, without a key. Windows: in the selection's menu"
 
 
 # Batch rename's steps (area 9)
@@ -3244,40 +3372,52 @@ id = "fileops.batch_rename_counter_dates"
 area = 9
 summary = "Batch rename builds each name from a template: the old name, its extension, a counter with a start, a step and a width, the folder's name, and the dates changed and made in local time"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["batch_rename_is_the_core_s_and_renames_on_disk"]
 windows = "done"
 core_test = ["a_name_is_built_from_a_template_of_placeholders", "names_are_numbered_by_a_counter_that_starts_steps_and_pads_as_told", "dates_in_names_are_local_once_the_system_has_said_how_far_from_utc", "every_time_gets_an_offset_a_clock_could_have", "a_long_selection_is_shown_by_its_beginning_after_what_cannot_be_used", "several_items_are_renamed_only_where_names_can_be_changed"]
 swift_test = ["testFileOperationsRenameManyMoveToDeleteAndListActivity"]
 windows_test = ["the_rename_dialog_says_what_changes_or_what_stops_it"]
-notes = "Not in the egui app, whose dialog keeps its two modes. Every name goes through the same steps in one order: template, find and replace, removing and tidying, case; a step left as it starts changes nothing (the template starts as {name}{ext}). Placeholders: {name}, {ext} (with its dot; none for a folder), {n}, {parent}, {modified}, {created}; a date reads 2026-11-08 or as a format after a colon says (%Y %y %m %d %H %M %S). The counter's width is the last number's unless BatchFields.padding says more. Dates are UTC until the LocalOffsets effect has said how far local time was from it at each item's dates, asked once when a template first takes a date. The names are worked out when the fields change, not at every render; a selection of more than 200 is sent by its first 200, the names that can't be used first (BatchRenameView.total). Only in folders of this machine. Windows: windows/src/batch.rs"
+notes = "Not in the egui app before the core; its dialog now draws BatchRenameView, with its two modes as two ways into the same fields. Every name goes through the same steps in one order: template, find and replace, removing and tidying, case; a step left as it starts changes nothing (the template starts as {name}{ext}). Placeholders: {name}, {ext} (with its dot; none for a folder), {n}, {parent}, {modified}, {created}; a date reads 2026-11-08 or as a format after a colon says (%Y %y %m %d %H %M %S). The counter's width is the last number's unless BatchFields.padding says more. Dates are UTC until the LocalOffsets effect has said how far local time was from it at each item's dates, asked once when a template first takes a date. The names are worked out when the fields change, not at every render; a selection of more than 200 is sent by its first 200, the names that can't be used first (BatchRenameView.total). Only in folders of this machine. Windows: windows/src/batch.rs"
 
 [[feature]]
 id = "fileops.batch_rename_regex"
 area = 9
 summary = "Batch rename finds and replaces by plain text or regular expression, with or without regard to case, in the whole name, the name alone or the extension alone"
 status = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["batch_rename_is_the_core_s_and_renames_on_disk"]
 windows = "done"
 core_test = ["text_is_found_and_replaced_plainly_or_by_expression", "an_expression_that_cannot_be_read_stops_the_rename_and_says_why"]
 windows_test = ["the_rename_dialog_says_what_changes_or_what_stops_it"]
-notes = "Not in the egui app. BatchFields.regex, match_case, scope. With an expression the replacement may use $1; plain text is taken as written. An expression that can't be read replaces nothing, BatchRenameView.error says why, and Apply waits. An extension replaced by nothing takes its dot with it. Mac: the sheet has find and replace, regular expressions, match case and the scope; no Swift test of them yet"
+notes = "Not in the egui app before the core; its dialog now draws BatchRenameView. BatchFields.regex, match_case, scope. With an expression the replacement may use $1; plain text is taken as written. An expression that can't be read replaces nothing, BatchRenameView.error says why, and Apply waits. An extension replaced by nothing takes its dot with it. Mac: the sheet has find and replace, regular expressions, match case and the scope; no Swift test of them yet"
 
 [[feature]]
 id = "fileops.batch_rename_case_trim"
 area = 9
 summary = "Batch rename removes characters from a name's ends, tidies its spaces and changes its letters' case"
 status = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["batch_rename_is_the_core_s_and_renames_on_disk"]
 windows = "done"
 core_test = ["ends_are_removed_spaces_tidied_and_case_changed"]
 windows_test = ["the_rename_dialog_says_what_changes_or_what_stops_it"]
-notes = "Not in the egui app. BatchFields.remove_first, remove_last, trim, case. Removing and tidying act on the name before its extension. Lower and upper case take the extension too; title and sentence case leave it. Mac: the sheet has remove first/last, tidy spaces and case; no Swift test of them yet"
+notes = "Not in the egui app before the core; its dialog now draws BatchRenameView. BatchFields.remove_first, remove_last, trim, case. Removing and tidying act on the name before its extension. Lower and upper case take the extension too; title and sentence case leave it. Mac: the sheet has remove first/last, tidy spaces and case; no Swift test of them yet"
 
 [[feature]]
 id = "fileops.batch_rename_chains"
 area = 9
 summary = "A batch rename may swap names or hand them down a line, renames all or nothing, and is undone the same way"
 status = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["batch_rename_is_the_core_s_and_renames_on_disk"]
 windows = "done"
 core_test = ["names_may_be_swapped_or_handed_on_but_not_shared_or_taken_from_others", "names_are_swapped_and_handed_down_a_line_and_undo_puts_them_back", "a_batch_rename_that_cannot_finish_renames_nothing"]
-notes = "Not in the egui app. A name another item of the batch leaves is free to take; names are told apart without regard to case or to how accents are composed, so an item's own name written another way is its to take, and the name of an item outside the batch is not, however written. The worker moves what is in the way of another's new name aside under a temporary name first (crates/dirfleet_effects/src/fileops/worker.rs, step_aside); when a rename fails or the operation is stopped, the renames done are taken back, so nothing is left half renamed. Undo of moves steps aside the same way. Mac: nothing to draw beyond the sheet; no Swift test"
+notes = "Not in the egui app before the core; its dialog now draws BatchRenameView. A name another item of the batch leaves is free to take; names are told apart without regard to case or to how accents are composed, so an item's own name written another way is its to take, and the name of an item outside the batch is not, however written. The worker moves what is in the way of another's new name aside under a temporary name first (crates/dirfleet_effects/src/fileops/worker.rs, step_aside); when a rename fails or the operation is stopped, the renames done are taken back, so nothing is left half renamed. Undo of moves steps aside the same way. Mac: nothing to draw beyond the sheet; no Swift test"
 
 
 # The keymap (areas 19 and 20)
@@ -3287,34 +3427,43 @@ id = "commands.rebind"
 area = 19
 summary = "Every command's shortcut can be changed, taken away or reset; what the user chose is kept between launches"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["a_shortcut_is_recorded_removed_and_given_away_through_the_core", "only_commands_egui_binds_can_be_changed", "a_shortcut_the_user_gave_in_the_core_replaces_the_command_s_own", "what_the_core_keeps_comes_back_in_the_next_run_without_its_windows"]
 windows = "done"
 events = ["EditShortcut", "SetShortcut", "ResetShortcut", "ResetAllShortcuts"]
 core_test = ["a_command_is_given_another_shortcut_which_is_kept_or_taken_away_or_reset", "a_shortcut_that_cannot_be_taken_is_refused_with_the_reason", "every_command_s_shortcut_reads_back_as_it_is_shown", "keys_that_move_and_the_system_s_own_are_refused", "shortcuts_are_read_back_as_the_app_shows_them", "a_command_may_have_a_key_that_types_nothing_but_not_one_that_types"]
 swift_test = ["testShortcutsAreRebound_askedAboutWhenTaken_andReset"]
 windows_test = ["a_chord_finds_its_command", "every_key_the_recorder_names_is_bound_by_that_name"]
-notes = "Not in the egui app. CommandView.shortcut is the shortcut a command has now, with key (a key and its modifiers, for binding), default_shortcut, customized and category; menus, the palette and plugin checks all use it. The app's own shortcuts are still the two tables of text (CommandId::mac_shortcut, other_shortcut), read by crate::shortcut::parse_shown; the user's are kept as PersistedState.keymap, by the command's name, written as Ctrl+Alt+K where Ctrl is Cmd on a Mac and Control the Mac's Control key, with an empty text for a shortcut taken away. What is kept and no longer reads, or names no command, is dropped on loading. Refused with a reason (KeymapView.error), recording going on: a key that types (letters and digits without Ctrl or Alt), the keys that move through lists and dialogs, the system's own combinations, and off the Mac plain Enter and Backspace. Shortcuts moved from plugins to crate::shortcut. Windows binds Chord::of(CommandView.key)"
+notes = "Not in the egui app before the core. egui: a Change shortcuts group under Settings > Keyboard (command, Record…, Remove, Reset, Reset all, the core's refusal and its question when another command has the keys), for the commands egui binds; shortcuts are shown as egui writes them, from CommandView.key. CommandView.shortcut is the shortcut a command has now, with key (a key and its modifiers, for binding), default_shortcut, customized and category; menus, the palette and plugin checks all use it. The app's own shortcuts are still the two tables of text (CommandId::mac_shortcut, other_shortcut), read by crate::shortcut::parse_shown; the user's are kept as PersistedState.keymap, by the command's name, written as Ctrl+Alt+K where Ctrl is Cmd on a Mac and Control the Mac's Control key, with an empty text for a shortcut taken away. What is kept and no longer reads, or names no command, is dropped on loading. Refused with a reason (KeymapView.error), recording going on: a key that types (letters and digits without Ctrl or Alt), the keys that move through lists and dialogs, the system's own combinations, and off the Mac plain Enter and Backspace. Shortcuts moved from plugins to crate::shortcut. Windows binds Chord::of(CommandView.key)"
 
 [[feature]]
 id = "commands.rebind_conflicts"
 area = 19
 summary = "A shortcut another command or a plugin's action has is given only after a question, and then leaves its holder"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["a_shortcut_is_recorded_removed_and_given_away_through_the_core"]
 windows = "done"
 events = ["ConfirmShortcut", "CancelShortcut"]
 core_test = ["a_shortcut_something_else_has_is_taken_only_once_it_is_confirmed", "commands_and_plugin_actions_take_shortcuts_from_each_other_only_when_told"]
 swift_test = ["testShortcutsAreRebound_askedAboutWhenTaken_andReset"]
 windows_test = ["a_shortcut_s_line_shows_it_records_it_or_asks_about_it"]
-notes = "Not in the egui app. Shortcuts are told apart as keys with modifiers, not as text. KeymapView.conflict names the command asking, the shortcut and its holder; ConfirmShortcut leaves the holder with no shortcut (a plugin's action through its own setting), CancelShortcut changes nothing and also ends a recording. Resetting a command whose own shortcut another was given asks the same way. A plugin's action can't take a shortcut a command has, the user's included, and may take one a command gave up"
+notes = "Not in the egui app before the core. egui: the Change shortcuts group asks it (Give it, Keep it there). Shortcuts are told apart as keys with modifiers, not as text. KeymapView.conflict names the command asking, the shortcut and its holder; ConfirmShortcut leaves the holder with no shortcut (a plugin's action through its own setting), CancelShortcut changes nothing and also ends a recording. Resetting a command whose own shortcut another was given asks the same way. A plugin's action can't take a shortcut a command has, the user's included, and may take one a command gave up"
 
 [[feature]]
 id = "settings.keyboard_edit"
 area = 20
 summary = "The keyboard shortcuts are edited where they are listed: a command's shortcut is changed by pressing the new keys"
 status = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["a_shortcut_is_recorded_from_its_own_line_in_the_list", "a_shortcut_is_recorded_removed_and_given_away_through_the_core"]
 windows = "done"
 core_test = ["a_command_is_given_another_shortcut_which_is_kept_or_taken_away_or_reset"]
 windows_test = ["a_shortcut_s_line_shows_it_records_it_or_asks_about_it", "a_recorded_key_is_written_as_the_core_reads_shortcuts"]
-notes = "Not in the egui app. The core holds what is being recorded (KeymapView.recording, set by EditShortcut): the shell turns the next key pressed into SetShortcut's text. Windows: the Keyboard Shortcuts sheet lists every command under its heading with two buttons that change with the line (Change and Reset; No Shortcut and Cancel while recording; Take It and Cancel when asked), Escape gives up, Reset All to Defaults at the foot; closing the sheet sends CancelShortcut. Plugin actions' shortcuts are listed there and changed in the plugins' settings, as before. Mac: Settings > Keyboard records the next key pressed (a local key monitor); the Swift test edits through the core, not with keys"
+notes = "Not in the egui app. egui: a command's keys in the Settings > Keyboard list are clicked to record new ones there (the line says so while it records); a Change shortcuts group under the list does the rest (commands without keys, Remove, Reset, Reset all). The core holds what is being recorded (KeymapView.recording, set by EditShortcut): the shell turns the next key pressed into SetShortcut's text. Windows: the Keyboard Shortcuts sheet lists every command under its heading with two buttons that change with the line (Change and Reset; No Shortcut and Cancel while recording; Take It and Cancel when asked), Escape gives up, Reset All to Defaults at the foot; closing the sheet sends CancelShortcut. Plugin actions' shortcuts are listed there and changed in the plugins' settings, as before. Mac: Settings > Keyboard records the next key pressed (a local key monitor); the Swift test edits through the core, not with keys"
 
 
 # 27. Tags
@@ -3324,72 +3473,93 @@ id = "tags.assign"
 area = 27
 summary = "Give the selected items a tag, take it from them, or take all their tags"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["items_are_tagged_shown_with_their_colour_opened_by_tag_and_found_by_it", "the_tags_menu_gives_takes_and_clears"]
 windows = "done"
 events = ["ToggleTag", "SetTag", "ClearTags"]
 core_test = ["tags_are_given_to_the_selection_shown_on_its_rows_and_taken_again", "tags_are_given_taken_kept_and_follow_what_is_renamed", "files_are_tagged_found_by_their_tag_and_listed_under_it"]
 swift_test = ["testTagsMarkRowsCountInTheSidebarAndListTheirItems"]
 windows_test = ["tags_are_given_from_the_selection_s_menu_and_kept_from_the_sidebar_s"]
-notes = "Not in the egui app. Which item has which tag is kept by the effects in tags.json beside the app's state, by path as the core names items (crates/dirfleet_effects/src/tags.rs); every change answers with all of it, which the core keeps a copy of to draw from. Toggling gives the tag unless every selected item has it. TabViewModel.selection_tags are the tags every selected item has. Files, folders and items on servers can be tagged (a server's by its location, on this machine only); what is inside an archive cannot. Windows: the Tags submenu of the selection's menu"
+notes = "Not in the egui app before the core. egui: a Tags submenu in the item menu where the core lists the folder, ticked from TabViewModel.selection_tags, with Remove all tags. Kept between runs in the core's state file beside app.ron (use_core_state_file). Which item has which tag is kept by the effects in tags.json beside the app's state, by path as the core names items (crates/dirfleet_effects/src/tags.rs); every change answers with all of it, which the core keeps a copy of to draw from. Toggling gives the tag unless every selected item has it. TabViewModel.selection_tags are the tags every selected item has. Files, folders and items on servers can be tagged (a server's by its location, on this machine only); what is inside an archive cannot. Windows: the Tags submenu of the selection's menu"
 
 [[feature]]
 id = "tags.manage"
 area = 27
 summary = "Tags are made, renamed, recoloured, reordered and deleted; they are kept with the app's state"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["tags_are_made_moved_and_deleted_in_the_core_s_editor"]
 windows = "done"
 events = ["EditTag", "SetTagDraft", "ApplyTagDraft", "CancelTagDraft", "DeleteTag", "MoveTag"]
 core_test = ["tags_are_made_renamed_recoloured_moved_deleted_and_kept"]
 swift_test = ["testTagsMarkRowsCountInTheSidebarAndListTheirItems"]
 windows_test = ["tags_are_given_from_the_selection_s_menu_and_kept_from_the_sidebar_s"]
-notes = "Not in the egui app. Seven tags to start with, one of each colour (TagColor); PersistedState.tags, where None (a state from before tags) leaves those seven. A tag's id is never given to another. The editor is the core's (ViewModel.tag_draft, with why the tag can't be kept: no name, a name of more than one word, a name another tag has). Deleting a tag takes it from every item. Windows: a dialog with the name and the colours; Edit, Move Up, Move Down, Delete Tag and New Tag in a tag's sidebar menu, New Tag in the Tags submenu"
+notes = "Not in the egui app before the core. egui: New tag… in the Tags submenu, and Edit tag…, Move up, Move down and Delete tag in a tag's sidebar menu, with the core's editor (name, colour, why it can't be kept). Seven tags to start with, one of each colour (TagColor); PersistedState.tags, where None (a state from before tags) leaves those seven. A tag's id is never given to another. The editor is the core's (ViewModel.tag_draft, with why the tag can't be kept: no name, a name of more than one word, a name another tag has). Deleting a tag takes it from every item. Windows: a dialog with the name and the colours; Edit, Move Up, Move Down, Delete Tag and New Tag in a tag's sidebar menu, New Tag in the Tags submenu"
 
 [[feature]]
 id = "tags.rows"
 area = 27
 summary = "An item's tags show on its row and its tile as dots of their colours"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["items_are_tagged_shown_with_their_colour_opened_by_tag_and_found_by_it"]
 windows = "done"
 core_test = ["tags_are_given_to_the_selection_shown_on_its_rows_and_taken_again"]
 swift_test = ["testTagsMarkRowsCountInTheSidebarAndListTheirItems"]
 windows_test = ["tags_are_given_from_the_selection_s_menu_and_kept_from_the_sidebar_s"]
-notes = "Not in the egui app. RowView.tags: the colours, in the tags' order. Windows draws the first three at the foot of the icon (files::tag_dots). There is no Tags column"
+notes = "Not in the egui app before the core. egui: up to three dots at the right of the Name cell, from the core's rows in view (sent while anything is tagged); the grid shows none yet. RowView.tags: the colours, in the tags' order. Windows draws the first three at the foot of the icon (files::tag_dots). There is no Tags column"
 
 [[feature]]
 id = "tags.sidebar"
 area = 27
 summary = "The sidebar lists the tags, each with how many items have it"
 status = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["items_are_tagged_shown_with_their_colour_opened_by_tag_and_found_by_it"]
 windows = "done"
 core_test = ["a_tag_s_items_show_in_a_tab_of_their_own_wherever_they_are"]
 windows_test = ["a_tag_shows_its_items_and_has_a_menu_of_its_own"]
-notes = "Not in the egui app. SidebarSection::Tags, last by default, with SidebarItem.tag and SidebarIcon::Tag(colour); the tag whose items the focused tab shows is marked. Settings.show_tags hides the section (no switch for it on Windows yet). Mac: a Tags section with coloured rows, reordering and a row menu; the Swift test checks counts, not the sidebar"
+notes = "Not in the egui app before the core. egui: a Tags block after the sidebar's sections, of the tags some item has, marking the one the tab shows. SidebarSection::Tags, last by default, with SidebarItem.tag and SidebarIcon::Tag(colour); the tag whose items the focused tab shows is marked. Settings.show_tags hides the section (no switch for it on Windows yet). Mac: a Tags section with coloured rows, reordering and a row menu; the Swift test checks counts, not the sidebar"
 
 [[feature]]
 id = "tags.view"
 area = 27
 summary = "A tag's items show in a tab of their own, wherever they are; the ones no longer there are counted and can be forgotten"
 status = "done"
+egui = "done"
+egui_on_core = true
+egui_test = ["items_are_tagged_shown_with_their_colour_opened_by_tag_and_found_by_it"]
 windows = "done"
 events = ["OpenTag", "RemoveMissingTagged"]
 core_test = ["a_tag_s_items_show_in_a_tab_of_their_own_wherever_they_are", "a_tag_s_items_are_listed_where_they_are_and_the_gone_ones_named", "files_are_tagged_found_by_their_tag_and_listed_under_it"]
 swift_test = ["testTagsMarkRowsCountInTheSidebarAndListTheirItems"]
 windows_test = ["a_tag_s_items_are_refreshed_and_the_gone_ones_forgotten", "a_tag_shows_its_items_and_has_a_menu_of_its_own"]
-notes = "Not in the egui app. A results tab like the duplicates' (results.tab) with ResultsView.tag set: no folder, rows with the whole of their folders, grouped and sorted as a folder's, nothing made or renamed in it, not kept between launches. Items on this machine are looked at when the tab is listed; items on servers are shown as they were tagged, and no server is asked. The tab lists again when tags change and after file operations. Asked for twice in a window, the tab that shows the tag is shown. Windows: a click on the tag in the sidebar; the bar has Forget Missing and Refresh"
+notes = "Not in the egui app before the core. egui: the core's results tab, adopted as the duplicates' are. A results tab like the duplicates' (results.tab) with ResultsView.tag set: no folder, rows with the whole of their folders, grouped and sorted as a folder's, nothing made or renamed in it, not kept between launches. Items on this machine are looked at when the tab is listed; items on servers are shown as they were tagged, and no server is asked. The tab lists again when tags change and after file operations. Asked for twice in a window, the tab that shows the tag is shown. Windows: a click on the tag in the sidebar; the bar has Forget Missing and Refresh"
 
 [[feature]]
 id = "tags.search"
 area = 27
 summary = "Items are found by a tag's name: tag:name in a search or a pattern"
 status = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["items_are_tagged_shown_with_their_colour_opened_by_tag_and_found_by_it"]
 windows = "done"
 core_test = ["tags_follow_what_is_renamed_and_are_searched_for_by_name", "items_are_found_by_their_tags_names", "files_are_tagged_found_by_their_tag_and_listed_under_it"]
-notes = "Not in the egui app, where the chip shows but filters nothing. Chip::Tag; several must all be had; the name's case does not count. CompiledQuery::matches does not look at tags: whoever knows them asks wanted_tags (the effects when ordering a listing, from the tags kept beside the open history; the core for Select by Pattern). A path written another way than it was tagged under (drive letter's case, the long-path prefix) is still found. No chip editor for it on Windows: it is typed"
+notes = "Not in the egui app before the core. egui: the Tag chip has an editor; the search goes to the core. Chip::Tag; several must all be had; the name's case does not count. CompiledQuery::matches does not look at tags: whoever knows them asks wanted_tags (the effects when ordering a listing, from the tags kept beside the open history; the core for Select by Pattern). A path written another way than it was tagged under (drive letter's case, the long-path prefix) is still found. No chip editor for it on Windows: it is typed"
 
 [[feature]]
 id = "tags.follow_moves"
 area = 27
 summary = "Tags follow an item renamed or moved in the app, with everything below it"
 status = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["items_are_tagged_shown_with_their_colour_opened_by_tag_and_found_by_it"]
 windows = "done"
 core_test = ["tags_follow_what_is_renamed_and_are_searched_for_by_name", "tags_are_given_taken_kept_and_follow_what_is_renamed"]
-notes = "Not in the egui app. As open counts and chosen thumbnails follow (TagOp::Rename after a rename or a move). An item renamed or moved outside the app keeps no tag: its old path shows as missing in the tag's tab. Copies get no tags"
+notes = "Not in the egui app before the core. egui: a rename egui runs through the core keeps the item's tag. As open counts and chosen thumbnails follow (TagOp::Rename after a rename or a move). An item renamed or moved outside the app keeps no tag: its old path shows as missing in the tag's tab. Copies get no tags"
