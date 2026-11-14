@@ -14,10 +14,15 @@ impl App {
     /// archive password it waits for, the Connect dialog, or the current
     /// tab's Compress dialog.
     pub(crate) fn follow_core_dialogs(&mut self) {
+        let view = self.tabs.core_view();
+        // A server's key is asked about while its Connect dialog is open,
+        // which comes back once the key is answered.
+        if view.host_key.is_some() && self.display_modal == Some(ModalWindow::Connect) {
+            self.display_modal = Some(ModalWindow::HostKey);
+        }
         if self.display_modal.is_some() {
             return;
         }
-        let view = self.tabs.core_view();
         if view.host_key.is_some() {
             self.display_modal = Some(ModalWindow::HostKey);
         } else if view.archive_password.is_some() {
@@ -324,6 +329,111 @@ mod tests {
         run(&mut app, &ctx, "extracted", &|_| {
             here.join("pack/a.txt").is_file()
         });
+        let _ = std::fs::remove_dir_all(&here);
+        while COMMANDS_QUEUE.pop().is_some() {}
+    }
+
+    /// Selects `name` and opens it as a double click does.
+    fn open_named(app: &mut App, ctx: &Context, tab: u32, name: &str) {
+        select(app, ctx, &[name]);
+        let entry = {
+            let tab = app.tabs.get_current_tab().expect("tab");
+            let row = tab.selection.rows().next().expect("selected");
+            tab.entry_at(row)
+                .map(|entry| entry.to_entry())
+                .expect("entry")
+        };
+        crate::app::dock::MyTabViewer::activate_entry_for_test(&entry, tab);
+    }
+
+    fn inside(app: &mut App, archive: &str) -> bool {
+        app.tabs.get_current_tab().is_some_and(|tab| {
+            matches!(&tab.current_path, CurrentPath::One(path)
+                if path.to_string_lossy().starts_with("archive:")
+                    && path.to_string_lossy().contains(archive))
+        })
+    }
+
+    #[test]
+    fn a_file_in_an_archive_opens_from_a_copy_after_the_password_it_asks_for() {
+        let _guard = egui_mev_test::snapshot_lock();
+        while COMMANDS_QUEUE.pop().is_some() {}
+        let here = std::env::temp_dir()
+            .canonicalize()
+            .expect("temp dir")
+            .join(format!("dirfleet_archive_open_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&here);
+        std::fs::create_dir_all(&here).expect("creates");
+        std::fs::write(here.join("readme.txt"), "inside").expect("writes");
+        for args in [
+            &["-q", "plain.zip", "readme.txt"][..],
+            &["-q", "-P", "sesame", "locked.zip", "readme.txt"],
+        ] {
+            let zipped = std::process::Command::new("zip")
+                .args(args)
+                .current_dir(&here)
+                .status()
+                .expect("zip runs");
+            assert!(zipped.success());
+        }
+        std::fs::remove_file(here.join("readme.txt")).expect("removes");
+        let mut app = App {
+            tabs: Workspace::from_tabs(vec![TabData::from_path(&here)]),
+            ..Default::default()
+        };
+        let ctx = Context::default();
+        run(&mut app, &ctx, "listed", &|app| names(app).len() == 2);
+        let tab = app.tabs.get_current_index().expect("tab").number();
+        let copy_of = |app: &App| {
+            app.tabs
+                .opened
+                .iter()
+                .find(|path| path.ends_with("readme.txt"))
+                .cloned()
+        };
+
+        // Inside a plain archive, the file opens from a copy brought out.
+        open_named(&mut app, &ctx, tab, "plain.zip");
+        run(&mut app, &ctx, "inside", &|app| {
+            inside(app, "plain.zip") && names(app) == ["readme.txt"]
+        });
+        open_named(&mut app, &ctx, tab, "readme.txt");
+        run(&mut app, &ctx, "opened", &|app| copy_of(app).is_some());
+        let copy = copy_of(&app).expect("opened");
+        assert_eq!(std::fs::read_to_string(&copy).expect("a copy"), "inside");
+        assert!(!copy.starts_with(&*here.to_string_lossy()), "not beside it");
+        app.tabs.opened.clear();
+
+        // A locked one asks egui's dialog for the password, again when it
+        // is wrong, then opens.
+        app.tabs.send_to_core(Event::Back { tab });
+        run(&mut app, &ctx, "back", &|app| names(app).len() == 2);
+        open_named(&mut app, &ctx, tab, "locked.zip");
+        run(&mut app, &ctx, "inside", &|app| {
+            inside(app, "locked.zip") && names(app) == ["readme.txt"]
+        });
+        open_named(&mut app, &ctx, tab, "readme.txt");
+        run(&mut app, &ctx, "asked", &|app| {
+            app.display_modal == Some(ModalWindow::ArchivePassword)
+        });
+        app.tabs.send_to_core(Event::SubmitArchivePassword {
+            password: Secret::new("wrong"),
+        });
+        run(&mut app, &ctx, "asked again", &|app| {
+            app.tabs
+                .core_view()
+                .archive_password
+                .as_ref()
+                .is_some_and(|view| view.wrong)
+        });
+        assert!(copy_of(&app).is_none());
+        app.tabs.send_to_core(Event::SubmitArchivePassword {
+            password: Secret::new("sesame"),
+        });
+        run(&mut app, &ctx, "opened", &|app| copy_of(app).is_some());
+        let copy = copy_of(&app).expect("opened");
+        assert_eq!(std::fs::read_to_string(&copy).expect("a copy"), "inside");
+        assert!(app.tabs.core_view().archive_password.is_none());
         let _ = std::fs::remove_dir_all(&here);
         while COMMANDS_QUEUE.pop().is_some() {}
     }

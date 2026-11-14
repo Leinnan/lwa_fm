@@ -1,7 +1,7 @@
 //! Servers, as the core reaches them: its Connect dialog, the question
 //! about a server's key, and the sidebar's Servers, drawn by egui.
 use dirfleet_core::Location;
-use dirfleet_core::app::{ConnectFields, Event, Secret};
+use dirfleet_core::app::{ConnectFields, Event, Secret, SidebarItem, SidebarSection};
 use egui::{Context, Ui};
 
 use super::App;
@@ -18,6 +18,18 @@ pub fn connection_of(path: &str) -> Option<String> {
         Location::Remote { connection, .. } => Some(connection),
         _ => None,
     }
+}
+
+/// The saved connections, as the core lists them among a window's drives.
+pub fn servers(view: &dirfleet_core::app::ViewModel, window: u32) -> Vec<SidebarItem> {
+    view.window(window)
+        .into_iter()
+        .flat_map(|window| window.sidebar.iter())
+        .filter(|section| section.section == SidebarSection::Drives)
+        .flat_map(|section| section.items.iter())
+        .filter(|item| connection_of(&item.path).is_some())
+        .cloned()
+        .collect()
 }
 
 /// The toolbar's server entries: Connect to Server…, and Edit This
@@ -57,16 +69,7 @@ impl App {
         let Some(tab) = self.tabs.get_current_index() else {
             return;
         };
-        let servers: Vec<dirfleet_core::app::SidebarItem> = self
-            .tabs
-            .core_view()
-            .window(window)
-            .into_iter()
-            .flat_map(|window| window.sidebar.iter())
-            .flat_map(|section| section.items.iter())
-            .filter(|item| connection_of(&item.path).is_some())
-            .cloned()
-            .collect();
+        let servers = servers(self.tabs.core_view(), window);
         if servers.is_empty() {
             return;
         }
@@ -249,6 +252,7 @@ mod tests {
     use super::*;
     use crate::app::commands::COMMANDS_QUEUE;
     use crate::app::dock::{TabData, Workspace};
+    use std::path::PathBuf;
 
     fn run(app: &mut App, ctx: &Context, what: &str, done: &dyn Fn(&mut App) -> bool) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -299,19 +303,265 @@ mod tests {
 
         // Kept among the servers, as the sidebar shows them.
         let window = app.tabs.current_window().number();
-        let servers: Vec<String> = app
-            .tabs
-            .core_view()
-            .window(window)
+        let servers: Vec<String> = servers(app.tabs.core_view(), window)
             .into_iter()
-            .flat_map(|window| window.sidebar.iter())
-            .flat_map(|section| section.items.iter())
-            .filter(|item| connection_of(&item.path).is_some())
-            .map(|item| item.title.clone())
+            .map(|item| item.title)
             .collect();
         assert_eq!(servers, ["Nowhere"]);
         app.tabs.send_to_core(Event::CancelConnect);
         assert!(app.tabs.core_view().connect.is_none());
+        while COMMANDS_QUEUE.pop().is_some() {}
+    }
+
+    /// The names the current tab lists, sorted.
+    fn names(app: &mut App) -> Vec<String> {
+        let tab = app.tabs.get_current_tab().expect("tab");
+        let mut names: Vec<String> = (0..tab.visible_entries.len())
+            .filter_map(|row| tab.entry_at(row).map(|entry| entry.file_name.to_owned()))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn select(app: &mut App, ctx: &Context, wanted: &[&str]) {
+        let tab = app.tabs.get_current_tab().expect("tab");
+        let rows: Vec<usize> = (0..tab.visible_entries.len())
+            .filter(|&row| {
+                tab.entry_at(row)
+                    .is_some_and(|entry| wanted.contains(&entry.file_name))
+            })
+            .collect();
+        tab.selection.set_rows(rows);
+        app.drain_command_queue(ctx);
+    }
+
+    fn shown(app: &mut App) -> String {
+        app.tabs
+            .get_current_tab()
+            .and_then(|tab| tab.current_path.single_path())
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    fn read(path: &std::path::Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, reason = "one story, told in order")]
+    fn a_real_server_is_trusted_browsed_copied_to_and_from_changed_and_forgotten() {
+        let _guard = egui_mev_test::snapshot_lock();
+        while COMMANDS_QUEUE.pop().is_some() {}
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .expect("temp dir")
+            .join(format!("dirfleet_server_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (served, local) = (root.join("served"), root.join("local"));
+        std::fs::create_dir_all(served.join("docs")).expect("creates");
+        std::fs::create_dir_all(&local).expect("creates");
+        std::fs::write(served.join("readme.txt"), "on the server").expect("writes");
+        std::fs::write(local.join("upload.txt"), "from here").expect("writes");
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let port = dirfleet_remote::test_server::serve(&runtime, &served, None);
+
+        // No state file in tests: passwords are kept in memory only.
+        let mut app = App {
+            tabs: Workspace::from_tabs(vec![TabData::from_path(&local)]),
+            ..Default::default()
+        };
+        let ctx = Context::default();
+        run(&mut app, &ctx, "listed", &|app| {
+            names(app) == ["upload.txt"]
+        });
+        let tab = app.tabs.get_current_index().expect("tab").number();
+
+        // Connect: the server's key is asked about in egui's dialog first.
+        send(Event::OpenConnect { tab, edit: None });
+        run(&mut app, &ctx, "asked", &|app| {
+            app.display_modal == Some(ModalWindow::Connect)
+        });
+        let fields = ConnectFields {
+            name: "Test server".into(),
+            scheme: dirfleet_core::location::Scheme::Sftp,
+            host: "127.0.0.1".into(),
+            port: port.to_string(),
+            user: "ann".into(),
+            ..app.tabs.core_view().connect.clone().expect("open").fields
+        };
+        app.tabs.send_to_core(Event::SetConnect { fields });
+        app.tabs.send_to_core(Event::SubmitConnect {
+            secret: Secret::new("wrong"),
+            remember: false,
+        });
+        run(&mut app, &ctx, "shown the key", &|app| {
+            app.display_modal == Some(ModalWindow::HostKey)
+        });
+        let key = app.tabs.core_view().host_key.clone().expect("a key");
+        assert_ne!(key.fingerprint, "");
+        app.tabs.send_to_core(Event::AcceptHostKey { accept: true });
+        run(&mut app, &ctx, "refused the password", &|app| {
+            app.tabs
+                .core_view()
+                .connect
+                .as_ref()
+                .is_some_and(|view| !view.busy && !view.error.is_empty())
+        });
+        app.tabs.send_to_core(Event::SubmitConnect {
+            secret: Secret::new("secret"),
+            remember: true,
+        });
+        run(&mut app, &ctx, "at the server's top", &|app| {
+            app.tabs.core_view().connect.is_none()
+                && shown(app).starts_with("sftp://")
+                && names(app) == ["docs", "readme.txt"]
+        });
+        let top = shown(&mut app);
+        let id = connection_of(&top).expect("a server");
+        let window = app.tabs.current_window().number();
+        let saved = |app: &App| -> Vec<(String, bool)> {
+            servers(app.tabs.core_view(), window)
+                .into_iter()
+                .map(|item| (item.title, item.eject.is_some()))
+                .collect()
+        };
+        assert_eq!(saved(&app), [("Test server".to_owned(), true)]);
+
+        // Browsed: into a folder of it and back.
+        select(&mut app, &ctx, &["docs"]);
+        let docs = {
+            let tab = app.tabs.get_current_tab().expect("tab");
+            let row = tab.selection.rows().next().expect("selected");
+            tab.entry_at(row)
+                .map(|entry| entry.to_entry())
+                .expect("entry")
+        };
+        crate::app::dock::MyTabViewer::activate_entry_for_test(&docs, tab);
+        run(&mut app, &ctx, "in docs", &|app| {
+            shown(app).ends_with("/docs") && names(app).is_empty()
+        });
+        app.tabs.send_to_core(Event::Back { tab });
+        run(&mut app, &ctx, "back", &|app| names(app).len() == 2);
+
+        // From the server: Copy to… a folder here.
+        select(&mut app, &ctx, &["readme.txt"]);
+        let paths = app.selected_paths();
+        app.transfer(&ctx, paths, local.clone(), false);
+        run(&mut app, &ctx, "brought here", &|_| {
+            read(&local.join("readme.txt")) == "on the server"
+        });
+        std::fs::remove_file(local.join("readme.txt")).expect("removes");
+
+        // Copied there, pasted here: kept in the app, not the clipboard.
+        app.copy_selection(crate::clipboard::Mode::Copy);
+        app.drain_command_queue(&ctx);
+        app.tabs.send_to_core(Event::Navigate {
+            tab,
+            path: local.to_string_lossy().into_owned(),
+        });
+        run(&mut app, &ctx, "here again", &|app| {
+            names(app) == ["upload.txt"]
+        });
+        app.paste_into(&ctx, local.clone());
+        run(&mut app, &ctx, "pasted from the server", &|_| {
+            read(&local.join("readme.txt")) == "on the server"
+        });
+
+        // To the server: Copy to… its folder.
+        run(&mut app, &ctx, "the paste listed", &|app| {
+            names(app).len() == 2
+        });
+        select(&mut app, &ctx, &["upload.txt"]);
+        let paths = app.selected_paths();
+        app.transfer(&ctx, paths, PathBuf::from(&top), false);
+        run(&mut app, &ctx, "sent there", &|_| {
+            read(&served.join("upload.txt")) == "from here"
+        });
+
+        // Disconnected, then back with the kept password.
+        send(Event::DisconnectServer { id: id.clone() });
+        app.drain_command_queue(&ctx);
+        assert_eq!(saved(&app), [("Test server".to_owned(), false)]);
+        app.tabs.send_to_core(Event::Navigate {
+            tab,
+            path: top.clone(),
+        });
+        run(&mut app, &ctx, "back on the server", &|app| {
+            shown(app) == top && names(app).len() == 3 && app.tabs.core_view().connect.is_none()
+        });
+
+        // Changes there: renamed, duplicated, a new folder, deleted for good.
+        select(&mut app, &ctx, &["upload.txt"]);
+        let from = app.selected_paths().pop().expect("selected");
+        app.submit_file_op(
+            &ctx,
+            crate::fileops::FileOp::Rename {
+                to: from.with_file_name("uploaded.txt"),
+                from,
+            },
+            crate::app::file_ops::AfterOp::Select,
+        );
+        run(&mut app, &ctx, "renamed there", &|app| {
+            served.join("uploaded.txt").is_file() && names(app).contains(&"uploaded.txt".to_owned())
+        });
+        select(&mut app, &ctx, &["readme.txt"]);
+        app.duplicate_selection(&ctx);
+        run(&mut app, &ctx, "duplicated there", &|_| {
+            std::fs::read_dir(&served).map_or(0, Iterator::count) == 4
+        });
+        let parent = PathBuf::from(&top);
+        app.submit_file_op(
+            &ctx,
+            crate::fileops::FileOp::NewFolder { parent },
+            crate::app::file_ops::AfterOp::Nothing,
+        );
+        run(&mut app, &ctx, "a new folder there", &|_| {
+            std::fs::read_dir(&served).map_or(0, Iterator::count) == 5
+        });
+        run(&mut app, &ctx, "listed", &|app| {
+            names(app).contains(&"uploaded.txt".to_owned()) && names(app).len() == 5
+        });
+        select(&mut app, &ctx, &["uploaded.txt"]);
+        app.trash_selection(&ctx);
+        run(&mut app, &ctx, "asked first", &|app| {
+            app.display_modal == Some(ModalWindow::ConfirmDelete)
+        });
+        assert!(app.pending_delete.permanent, "a server has no Trash");
+        let paths = std::mem::take(&mut app.pending_delete.paths);
+        app.display_modal = None;
+        app.submit_file_op(
+            &ctx,
+            crate::fileops::FileOp::Delete(paths),
+            crate::app::file_ops::AfterOp::Nothing,
+        );
+        run(&mut app, &ctx, "deleted there", &|_| {
+            !served.join("uploaded.txt").exists()
+        });
+
+        // Edited, then removed.
+        send(Event::OpenConnect {
+            tab,
+            edit: Some(id.clone()),
+        });
+        run(&mut app, &ctx, "editing", &|app| {
+            app.tabs
+                .core_view()
+                .connect
+                .as_ref()
+                .is_some_and(|view| view.editing)
+        });
+        assert_eq!(
+            app.tabs
+                .core_view()
+                .connect
+                .as_ref()
+                .map(|view| view.fields.host.clone()),
+            Some("127.0.0.1".to_owned())
+        );
+        app.tabs.send_to_core(Event::RemoveConnection { id });
+        app.tabs.send_to_core(Event::CancelConnect);
+        assert_eq!(saved(&app), []);
+        let _ = std::fs::remove_dir_all(&root);
         while COMMANDS_QUEUE.pop().is_some() {}
     }
 }

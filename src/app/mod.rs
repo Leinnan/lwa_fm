@@ -205,6 +205,11 @@ pub struct App {
     /// Clipboard sequence number when items were cut, to notice replacement.
     #[serde(skip)]
     cut_sequence: u64,
+    /// The clipboard's sequence number when items on a server were copied
+    /// or cut, which the core keeps (the system's clipboard can't), until
+    /// the clipboard takes something newer.
+    #[serde(skip)]
+    core_clip: Option<u64>,
     #[cfg(feature = "profiling")]
     #[serde(skip)]
     profiler_visible: bool,
@@ -594,6 +599,7 @@ impl Default for App {
             pending_drop: None,
             pending_transfer: None,
             cut_sequence: 0,
+            core_clip: None,
             choose_folder: None,
             saved_editor: None,
             batch_rename: None,

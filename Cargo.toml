@@ -172,6 +172,9 @@ wgpu = { version = "30", default-features = false, features = ["vulkan", "gles"]
 
 [dev-dependencies]
 dirfleet_effects = { path = "crates/dirfleet_effects", features = ["test-support"] }
+# A real SFTP server for the remote tests.
+dirfleet_remote = { path = "crates/dirfleet_remote", features = ["test-server"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
 # Harnesses have no system font fallback, so the bundled symbols keep glyphs like the
 # saved-search star drawn the same on every machine. Not for release builds, where
 # these would win over system color emoji.

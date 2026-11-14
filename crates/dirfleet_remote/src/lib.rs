@@ -15,6 +15,14 @@ use std::time::Duration;
 
 mod sftp;
 mod store;
+#[cfg(feature = "test-server")]
+#[path = "../tests/support/server.rs"]
+#[allow(
+    clippy::too_long_first_doc_paragraph,
+    clippy::missing_panics_doc,
+    reason = "written for tests, where it panics when it can't serve"
+)]
+pub mod test_server;
 
 /// How long a server may take to answer before the call gives up.
 const ANSWER_WITHIN: Duration = Duration::from_secs(30);
