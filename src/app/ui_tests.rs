@@ -2871,7 +2871,7 @@ fn row_menu_asks_then_removes_and_updates_the_row() {
     wait(&mut harness, "the cache to go", |_| !incremental.exists());
     back_at_results(&mut harness);
     row_changes(&mut harness, row, &before);
-    assert!(project.join("target/debug/deps").is_dir());
+    assert!(project.join("target/debug/build").is_dir(), "the rest of the build stays");
     assert!(project.join("src/main.rs").is_file());
     cargo_build(&project);
 
@@ -3469,7 +3469,7 @@ fn folder_usage_and_rust_clean_through_the_app() {
     harness.get_by_label_contains("Delete ").click();
     let path = incremental.clone();
     wait(&mut harness, "the cache to go", |_| !path.exists());
-    assert!(project.join("target/debug/deps").is_dir());
+    assert!(project.join("target/debug/build").is_dir(), "the rest of the build stays");
     assert!(project.join("src/main.rs").is_file());
     build();
     assert!(incremental.is_dir());
