@@ -2921,10 +2921,12 @@ id = "archive.open_member"
 area = 24
 summary = "A file inside an archive is opened from a copy brought out of it"
 status = "open"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["a_file_in_an_archive_opens_from_a_copy_after_the_password_it_asks_for"]
 windows = "done"
 core_test = ["a_file_inside_an_archive_is_brought_out_to_be_opened"]
-notes = "Not in the egui app. Copies go under the system's temporary folder and are not cleared by the app. Quick Look, the inspector and thumbnails show nothing for such a file yet. Mac: opening a file inside an archive opens its copy; no Swift test, since it launches an app"
+notes = "Not in the egui app before the core. egui: a double click (or Open) inside an archive goes to the core, which opens the copy; in tests the core's Open is read instead of launching a program. Copies go under the system's temporary folder and are not cleared by the app. Quick Look, the inspector and thumbnails show nothing for such a file yet. Mac: opening a file inside an archive opens its copy; no Swift test, since it launches an app"
 
 [[feature]]
 id = "archive.readonly_gating"
@@ -2960,12 +2962,14 @@ id = "archive.password"
 area = 24
 summary = "An archive that needs a password asks for it when listed, when a file in it is opened and when it is extracted, then goes on"
 status = "done"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["a_file_in_an_archive_opens_from_a_copy_after_the_password_it_asks_for"]
 windows = "done"
 events = ["SubmitArchivePassword", "CancelArchivePassword"]
 core_test = ["an_archive_that_lists_nothing_without_its_password_asks_for_it", "opening_or_extracting_what_is_locked_asks_for_the_password_and_goes_on"]
 swift_test = ["testArchivesOpenAsFoldersAreExtractedMadeAndAskForTheirPassword"]
-notes = "Not in the egui app. The password is kept while the app runs and nowhere else, and never shows in a log. Windows: a dialog with a password box"
+notes = "Not in the egui app before the core. egui: the core's question as a dialog with a password box, saying when the last one did not fit. The password is kept while the app runs and nowhere else, and never shows in a log. Windows: a dialog with a password box"
 
 [[feature]]
 id = "archive.create"

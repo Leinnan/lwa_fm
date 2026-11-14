@@ -234,6 +234,9 @@ pub struct Workspace {
     selections: std::collections::HashMap<TabId, (Vec<u32>, Vec<u32>)>,
     /// The core's requests for a folder, waiting for the system's panel.
     folder_picks: Vec<crux_core::Request<dirfleet_core::app::PickFolder>>,
+    /// What the core opened with other programs, which tests launch not.
+    #[cfg(test)]
+    pub opened: Vec<String>,
     /// What the core's rows add to each shown tab's entries.
     pub core_cells: std::collections::HashMap<TabId, CoreCells>,
     /// The rows last said to be in view of each tab, `(first, count)`.
@@ -277,6 +280,8 @@ impl Workspace {
             core_searches: std::collections::HashMap::new(),
             core_cells: std::collections::HashMap::new(),
             folder_picks: Vec::new(),
+            #[cfg(test)]
+            opened: Vec::new(),
             viewports: std::collections::HashMap::new(),
             follows: Vec::new(),
             current: WindowId::MAIN,
@@ -309,6 +314,12 @@ impl Workspace {
                     opened = NonZeroU32::new(request.operation.window).map(WindowId::new);
                 }
                 Effect::PickFolder(request) => self.folder_picks.push(request),
+                #[cfg(test)]
+                Effect::System(request) => {
+                    if let dirfleet_core::app::SystemOp::Open(paths) = &request.operation {
+                        self.opened.extend(paths.iter().cloned());
+                    }
+                }
                 // The shell's other requests come with the features that make them.
                 _ => {}
             }
@@ -341,8 +352,10 @@ impl Workspace {
     /// Called at the start of every frame: takes what the core's handlers
     /// did since the last one.
     pub fn begin_frame(&mut self, ctx: &egui::Context) {
-        if self.core.begin_frame(ctx) {
-            self.take_shell_effects();
+        let rendered = self.core.begin_frame(ctx);
+        // Not every request of the shell comes with a render.
+        self.take_shell_effects();
+        if rendered {
             self.sync();
         }
     }

@@ -87,14 +87,30 @@ impl CoreLink {
         let keeps_state = state_file.is_some();
         let router = EffectRouter::new(Core::<DirFleet>::new(), move |routes: EguiRoutes| {
             let handlers = Handlers::new(&routes.router, state_file);
-            move |effect| match handlers.handle(effect) {
-                Some(Effect::Render(_)) => routes.repaint.request(),
-                Some(effect) => {
-                    if let Ok(mut outbox) = routes.outbox.lock() {
-                        outbox.push(effect);
+            move |effect: Effect| {
+                // Tests launch no programs: what the core opens is left for
+                // them to read, as the shell's.
+                #[cfg(test)]
+                let effect = match effect {
+                    Effect::System(request)
+                        if matches!(request.operation, dirfleet_core::app::SystemOp::Open(_)) =>
+                    {
+                        Effect::System(request)
                     }
+                    effect => match handlers.handle(effect) {
+                        Some(effect) => effect,
+                        None => return,
+                    },
+                };
+                #[cfg(not(test))]
+                let Some(effect) = handlers.handle(effect) else {
+                    return;
+                };
+                if matches!(effect, Effect::Render(_)) {
+                    routes.repaint.request();
+                } else if let Ok(mut outbox) = routes.outbox.lock() {
+                    outbox.push(effect);
                 }
-                None => {}
             }
         });
         // The egui app binds the shortcuts written for other systems on a
