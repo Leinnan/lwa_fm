@@ -285,12 +285,43 @@ impl App {
         tab.entry_at(row).map(|entry| entry.get_path())
     }
 
-    /// Puts the selected items on the system clipboard.
+    /// Whether the active tab shows a folder on a server, where the core
+    /// does what egui does on this machine.
+    fn on_server(&mut self) -> bool {
+        self.current_folder().is_some_and(|folder| {
+            dirfleet_core::Location::parse(&folder.to_string_lossy()).kind()
+                == dirfleet_core::location::LocationKind::Remote
+        })
+    }
+
+    /// Puts the selected items on the system clipboard, or has the core
+    /// keep them when they are on a server.
     pub(crate) fn copy_selection(&mut self, mode: clipboard::Mode) {
         let paths = self.selected_paths();
         if paths.is_empty() {
             return;
         }
+        if self.on_server()
+            && let Some(tab) = self.tabs.get_current_index()
+        {
+            self.tabs.sync_selections();
+            let tab = tab.number();
+            self.tabs.send_to_core(if mode == clipboard::Mode::Cut {
+                dirfleet_core::app::Event::CutSelection { tab }
+            } else {
+                dirfleet_core::app::Event::CopySelection { tab }
+            });
+            let sequence = clipboard::sequence_number();
+            self.core_clip = Some(sequence);
+            self.cut_sequence = sequence;
+            self.tabs.cut = if mode == clipboard::Mode::Cut {
+                Arc::new(paths.into_iter().collect())
+            } else {
+                Arc::default()
+            };
+            return;
+        }
+        self.core_clip = None;
         if let Err(error) = clipboard::write_files(&paths, mode) {
             toast!(Error, "Could not use the clipboard: {error}");
             return;
@@ -306,6 +337,24 @@ impl App {
     /// Pastes the clipboard's files into `folder`: a copy, or a move when
     /// they were cut.
     pub(crate) fn paste_into(&mut self, ctx: &Context, folder: PathBuf) {
+        // What the core keeps from a server, while nothing newer came.
+        if let Some(sequence) = self.core_clip.take()
+            && sequence == clipboard::sequence_number()
+            && let Some(tab) = self.tabs.get_current_index()
+        {
+            // A cut moves once; a copy pastes again.
+            if self.tabs.cut.is_empty() {
+                self.core_clip = Some(sequence);
+            } else {
+                self.tabs.cut = Arc::default();
+            }
+            self.tabs
+                .send_to_core(dirfleet_core::app::Event::PasteInto {
+                    tab: tab.number(),
+                    folder: folder.to_string_lossy().into_owned(),
+                });
+            return;
+        }
         let Some((paths, mode)) = clipboard::read_files() else {
             toast!(Info, "There are no files on the clipboard.");
             return;
@@ -350,6 +399,11 @@ impl App {
     }
 
     pub(crate) fn trash_selection(&mut self, ctx: &Context) {
+        // A server has no Trash: what is removed there is gone, so ask.
+        if self.on_server() {
+            self.confirm_delete_selection();
+            return;
+        }
         let paths = self.selected_paths();
         if paths.is_empty() {
             return;
@@ -659,6 +713,14 @@ impl App {
     }
 
     pub(crate) fn duplicate_selection(&mut self, ctx: &Context) {
+        if self.on_server()
+            && let Some(tab) = self.tabs.get_current_index()
+        {
+            self.tabs.sync_selections();
+            self.tabs
+                .send_to_core(dirfleet_core::app::Event::Duplicate { tab: tab.number() });
+            return;
+        }
         let paths = self.selected_paths();
         if !paths.is_empty() {
             self.submit_file_op(ctx, FileOp::Duplicate(paths), AfterOp::Select);

@@ -14,10 +14,15 @@ impl App {
     /// archive password it waits for, the Connect dialog, or the current
     /// tab's Compress dialog.
     pub(crate) fn follow_core_dialogs(&mut self) {
+        let view = self.tabs.core_view();
+        // A server's key is asked about while its Connect dialog is open,
+        // which comes back once the key is answered.
+        if view.host_key.is_some() && self.display_modal == Some(ModalWindow::Connect) {
+            self.display_modal = Some(ModalWindow::HostKey);
+        }
         if self.display_modal.is_some() {
             return;
         }
-        let view = self.tabs.core_view();
         if view.host_key.is_some() {
             self.display_modal = Some(ModalWindow::HostKey);
         } else if view.archive_password.is_some() {

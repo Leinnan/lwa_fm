@@ -3000,88 +3000,102 @@ windows = "done"
 events = ["OpenConnect", "SetConnect", "SubmitConnect", "CancelConnect"]
 core_test = ["a_server_is_connected_to_from_a_dialog_saved_and_shown_in_the_tab"]
 swift_test = ["testAServerIsConnectedTrustedBrowsedCopiedToAndFromAndChanged"]
-notes = "Not in the egui app before the core. egui: Connect to server… (and Edit this server… on one) in the toolbar's More menu and the core's dialog; the server's key is asked about in a dialog of its own (no egui test). SFTP logs in with a password or a key file (the password then unlocks the key); no agent yet. Windows: Connect to Server… in the More menu. Mac: Go > Connect to Server… (⌘K) and the More menu. `just apple-test` starts dirfleet_remote's test SFTP server (examples/sftp_server.rs) for the Swift test"
+notes = "Not in the egui app before the core. egui: Connect to server… (and Edit this server… on one) in the toolbar's More menu and the core's dialog; the server's key is asked about in a dialog of its own. SFTP logs in with a password or a key file (the password then unlocks the key); no agent yet. Windows: Connect to Server… in the More menu. Mac: Go > Connect to Server… (⌘K) and the More menu. `just apple-test` starts dirfleet_remote's test SFTP server (examples/sftp_server.rs) for the Swift test"
 
 [[feature]]
 id = "remote.host_key"
 area = 25
 summary = "An SFTP server's key is shown before it is trusted, and asked about again if it changes"
 status = "done"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["a_real_server_is_trusted_browsed_copied_to_and_from_changed_and_forgotten"]
 windows = "done"
 events = ["AcceptHostKey"]
 core_test = ["a_server_is_connected_to_from_a_dialog_saved_and_shown_in_the_tab"]
 swift_test = ["testAServerIsConnectedTrustedBrowsedCopiedToAndFromAndChanged"]
-notes = "Not in the egui app. The accepted fingerprint is kept with the saved connection; ~/.ssh/known_hosts is neither read nor written. Mac: a question showing the fingerprint"
+notes = "Not in the egui app before the core. egui: the core's question as a dialog showing the fingerprint, over the Connect dialog that led to it; the egui test connects to dirfleet_remote's test SFTP server. The accepted fingerprint is kept with the saved connection; ~/.ssh/known_hosts is neither read nor written. Mac: a question showing the fingerprint"
 
 [[feature]]
 id = "remote.saved_connections"
 area = 25
 summary = "Connections are saved without their passwords and stand among the drives; one can be left, edited or removed"
 status = "done"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["a_real_server_is_trusted_browsed_copied_to_and_from_changed_and_forgotten"]
 windows = "done"
 events = ["RemoveConnection", "DisconnectServer"]
 core_test = ["a_server_is_connected_to_from_a_dialog_saved_and_shown_in_the_tab", "a_tab_whose_server_is_not_connected_connects_with_the_kept_password"]
 swift_test = ["testAServerIsConnectedTrustedBrowsedCopiedToAndFromAndChanged"]
-notes = "Not in the egui app. egui (drawn, not yet tested): the sidebar's Servers, with Disconnect and Edit server… in a server's menu; no egui test of Disconnect. Windows: a server's sidebar row has Disconnect where a drive has Eject; Edit This Server… in the More menu while a tab is on it, with Remove in that dialog. Mac: servers stand among the drives with Disconnect; Edit This Server… in the Go and More menus"
+notes = "Not in the egui app before the core. egui: the sidebar's Servers (the core's saved connections among the drives), with Disconnect and Edit server… in a server's menu, and Remove in the dialog. Windows: a server's sidebar row has Disconnect where a drive has Eject; Edit This Server… in the More menu while a tab is on it, with Remove in that dialog. Mac: servers stand among the drives with Disconnect; Edit This Server… in the Go and More menus"
 
 [[feature]]
 id = "remote.credentials"
 area = 25
 summary = "A server's password is kept in the system's keychain when asked to, and used when a tab needs the server again"
 status = "done"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["a_real_server_is_trusted_browsed_copied_to_and_from_changed_and_forgotten"]
 windows = "done"
 core_test = ["a_tab_whose_server_is_not_connected_connects_with_the_kept_password"]
 swift_test = ["testAServerIsConnectedTrustedBrowsedCopiedToAndFromAndChanged"]
-notes = "Not in the egui app. Windows Credential Manager through the keyring crate; nothing has stored or read a real password in a test. Mac: \"Remember in the keychain\" in the dialog; keyring 4 registers the macOS Keychain itself. The Swift test keeps the password in memory (no state file), so the real Keychain is not touched"
+notes = "Not in the egui app before the core. egui: \"Remember the password\" in the Connect dialog; tests keep no state file, so the password stays in memory. Windows Credential Manager through the keyring crate; nothing has stored or read a real password in a test. Mac: \"Remember in the keychain\" in the dialog; keyring 4 registers the macOS Keychain itself. The Swift test keeps the password in memory (no state file), so the real Keychain is not touched"
 
 [[feature]]
 id = "remote.browse"
 area = 25
 summary = "A server's folders list like any folder's, and a file there opens from a copy brought over"
 status = "done"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["a_real_server_is_trusted_browsed_copied_to_and_from_changed_and_forgotten"]
 windows = "done"
 core_test = ["a_tab_whose_server_is_not_connected_connects_with_the_kept_password"]
 swift_test = ["testAServerIsConnectedTrustedBrowsedCopiedToAndFromAndChanged"]
-notes = "Not in the egui app. egui (drawn, not yet tested): the tab follows onto a server as into an archive, but no test reaches a real server. A server's tab does not refresh by itself, only after something the app did there."
+notes = "Not in the egui app before the core. egui: the tab follows onto a server as into an archive and draws the core's listing; a file there opens as one in an archive does. A server's tab does not refresh by itself, only after something the app did there."
 
 [[feature]]
 id = "remote.transfer"
 area = 25
 summary = "Files and folders are copied and moved to, from and between servers, queued, paused, stopped and checked like any copy"
 status = "done"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["a_real_server_is_trusted_browsed_copied_to_and_from_changed_and_forgotten"]
 windows = "done"
 core_test = ["what_is_copied_on_a_server_is_kept_and_pasted_unless_the_clipboard_took_something_newer"]
 swift_test = ["testAServerIsConnectedTrustedBrowsedCopiedToAndFromAndChanged"]
 windows_test = ["on_a_server_entries_are_renamed_removed_copied_and_moved_but_handed_to_no_program"]
-notes = "Not in the egui app. Not undoable. A move within one server is a rename where the server has one, and a copy with the original removed where it has not (FTP, S3). WebDAV takes a file in one piece: over 1 GB is refused. Windows: Copy To, Move To, paste and a drop of this machine's files; a server's entries can't be dragged out."
+notes = "Not in the egui app before the core. egui: Copy to and Move to, a paste and a drop run as egui's operations through the core, whose runner reaches servers. Not undoable. A move within one server is a rename where the server has one, and a copy with the original removed where it has not (FTP, S3). WebDAV takes a file in one piece: over 1 GB is refused. Windows: Copy To, Move To, paste and a drop of this machine's files; a server's entries can't be dragged out."
 
 [[feature]]
 id = "remote.changes"
 area = 25
 summary = "On a server items are renamed, duplicated, deleted for good and new folders and files made; there is no Recycle Bin"
 status = "done"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["a_real_server_is_trusted_browsed_copied_to_and_from_changed_and_forgotten"]
 windows = "done"
 core_test = ["a_server_s_items_are_made_renamed_copied_beside_and_removed_there"]
 swift_test = ["testAServerIsConnectedTrustedBrowsedCopiedToAndFromAndChanged"]
 windows_test = ["on_a_server_entries_are_renamed_removed_copied_and_moved_but_handed_to_no_program"]
-notes = "Not in the egui app. Not undoable. Windows: Delete asks first and then removes for good; several items are not renamed at once there. Mac: Delete… asks first, then removes for good"
+notes = "Not in the egui app before the core. egui: rename, new folder and file and Delete permanently run as egui's operations through the core; Duplicate goes to the core's own; Delete (to the Trash) asks to delete for good instead. Not undoable. Windows: Delete asks first and then removes for good; several items are not renamed at once there. Mac: Delete… asks first, then removes for good"
 
 [[feature]]
 id = "remote.clipboard"
 area = 25
 summary = "Copy and cut on a server are kept in the app and pasted anywhere, until the system's clipboard takes something newer"
 status = "done"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["a_real_server_is_trusted_browsed_copied_to_and_from_changed_and_forgotten"]
 windows = "done"
 core_test = ["what_is_copied_on_a_server_is_kept_and_pasted_unless_the_clipboard_took_something_newer"]
 swift_test = ["testAServerIsConnectedTrustedBrowsedCopiedToAndFromAndChanged"]
-notes = "Not in the egui app. The system's clipboard takes only files of this machine, so other programs can't paste a server's items."
+notes = "Not in the egui app before the core. egui: Copy and Cut on a server go to the core (CopySelection, CutSelection), and the next paste to it (PasteInto) while the clipboard's count is unchanged. The system's clipboard takes only files of this machine, so other programs can't paste a server's items."
 
 
 # 6. Search (continued): inside files

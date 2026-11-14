@@ -26,6 +26,13 @@ russh-sftp = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util"] }
 futures = "0.3"
 log = "0.4"
+# For `test-server` only.
+rand = { version = "0.10", features = ["thread_rng"], optional = true }
+
+[features]
+# The test SFTP server (tests/support/server.rs) as `test_server`, for
+# other crates' tests.
+test-server = ["dep:rand"]
 
 [dev-dependencies]
 tempfile = "3"
