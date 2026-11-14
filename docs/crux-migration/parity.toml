@@ -710,12 +710,12 @@ id = "workspace.start_folder"
 area = 4
 summary = "A folder given at launch replaces the saved windows"
 egui_ref = "src/app/mod.rs:1610"
-status = "open"
+status = "done"
 windows = "done"
 windows_test = ["a_bare_argument_is_the_folder"]
 core_test = ["a_folder_the_app_was_started_with_replaces_the_saved_windows"]
-swift_test = ["testOpensTheGivenFolderAndItsSubfolder"]
-notes = "Mac: -folder; its UI test is written but needs UI automation allowed to run"
+swift_test = ["testAFolderGivenAtLaunchReplacesTheSavedWindows", "testOpensTheGivenFolderAndItsSubfolder"]
+notes = "Mac: -folder, read from the argument domain; a Swift test passes it that way and checks the saved windows stay closed. The UI test needs UI automation allowed to run"
 
 [[feature]]
 id = "workspace.start_home"
@@ -798,9 +798,11 @@ id = "nav.mouse_buttons"
 area = 4
 summary = "Mouse back/forward buttons"
 egui_ref = "src/app/keymap.rs:196"
-status = "open"
+status = "done"
+core_test = ["back_and_forward_return_to_where_you_were"]
+swift_test = ["testTheMouseSideButtonsGoBackAndForward"]
 windows = "done"
-notes = "Mac: buttons 4 and 5 go back and forward in the window's tab (a local event monitor); not tried with a real mouse"
+notes = "Mac: buttons 4 and 5 go back and forward in the window's tab (a local event monitor); the Swift test sends it the system's own button events, not a real mouse"
 
 [[feature]]
 id = "nav.recent"
@@ -858,10 +860,12 @@ id = "path.breadcrumbs.collapse"
 area = 5
 summary = "Crumbs collapse into a '…' menu; anchor menu lists enclosing folders"
 egui_ref = "src/app/breadcrumbs.rs:159"
-status = "open"
+status = "done"
+core_test = ["the_path_bar_shows_crumbs_and_a_crumb_s_subfolders"]
+swift_test = ["testCrumbsFoldInTheMiddleWhenTheyDontFitAndTheFolderStaysShown"]
 windows = "done"
 windows_test = ["the_middle_folds_first_and_the_folder_shown_stays", "crumbs_that_fit_all_show"]
-notes = "The anchor's menu lists the folders above; when crumbs don't fit, the middle ones fold into a '…' menu (ViewThatFits), seen in a narrow window. No Swift test measures layout"
+notes = "The anchor's menu lists the folders above; when crumbs don't fit, the middle ones fold into a '…' menu, and narrower still the row is cut on the left so the folder shown stays. PathBar.fit decides it from the measured titles, which the Swift test checks"
 
 [[feature]]
 id = "path.breadcrumbs.chevron"
@@ -1341,7 +1345,7 @@ egui_ref = "src/app/file_ops.rs:541"
 status = "done"
 windows = "done"
 events = ["CopyTo", "MoveTo"]
-core_test = ["copying_asks_how_clashing_names_go_and_copies_into_the_same_folder_duplicate"]
+core_test = ["copying_asks_how_clashing_names_go_and_copies_into_the_same_folder_duplicate", "copies_asked_for_while_names_are_checked_wait_their_turn"]
 swift_test = ["testFileOperationsChangeTheDiskAndUndoReverts"]
 notes = "The worker moved to dirfleet_effects::fileops; egui uses it too"
 
@@ -1469,11 +1473,12 @@ id = "fileops.trash"
 area = 9
 summary = "Move to Trash (Del) with an optional confirmation"
 egui_ref = "src/app/file_ops.rs:348"
-status = "open"
+status = "done"
+swift_test = ["testItemsGoToTheTrashAreDeletedThereAndTheTrashIsEmptied"]
 windows = "done"
 events = ["TrashSelection"]
 core_test = ["trash_delete_and_duplicate_act_on_the_selection_but_not_in_the_trash"]
-notes = "Core and File ▸ Move to Trash (⌘⌫, Delete key) are in; on macOS the trash crate drives Finder, which asks for Automation permission, so no automated test trashes"
+notes = "Core and File ▸ Move to Trash (⌘⌫, Delete key) are in. The Swift test runs with the effects' stand-in Trash (DIRFLEET_SYSTEM_STAND_IN), since the real one goes through Finder, which asks for Automation permission"
 
 [[feature]]
 id = "fileops.delete"
@@ -1611,22 +1616,24 @@ id = "trash.empty"
 area = 10
 summary = "Empty the Trash (via Finder)"
 egui_ref = "src/fileops/trash_bin.rs:198"
-status = "open"
+status = "done"
+swift_test = ["testItemsGoToTheTrashAreDeletedThereAndTheTrashIsEmptied"]
 windows = "done"
 events = ["EmptyTrash"]
 core_test = ["emptying_the_trash_asks_the_effects_and_folders_cannot_be_purged"]
-notes = "Core and Mac UI (File ▸ Empty Trash… ⇧⌘⌫, toolbar, confirmation) are in; no Swift test empties a real Trash, so it stays open until the XCUITest target (P0.7) can check it on disk"
+notes = "Core and Mac UI (File ▸ Empty Trash… ⇧⌘⌫, toolbar, confirmation) are in; the Swift test empties the stand-in Trash, as Finder isn't asked in tests"
 
 [[feature]]
 id = "trash.purge"
 area = 10
 summary = "Delete selected Trash items permanently"
 egui_ref = "src/fileops/trash_bin.rs:25"
-status = "open"
+status = "done"
+swift_test = ["testItemsGoToTheTrashAreDeletedThereAndTheTrashIsEmptied"]
 windows = "done"
 events = ["PurgeSelection"]
 core_test = ["deleting_trashed_items_for_good_lists_the_trash_again"]
-notes = "Core and Mac UI (File ▸ Delete Immediately… ⌥⌘⌫, row menu, confirmation) are in; waits for an on-disk XCUITest like trash.empty"
+notes = "Core and Mac UI (File ▸ Delete Immediately… ⌥⌘⌫, row menu, confirmation) are in; the Swift test deletes from the stand-in Trash"
 
 [[feature]]
 id = "trash.restore"
@@ -1810,10 +1817,11 @@ id = "open.default"
 area = 13
 summary = "Open files with the default app"
 egui_ref = "src/app/dock/entry_actions.rs:309"
-status = "open"
+status = "done"
+swift_test = ["testOpenShowInFinderGetInfoAndTerminalHandTheSelectionToTheSystem"]
 windows = "done"
 core_test = ["opening_a_file_hands_it_to_its_app_and_packages_open_too", "opening_several_folders_opens_tabs_and_files_open_together"]
-notes = "Core, effects (open crate) and Mac (double-click, File ▸ Open, row menu) are in; no Swift test launches apps, so it stays open until a UI test can check it"
+notes = "Core, effects (open crate) and Mac (double-click, File ▸ Open, row menu) are in; the Swift test checks what is handed over through the stand-in log, as no test launches apps"
 
 [[feature]]
 id = "open.history"
@@ -1867,43 +1875,47 @@ id = "open.reveal"
 area = 13
 summary = "Show in Finder"
 egui_ref = "src/app/menus.rs:22"
-status = "open"
+status = "done"
+swift_test = ["testOpenShowInFinderGetInfoAndTerminalHandTheSelectionToTheSystem"]
 windows = "done"
 events = ["RevealSelection"]
 core_test = ["reveal_info_terminal_and_copy_act_on_the_selection_or_the_folder"]
-notes = "Core, effects (open -R) and File ▸ Show in Finder (⌥⌘R) are in; no Swift test opens Finder"
+notes = "Core, effects (open -R) and File ▸ Show in Finder (⌥⌘R) are in; the Swift test checks the request through the stand-in log"
 
 [[feature]]
 id = "open.system_fm"
 area = 13
 summary = "Open in Finder"
 egui_ref = "src/app/menus.rs:11"
-status = "open"
+status = "done"
+swift_test = ["testOpenShowInFinderGetInfoAndTerminalHandTheSelectionToTheSystem"]
 events = ["OpenInFileManager"]
 core_test = ["a_path_from_a_crumb_is_revealed_opened_or_copied"]
-notes = "Open in Finder in every folder menu (sidebar rows, crumbs, the empty area); a package is shown in Finder rather than launched, as egui. No Swift test opens Finder"
+notes = "Open in Finder in every folder menu (sidebar rows, crumbs, the empty area); a package is shown in Finder rather than launched, as egui. The Swift test checks the request through the stand-in log"
 
 [[feature]]
 id = "open.terminal"
 area = 13
 summary = "Open in terminal"
 egui_ref = "src/app/settings.rs:233"
-status = "open"
+status = "done"
+swift_test = ["testOpenShowInFinderGetInfoAndTerminalHandTheSelectionToTheSystem"]
 windows = "done"
 events = ["OpenInTerminal"]
 core_test = ["reveal_info_terminal_and_copy_act_on_the_selection_or_the_folder"]
-notes = "Core, effects and File ▸ Open in Terminal are in; the terminal setting comes with settings (T11)"
+notes = "Core, effects and File ▸ Open in Terminal are in, with the terminal from settings; the Swift test checks the request through the stand-in log"
 
 [[feature]]
 id = "open.get_info"
 area = 13
 summary = "Get Info"
 egui_ref = "src/macos_tools.rs:56"
-status = "open"
+status = "done"
+swift_test = ["testOpenShowInFinderGetInfoAndTerminalHandTheSelectionToTheSystem"]
 windows = "done"
 events = ["GetInfo"]
 core_test = ["reveal_info_terminal_and_copy_act_on_the_selection_or_the_folder"]
-notes = "Core, effects (Finder via osascript) and File ▸ Get Info (⌘I) are in; no Swift test opens Finder"
+notes = "Core, effects (Finder via osascript) and File ▸ Get Info (⌘I) are in; the Swift test checks the request through the stand-in log"
 
 [[feature]]
 id = "open.windows_menu"
@@ -2920,11 +2932,12 @@ notes = "Not in the egui app before the core. egui: opening an archive (double c
 id = "archive.open_member"
 area = 24
 summary = "A file inside an archive is opened from a copy brought out of it"
-status = "open"
+status = "done"
+swift_test = ["testAFileInsideAnArchiveOpensFromACopyBroughtOut"]
 egui = "open"
 windows = "done"
 core_test = ["a_file_inside_an_archive_is_brought_out_to_be_opened"]
-notes = "Not in the egui app. Copies go under the system's temporary folder and are not cleared by the app. Quick Look, the inspector and thumbnails show nothing for such a file yet. Mac: opening a file inside an archive opens its copy; no Swift test, since it launches an app"
+notes = "Not in the egui app. Copies go under the system's temporary folder and are not cleared by the app. Quick Look, the inspector and thumbnails show nothing for such a file yet. Mac: opening a file inside an archive opens its copy; the Swift test reads the copy handed over through the stand-in log"
 
 [[feature]]
 id = "archive.readonly_gating"

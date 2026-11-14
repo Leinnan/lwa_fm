@@ -685,6 +685,13 @@ final class Core {
     }
 
     func confirm(_ message: String, detail: String, button: String) -> Bool {
+        confirmer(message, detail, button)
+    }
+
+    /// Asks a yes/no question with a destructive button. Tests answer it
+    /// themselves.
+    @ObservationIgnored var confirmer: @MainActor (_ message: String, _ detail: String, _ button: String) -> Bool = {
+        message, detail, button in
         let alert = NSAlert()
         alert.messageText = message
         alert.informativeText = detail

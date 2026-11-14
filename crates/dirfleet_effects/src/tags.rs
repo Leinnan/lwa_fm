@@ -381,14 +381,20 @@ mod tests {
         let store = TagStore::load(None);
         let _ = store.apply(&TagOp::Names(vec![(1, "Red".to_owned())]));
         let _ = store.apply(&TagOp::Set {
-            paths: vec!["/var/folders/x/a.txt".to_owned(), "/private/tmp/b.txt".to_owned()],
+            paths: vec![
+                "/var/folders/x/a.txt".to_owned(),
+                "/private/tmp/b.txt".to_owned(),
+            ],
             tag: 1,
             on: true,
         });
         let red = ["red".to_owned()];
         assert!(store.has_all("/private/var/folders/x/a.txt", &red));
         assert!(store.has_all("/tmp/b.txt", &red));
-        assert!(!store.has_all("/private/variable/a.txt", &red), "only the linked folders");
+        assert!(
+            !store.has_all("/private/variable/a.txt", &red),
+            "only the linked folders"
+        );
     }
 
     #[test]

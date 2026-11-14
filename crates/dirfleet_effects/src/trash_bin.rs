@@ -160,6 +160,9 @@ mod platform {
     use std::sync::Arc;
 
     fn trash_dir() -> anyhow::Result<PathBuf> {
+        if let Some(dir) = crate::stand_in::trash() {
+            return Ok(dir);
+        }
         directories::UserDirs::new()
             .map(|dirs| dirs.home_dir().join(".Trash"))
             .ok_or_else(|| anyhow::anyhow!("Could not find the home folder"))
@@ -231,6 +234,12 @@ mod platform {
     /// # Errors
     /// When an item cannot be deleted.
     pub fn empty() -> anyhow::Result<()> {
+        if let Some(dir) = crate::stand_in::trash() {
+            for entry in std::fs::read_dir(dir)?.flatten() {
+                crate::fs_ops::remove_any(&entry.path())?;
+            }
+            return Ok(());
+        }
         let status = std::process::Command::new("osascript")
             .args(["-e", "tell application \"Finder\" to empty trash"])
             .status()?;

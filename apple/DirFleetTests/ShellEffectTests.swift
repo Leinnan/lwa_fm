@@ -2085,6 +2085,259 @@ final class ShellEffectTests: XCTestCase {
         XCTAssertEqual(asked, [1, 1, 1])
     }
 
+    /// Runs the menu item titled `title`.
+    private func choose(_ entries: [MenuEntry], _ title: String, file: StaticString = #filePath, line: UInt = #line) {
+        guard let entry = entries.first(where: { $0.title == title }) else {
+            return XCTFail("no \(title) in \(entries.map(\.title))", file: file, line: line)
+        }
+        XCTAssertTrue(entry.enabled, "\(title) is enabled", file: file, line: line)
+        if case let .action(run) = entry.kind { run() }
+    }
+
+    /// A folder standing in for Finder, other apps and the Trash (see the
+    /// effects' `stand_in`): what would be handed over is logged there.
+    private func standIn() throws -> (dir: URL, log: () -> [String]) {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dirfleet_stand_in_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        setenv("DIRFLEET_SYSTEM_STAND_IN", dir.path, 1)
+        addTeardownBlock {
+            unsetenv("DIRFLEET_SYSTEM_STAND_IN")
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let log = {
+            ((try? String(contentsOf: dir.appendingPathComponent("system.log"), encoding: .utf8)) ?? "")
+                .split(separator: "\n").map(String.init)
+        }
+        return (dir, log)
+    }
+
+    func testOpenShowInFinderGetInfoAndTerminalHandTheSelectionToTheSystem() async throws {
+        let fm = FileManager.default
+        let system = try standIn()
+        let dir = fm.temporaryDirectory.appendingPathComponent("dirfleet_open_\(UUID().uuidString)")
+        try fm.createDirectory(at: dir.appendingPathComponent("photos"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        try Data("x".utf8).write(to: dir.appendingPathComponent("a.txt"))
+
+        let core = Core(picker: FakePicker(path: nil))
+        core.update(.newWindow(path: dir.path))
+        let active = { core.window(1)?.active }
+        try await waitFor("the folder") { active()?.totalRows == 2 }
+        let file = try XCTUnwrap(active()?.rows.first { $0.name == "a.txt" }?.index)
+        core.update(.click(tab: 1, row: file, command: false, shift: false))
+        try await waitFor("the file selected") { active()?.selectedCount == 1 }
+        let path = try XCTUnwrap(active()?.path).appending("/a.txt")
+        let row = { FileMenus.row(core: core, tab: active()!) }
+
+        // Double-click, File ▸ Open and the row menu all send Open.
+        core.update(.openRow(tab: 1, row: file))
+        try await waitFor("opened") { system.log().count == 1 }
+        choose(row(), "Open")
+        choose(row(), "Show in Finder")
+        choose(row(), "Get Info")
+        core.run(.openInTerminal, tab: 1, window: 1)
+        try await waitFor("everything handed over") { system.log().count == 5 }
+        XCTAssertEqual(system.log(), [
+            "Open([\"\(path)\"])",
+            "Open([\"\(path)\"])",
+            "Reveal([\"\(path)\"])",
+            "GetInfo([\"\(path)\"])",
+            "Terminal { folder: \"\(active()!.path)\", app: \"\(core.view.settings.terminal)\" }",
+        ])
+
+        // A folder's own menu opens it in Finder or shows it there.
+        let photos = active()!.path.appending("/photos")
+        choose(FileMenus.folderActions(core: core, path: photos), "Open in Finder")
+        choose(FileMenus.folderActions(core: core, path: photos), "Show in Finder")
+        try await waitFor("the folder handed over") { system.log().count == 7 }
+        XCTAssertEqual(Array(system.log().suffix(2)), ["OpenFolder(\"\(photos)\")", "Reveal([\"\(photos)\"])"])
+    }
+
+    func testAFileInsideAnArchiveOpensFromACopyBroughtOut() async throws {
+        let fm = FileManager.default
+        let system = try standIn()
+        let dir = fm.temporaryDirectory.appendingPathComponent("dirfleet_member_\(UUID().uuidString)")
+        let docs = dir.appendingPathComponent("docs")
+        try fm.createDirectory(at: docs, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        try Data("inside".utf8).write(to: docs.appendingPathComponent("x.txt"))
+        try zip(["-r", "plain.zip", "docs"], in: dir)
+        try fm.removeItem(at: docs)
+
+        let core = Core(picker: FakePicker(path: nil))
+        core.update(.newWindow(path: dir.path))
+        let active = { core.window(1)?.active }
+        let row = { (name: String) in active()?.rows.first { $0.name == name }?.index }
+        try await waitFor("the folder") { row("plain.zip") != nil }
+        core.update(.openRow(tab: 1, row: try XCTUnwrap(row("plain.zip"))))
+        try await waitFor("the archive") { row("docs") != nil }
+        core.update(.openRow(tab: 1, row: try XCTUnwrap(row("docs"))))
+        try await waitFor("its folder") { row("x.txt") != nil }
+        core.update(.openRow(tab: 1, row: try XCTUnwrap(row("x.txt"))))
+        try await waitFor("the copy opened") { !system.log().isEmpty }
+
+        let line = try XCTUnwrap(system.log().first)
+        XCTAssertTrue(line.hasPrefix("Open([\""), line)
+        let copy = String(line.dropFirst("Open([\"".count).dropLast("\"])".count))
+        XCTAssertTrue(copy.hasSuffix("/x.txt"), copy)
+        XCTAssertFalse(copy.contains("plain.zip!"), "a real file, not a path inside the archive")
+        XCTAssertEqual(try String(contentsOfFile: copy, encoding: .utf8), "inside")
+    }
+
+    func testItemsGoToTheTrashAreDeletedThereAndTheTrashIsEmptied() async throws {
+        let fm = FileManager.default
+        let system = try standIn()
+        let trash = system.dir.appendingPathComponent("Trash")
+        let dir = fm.temporaryDirectory.appendingPathComponent("dirfleet_trashing_\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            try Data(name.utf8).write(to: dir.appendingPathComponent(name))
+        }
+        let inTrash = { (try? fm.contentsOfDirectory(atPath: trash.path))?.sorted() ?? [] }
+
+        let core = Core(picker: FakePicker(path: nil))
+        var asked: [String] = []
+        var answer = false
+        core.confirmer = { message, _, _ in
+            asked.append(message)
+            return answer
+        }
+        core.update(.newWindow(path: dir.path))
+        let active = { core.window(1)?.active }
+        let row = { (name: String) in active()?.rows.first { $0.name == name }?.index }
+        try await waitFor("the folder") { active()?.totalRows == 3 }
+        let select = { (name: String) in
+            core.update(.click(tab: 1, row: try XCTUnwrap(row(name)), command: false, shift: false))
+            try await self.waitFor("\(name) selected") { active()?.selectedCount == 1 }
+        }
+
+        // Move to Trash asks first when the setting says so; No keeps it.
+        var settings = core.view.settings
+        settings.confirmTrash = true
+        core.update(.changeSettings(settings: settings))
+        try await waitFor("asking") { core.view.settings.confirmTrash }
+        try await select("a.txt")
+        core.run(.moveToTrash, tab: 1, window: 1)
+        XCTAssertEqual(asked, ["Move this item to the \(core.view.trash.label)?"])
+        XCTAssertTrue(inTrash().isEmpty)
+        answer = true
+        core.run(.moveToTrash, tab: 1, window: 1)
+        try await waitFor("a.txt in the Trash") { inTrash() == ["a.txt"] && active()?.totalRows == 2 }
+        XCTAssertFalse(fm.fileExists(atPath: dir.appendingPathComponent("a.txt").path))
+        try await select("b.txt")
+        core.run(.moveToTrash, tab: 1, window: 1)
+        try await waitFor("b.txt too") { inTrash() == ["a.txt", "b.txt"] }
+
+        // In the Trash, Delete Immediately removes the selected item for good.
+        core.update(.openTrash(tab: 1))
+        try await waitFor("the Trash listed") { active()?.inTrash == true && active()?.totalRows == 2 }
+        try await select("a.txt")
+        asked = []
+        choose(FileMenus.trashRow(core: core, tab: try XCTUnwrap(active())), "Delete Immediately…")
+        XCTAssertEqual(asked, ["Delete this item immediately?"])
+        try await waitFor("a.txt gone for good") { inTrash() == ["b.txt"] && active()?.totalRows == 1 }
+
+        // Empty Trash asks, then deletes everything in it.
+        asked = []
+        core.run(.emptyTrash, tab: 1, window: 1)
+        XCTAssertEqual(asked, ["Empty the \(core.view.trash.label)?"])
+        try await waitFor("the Trash empty") { inTrash().isEmpty && active()?.totalRows == 0 }
+        XCTAssertTrue(fm.fileExists(atPath: dir.appendingPathComponent("c.txt").path), "nothing else is touched")
+    }
+
+    func testTheMouseSideButtonsGoBackAndForward() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("dirfleet_mouse_\(UUID().uuidString)")
+        try fm.createDirectory(at: dir.appendingPathComponent("inside"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+
+        let core = Core(picker: FakePicker(path: nil))
+        core.update(.newWindow(path: dir.path))
+        let active = { core.window(1)?.active }
+        try await waitFor("the folder") { active()?.totalRows == 1 }
+        let top = try XCTUnwrap(active()?.path)
+        core.update(.openRow(tab: 1, row: 0))
+        try await waitFor("inside") { active()?.path.hasSuffix("/inside") == true }
+
+        func press(_ button: UInt32) throws -> NSEvent? {
+            let cg = try XCTUnwrap(CGEvent(
+                mouseEventSource: nil, mouseType: .otherMouseDown,
+                mouseCursorPosition: .zero, mouseButton: try XCTUnwrap(CGMouseButton(rawValue: button))
+            ))
+            let event = try XCTUnwrap(NSEvent(cgEvent: cg))
+            XCTAssertEqual(event.buttonNumber, Int(button))
+            return MouseButtons.Coordinator(core: core, tab: 1).handle(event)
+        }
+        XCTAssertNil(try press(3), "button 4 is taken")
+        try await waitFor("back") { active()?.path == top }
+        XCTAssertNil(try press(4), "button 5 is taken")
+        try await waitFor("forward") { active()?.path.hasSuffix("/inside") == true }
+        XCTAssertNotNil(try press(2), "the middle button passes on")
+    }
+
+    func testCrumbsFoldInTheMiddleWhenTheyDontFitAndTheFolderStaysShown() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("dirfleet_crumbs_\(UUID().uuidString)")
+        let deep = dir.appendingPathComponent("first folder/second folder/third folder/fourth folder")
+        try fm.createDirectory(at: deep, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+
+        let core = Core(picker: FakePicker(path: nil))
+        core.update(.newWindow(path: deep.path))
+        try await waitFor("the folder") { core.window(1)?.active.loading == false }
+        let crumbs = try XCTUnwrap(core.window(1)?.active.crumbs)
+        XCTAssertGreaterThan(crumbs.count, 4)
+        XCTAssertEqual(crumbs.last?.title, "fourth folder")
+
+        let wide = PathBar.fit(crumbs, width: 5000)
+        XCTAssertEqual(wide.folded, [], "crumbs that fit all show")
+        XCTAssertTrue(wide.fits)
+        // Some width shows the first and last two with the middle in "…".
+        let middle = try XCTUnwrap(stride(from: 5000, through: 50, by: -10).lazy.map {
+            PathBar.fit(crumbs, width: CGFloat($0))
+        }.first { !$0.folded.isEmpty })
+        XCTAssertEqual(middle.folded, Array(1 ..< crumbs.count - 2), "the middle folds first")
+        XCTAssertTrue(middle.fits)
+        // Narrower still, the row is cut on the left so the folder shown stays.
+        let narrow = PathBar.fit(crumbs, width: 40)
+        XCTAssertEqual(narrow.folded, Array(1 ..< crumbs.count - 2))
+        XCTAssertFalse(narrow.fits)
+    }
+
+    func testAFolderGivenAtLaunchReplacesTheSavedWindows() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("dirfleet_launch_\(UUID().uuidString)")
+        let saved = dir.appendingPathComponent("saved")
+        let given = dir.appendingPathComponent("given")
+        try fm.createDirectory(at: saved, withIntermediateDirectories: true)
+        try fm.createDirectory(at: given, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let stateFile = dir.appendingPathComponent("state.json").path
+
+        let first = Core(picker: FakePicker(path: nil), stateFile: stateFile)
+        var window: UInt32?
+        first.start(open: saved.path, home: dir.path) { window = $0 }
+        try await waitFor("the saved folder") {
+            (try? String(contentsOfFile: stateFile, encoding: .utf8))?.contains(saved.path) == true
+        }
+
+        // `-folder <path>` arrives in the argument domain, as on a real launch.
+        let arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        UserDefaults.standard.setVolatileDomain(
+            arguments.merging(["folder": given.path]) { $1 }, forName: UserDefaults.argumentDomain
+        )
+        defer { UserDefaults.standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain) }
+        XCTAssertEqual(launchFolder, given.path)
+
+        let second = Core(picker: FakePicker(path: nil), stateFile: stateFile)
+        var opened: UInt32?
+        second.start(open: launchFolder, home: dir.path) { opened = $0 }
+        try await waitFor("the given folder") { second.window(opened)?.active.path == given.path }
+        XCTAssertEqual(second.view.snapshot.count, 1, "the saved window is not restored")
+        _ = window
+    }
+
     func testTheTrashOffersNoEdits() async throws {
         let core = Core(picker: FakePicker(path: nil))
         core.update(.newWindow(path: NSHomeDirectory()))

@@ -153,6 +153,11 @@ fn copy_text(text: &str) -> Result<(), String> {
 /// # Errors
 /// Why the system could not do it.
 pub fn run(op: &SystemOp) -> Result<(), String> {
+    if !matches!(op, SystemOp::CopyText(_))
+        && let Some(logged) = crate::stand_in::log(&format!("{op:?}"))
+    {
+        return logged;
+    }
     match op {
         SystemOp::Open(paths) => open(paths),
         SystemOp::OpenWith { app, paths } => open_with(app, paths),

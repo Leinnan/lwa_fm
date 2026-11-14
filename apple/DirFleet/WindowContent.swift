@@ -252,7 +252,7 @@ private struct ToastStack: View {
 
 /// The mouse's back and forward buttons go back and forward in the window's
 /// focused tab.
-private struct MouseButtons: NSViewRepresentable {
+struct MouseButtons: NSViewRepresentable {
     let core: Core
     let tab: UInt32
 
@@ -260,12 +260,7 @@ private struct MouseButtons: NSViewRepresentable {
         let view = NSView()
         context.coordinator.monitor = NSEvent.addLocalMonitorForEvents(matching: .otherMouseDown) { event in
             guard event.window == view.window else { return event }
-            switch event.buttonNumber {
-            case 3: context.coordinator.step(back: true)
-            case 4: context.coordinator.step(back: false)
-            default: return event
-            }
-            return nil
+            return context.coordinator.handle(event)
         }
         return view
     }
@@ -292,8 +287,15 @@ private struct MouseButtons: NSViewRepresentable {
             self.tab = tab
         }
 
-        func step(back: Bool) {
-            core.update(back ? .back(tab: tab) : .forward(tab: tab))
+        /// Goes back on button 4 and forward on button 5 (numbered from 0
+        /// by AppKit); other buttons pass on.
+        func handle(_ event: NSEvent) -> NSEvent? {
+            switch event.buttonNumber {
+            case 3: core.update(.back(tab: tab))
+            case 4: core.update(.forward(tab: tab))
+            default: return event
+            }
+            return nil
         }
     }
 }

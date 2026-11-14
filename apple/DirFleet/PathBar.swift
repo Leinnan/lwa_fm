@@ -33,20 +33,22 @@ struct PathBar: View, Equatable {
     /// fold into a "…" menu between the first and the last two. If even
     /// those don't fit, the row is cut on the left: the folder you are in
     /// stays visible.
-    @ViewBuilder
     private func crumbRow(width: CGFloat) -> some View {
+        let fit = Self.fit(tab.crumbs, width: width)
         let all = Array(tab.crumbs.enumerated())
-        let full = Self.width(of: tab.crumbs, folded: false)
-        if full <= width || tab.crumbs.count <= 3 {
-            crumbs(all, folded: []).frame(width: width, alignment: full <= width ? .leading : .trailing).clipped()
-        } else {
-            crumbs(
-                all.filter { $0.offset == 0 || $0.offset >= tab.crumbs.count - 2 },
-                folded: Array(tab.crumbs[1 ..< tab.crumbs.count - 2])
-            )
-            .frame(width: width, alignment: Self.width(of: tab.crumbs, folded: true) <= width ? .leading : .trailing)
+        return crumbs(all.filter { !fit.folded.contains($0.offset) }, folded: fit.folded.map { tab.crumbs[$0] })
+            .frame(width: width, alignment: fit.fits ? .leading : .trailing)
             .clipped()
+    }
+
+    /// Which crumbs fold into the "…" menu at `width`, and whether what is
+    /// left fits; when it doesn't, the row is cut on the left.
+    static func fit(_ crumbs: [CrumbView], width: CGFloat) -> (folded: [Int], fits: Bool) {
+        let full = Self.width(of: crumbs, folded: false)
+        if full <= width || crumbs.count <= 3 {
+            return ([], full <= width)
         }
+        return (Array(1 ..< crumbs.count - 2), Self.width(of: crumbs, folded: true) <= width)
     }
 
     /// About how wide the crumbs are: each title in its font, plus its icon,

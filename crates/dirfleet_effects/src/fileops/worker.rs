@@ -718,7 +718,13 @@ impl Run<'_> {
         for path in paths {
             self.touch_parent(path);
         }
-        match trash::delete_all(paths) {
+        let trashed = crate::stand_in::trash().map_or_else(
+            || trash::delete_all(paths).map_err(|error| error.to_string()),
+            |trash| {
+                crate::stand_in::move_to_trash(&trash, paths).map_err(|error| error.to_string())
+            },
+        );
+        match trashed {
             Ok(()) => Some(Undo::Trashed(paths.to_vec())),
             Err(error) => {
                 self.errors
