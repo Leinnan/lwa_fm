@@ -319,7 +319,10 @@ pub(super) struct Files {
     cut_changes: Option<u64>,
     /// What was copied or cut on a server.
     clip: Option<Clip>,
-    pending: Option<PendingTransfer>,
+    /// Copies and moves waiting for their names to be checked, in the
+    /// order they were asked for; the first is the one being checked or
+    /// asked about.
+    pending: std::collections::VecDeque<PendingTransfer>,
     /// Finished operations, oldest first, at most [`ACTIVITY_KEPT`].
     activity: std::collections::VecDeque<Finished>,
     /// What the latest operations did, newest last, for Rust shells.
@@ -456,7 +459,7 @@ impl Files {
 
     pub(super) fn conflict(&self) -> Option<ConflictView> {
         // Asked only once names are known to clash.
-        let pending = self.pending.as_ref().filter(|p| !p.conflicts.is_empty())?;
+        let pending = self.pending.front().filter(|p| !p.conflicts.is_empty())?;
         Some(ConflictView {
             count: u32::try_from(pending.conflicts.len()).unwrap_or(u32::MAX),
             name: pending.conflicts.first().cloned().unwrap_or_default(),
@@ -917,23 +920,36 @@ impl DirFleet {
             }
             return Command::done();
         }
-        let check = FindConflicts {
-            srcs: srcs.clone(),
-            dst: dst.clone(),
-        };
-        model.files.pending = Some(PendingTransfer {
+        model.files.pending.push_back(PendingTransfer {
             srcs,
             dst,
             copy,
             tab,
             conflicts: Vec::new(),
         });
+        // One asked for while another is checked waits its turn.
+        if model.files.pending.len() == 1 {
+            Self::check_next(model)
+        } else {
+            Command::done()
+        }
+    }
+
+    /// Checks the names of the first waiting copy or move.
+    fn check_next(model: &Model) -> Command<Effect, Event> {
+        let Some(next) = model.files.pending.front() else {
+            return render();
+        };
+        let check = FindConflicts {
+            srcs: next.srcs.clone(),
+            dst: next.dst.clone(),
+        };
         Command::request_from_shell(check)
             .then_send(|conflicts| Event::ConflictsFound { conflicts })
     }
 
     fn start_pending(model: &mut Model, policy: ConflictPolicy) -> Command<Effect, Event> {
-        let Some(pending) = model.files.pending.take() else {
+        let Some(pending) = model.files.pending.pop_front() else {
             return render();
         };
         let op = if pending.copy {
@@ -949,7 +965,7 @@ impl DirFleet {
                 policy,
             }
         };
-        Self::run(model, op, Origin::User, Some(pending.tab), false)
+        Self::run(model, op, Origin::User, Some(pending.tab), false).and(Self::check_next(model))
     }
 
     /// The events of file operations, renames and the clipboard.
@@ -1121,7 +1137,7 @@ impl DirFleet {
             },
             Event::ConflictsFound { conflicts } => {
                 let clash = !conflicts.0.is_empty();
-                match model.files.pending.as_mut() {
+                match model.files.pending.front_mut() {
                     Some(pending) if clash => {
                         pending.conflicts = conflicts.0;
                         render()
@@ -1136,8 +1152,8 @@ impl DirFleet {
                     ConflictChoice::Skip => ConflictPolicy::Skip,
                     ConflictChoice::KeepBoth => ConflictPolicy::KeepBoth,
                     ConflictChoice::Cancel => {
-                        model.files.pending = None;
-                        return render();
+                        model.files.pending.pop_front();
+                        return render().and(Self::check_next(model));
                     }
                 };
                 Self::start_pending(model, policy)

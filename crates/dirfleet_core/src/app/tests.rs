@@ -4820,6 +4820,92 @@ fn copying_asks_how_clashing_names_go_and_copies_into_the_same_folder_duplicate(
     assert_eq!(app.view(&model).conflict, None);
 }
 
+#[test]
+fn copies_asked_for_while_names_are_checked_wait_their_turn() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    model.settings.queue_mode = QueueMode::Unlimited;
+    let tab = window(&app, &mut model);
+    open(
+        &app,
+        &mut model,
+        tab,
+        "/x",
+        &[entry("a", false), entry("b", false)],
+    );
+    let find = |cmd: &mut Command<Effect, Event>| {
+        cmd.effects().find_map(|effect| match effect {
+            Effect::FindConflicts(request) => Some(request),
+            _ => None,
+        })
+    };
+
+    click(&app, &mut model, tab, 0, false, false);
+    let mut first = app.update(
+        Event::CopyTo {
+            tab,
+            folder: "/y".into(),
+        },
+        &mut model,
+    );
+    let mut first_check = find(&mut first).expect("a's names are checked");
+    click(&app, &mut model, tab, 1, false, false);
+    let mut second = app.update(
+        Event::CopyTo {
+            tab,
+            folder: "/z".into(),
+        },
+        &mut model,
+    );
+    assert!(find(&mut second).is_none(), "b waits for a's check");
+
+    first_check
+        .resolve(Conflicts(Vec::new()))
+        .expect("resolves");
+    let event = first.events().next().expect("no clashes");
+    let mut cmd = app.update(event, &mut model);
+    let (op, mut second_check) = started_then_checked(&mut cmd);
+    assert_eq!(
+        op,
+        crate::fileops::FileOp::Copy {
+            srcs: vec![Path::new("/x").join("a")],
+            dst: PathBuf::from("/y"),
+            policy: crate::fileops::ConflictPolicy::KeepBoth
+        }
+    );
+    second_check
+        .resolve(Conflicts(Vec::new()))
+        .expect("resolves");
+    let event = cmd.events().next().expect("no clashes");
+    let mut cmd = app.update(event, &mut model);
+    assert_eq!(
+        file_ops(&mut cmd)[0].operation.op,
+        crate::fileops::FileOp::Copy {
+            srcs: vec![Path::new("/x").join("b")],
+            dst: PathBuf::from("/z"),
+            policy: crate::fileops::ConflictPolicy::KeepBoth
+        }
+    );
+}
+
+/// The file operation `cmd` starts and the name check it asks for next.
+fn started_then_checked(
+    cmd: &mut Command<Effect, Event>,
+) -> (crate::fileops::FileOp, Request<FindConflicts>) {
+    let (mut op, mut check) = (None, None);
+    for effect in cmd.effects() {
+        match effect {
+            Effect::RunFileOp(request) => op = Some(request.operation.op),
+            Effect::FindConflicts(request) => check = Some(request),
+            _ => {}
+        }
+    }
+    (
+        op.expect("an operation starts"),
+        check.expect("the next names are checked"),
+    )
+}
+
 /// The clipboard count a cut asks for, answered with `count`.
 fn count_clipboard(app: &DirFleet, model: &mut Model, mut cmd: Command<Effect, Event>, count: u64) {
     let mut request = cmd
@@ -12442,7 +12528,11 @@ fn a_shortcut_that_cannot_be_taken_is_refused_with_the_reason() {
     let command = CommandId::NewTab;
     let _ = app.update(Event::EditShortcut { command }, &mut model);
     // The key as this system shows it.
-    let down = if cfg!(target_os = "macos") { "↓" } else { "Down" };
+    let down = if cfg!(target_os = "macos") {
+        "↓"
+    } else {
+        "Down"
+    };
     for (text, reason) in [
         (
             "Down",
