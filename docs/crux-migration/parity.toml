@@ -3158,11 +3158,13 @@ id = "listing.columns.duration"
 area = 1
 summary = "A Duration column: how long a video or a sound plays, read for the files in view"
 status = "done"
-egui = "open"
+egui = "done"
+egui_on_core = true
+egui_test = ["a_video_s_duration_fills_its_column_once_shown"]
 windows = "done"
 core_test = ["the_dimensions_and_duration_columns_ask_about_the_media_in_view"]
 swift_test = ["testVideosGetADurationDimensionsAndAPoster"]
-notes = "Not in the egui app before the core. egui: drawn the same way as Dimensions, but no egui test (it needs FFmpeg's tools). No sort. Needs FFmpeg's tools, which the app fetches; what could not be read is asked again once they arrive. GIFs show no duration. Mac: in the header menu like any optional column; the Swift test skips without FFmpeg"
+notes = "Not in the egui app before the core. egui: offered in the header menu and filled from the core like Dimensions; the egui test makes a clip with Homebrew's FFmpeg and checks nothing without it. No sort. Needs FFmpeg's tools, which the app fetches; what could not be read is asked again once they arrive. GIFs show no duration. Mac: in the header menu like any optional column; the Swift test skips without FFmpeg"
 
 [[feature]]
 id = "inspector.media_info"

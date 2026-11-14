@@ -1855,6 +1855,63 @@ mod tests {
     }
 
     #[test]
+    fn a_video_s_duration_fills_its_column_once_shown() {
+        // Like the Mac's test, it needs FFmpeg's tools where Homebrew
+        // puts them; without them it checks nothing.
+        let ffmpeg = std::path::Path::new("/opt/homebrew/bin/ffmpeg");
+        if !ffmpeg.is_file() {
+            eprintln!("no FFmpeg at {}", ffmpeg.display());
+            return;
+        }
+        let _guard = lock();
+        let folder =
+            std::env::temp_dir().join(format!("dirfleet_core_duration_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).expect("creates");
+        let made = std::process::Command::new(ffmpeg)
+            .args(["-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc=duration=3:size=64x48:rate=10")
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(folder.join("clip.mp4"))
+            .status()
+            .expect("FFmpeg runs");
+        assert!(made.success());
+        let mut workspace = Workspace::from_tabs(vec![tab(&folder.to_string_lossy())]);
+        let id = workspace.get_current_index().expect("a tab");
+        let shared = listed(&mut workspace, id);
+        let data = workspace.get_tab_by_id(id).expect("tab");
+        data.set_listing(
+            Arc::clone(&shared.listing),
+            shared.order.to_vec(),
+            shared.order.to_vec(),
+        );
+        data.view.row_pitch = 20.0;
+        data.view.viewport_height = 200.0;
+
+        let mut columns = ListColumns::default();
+        columns.toggle(Column::Duration);
+        workspace.sync_core_rows(&columns, false);
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let duration = |workspace: &Workspace| {
+            workspace
+                .core_cells
+                .get(&id)
+                .and_then(|cells| cells.rows.get(&0))
+                .map(|row| row.duration.clone())
+                .unwrap_or_default()
+        };
+        while duration(&workspace).is_empty() {
+            assert!(std::time::Instant::now() < deadline, "never read");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            workspace.begin_frame(&ctx);
+        }
+        assert_eq!(duration(&workspace), "0:03");
+        let _ = std::fs::remove_dir_all(&folder);
+        drain();
+    }
+
+    #[test]
     fn what_gitignore_leaves_out_is_left_out_of_a_search_when_asked() {
         use crate::app::Search;
         let _guard = lock();
