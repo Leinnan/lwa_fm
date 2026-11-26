@@ -2,8 +2,8 @@
 //! and for the folder itself. They are described here as plain data, the same
 //! items in the same order as the Mac app's, and shown by [`crate::popup`].
 use dirfleet_core::app::{
-    CommandId, ComparePair, CompareView, Event, Keep, OtherPane, SidebarSectionView, TabViewModel,
-    ThumbnailChoice, ViewModel,
+    BashRuntime, CommandId, ComparePair, CompareView, Event, Keep, OtherPane, SidebarSectionView,
+    TabViewModel, ThumbnailChoice, ViewModel,
 };
 use dirfleet_core::view_settings::DisplayType;
 
@@ -186,6 +186,26 @@ impl Context<'_> {
             Self::send("Open With…", Event::OpenWith { tab }),
             self.command(CommandId::QuickLook),
         ];
+        if let Some(script) = &self.tab.bash_script {
+            entries.insert(
+                2,
+                Entry::Submenu {
+                    label: "Run with Bash".into(),
+                    entries: BashRuntime::ALL
+                        .into_iter()
+                        .map(|runtime| {
+                            Self::send(
+                                runtime.label(),
+                                Event::RunBash {
+                                    script: script.clone(),
+                                    runtime,
+                                },
+                            )
+                        })
+                        .collect(),
+                },
+            );
+        }
         entries.extend(self.extracting());
         entries.push(Entry::Separator);
         // What a scan found is not renamed, copied beside itself or packed.
@@ -807,6 +827,40 @@ mod tests {
             } if named == label => Some(&**event),
             _ => None,
         })
+    }
+
+    #[test]
+    fn the_bash_menu_sends_the_captured_script_and_chosen_runtime() {
+        use dirfleet_core::app::BashScript;
+
+        let shared = ViewModel::default();
+        let script = BashScript {
+            path: r"C:\work\nested\build.sh".into(),
+            folder: r"C:\work".into(),
+        };
+        let mut tab = TabViewModel {
+            selected_count: 1,
+            ..TabViewModel::default()
+        };
+        let submenu = |entries: Vec<Entry>| {
+            entries.into_iter().find_map(|entry| match entry {
+                Entry::Submenu { label, entries } if label == "Run with Bash" => Some(entries),
+                _ => None,
+            })
+        };
+        assert!(submenu(context(&shared, &tab).selection()).is_none());
+
+        tab.bash_script = Some(script.clone());
+        let runtimes = submenu(context(&shared, &tab).selection()).expect("Bash context menu");
+        for runtime in BashRuntime::ALL {
+            assert_eq!(
+                sends(&runtimes, runtime.label()),
+                Some(&Event::RunBash {
+                    script: script.clone(),
+                    runtime
+                }),
+            );
+        }
     }
 
     #[test]

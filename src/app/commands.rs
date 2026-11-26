@@ -2,7 +2,12 @@ use crate::app::dock::{TabId, WindowId};
 use crate::app::{DataSource, dock::CurrentPath};
 use crossbeam::queue::SegQueue;
 use std::cell::Cell;
-use std::{borrow::Cow, fmt::Display, path::PathBuf, str::FromStr};
+use std::{
+    borrow::Cow,
+    fmt::Display,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
 pub static COMMANDS_QUEUE: std::sync::LazyLock<CommandQueue> =
     std::sync::LazyLock::new(CommandQueue::default);
@@ -195,6 +200,8 @@ pub enum ActionToPerform {
     ViewSettingsChanged(DataSource),
     /// Open the specified path in the system's default application.
     SystemOpen(Cow<'static, str>),
+    /// Open a shell script in its default application with its pane's directory.
+    OpenBashScript(dirfleet_core::app::BashScript),
     /// Run an app-wide command, the same one its keyboard shortcut runs.
     RunCommand(crate::app::keymap::Command),
     /// Run a file operation on the background worker.
@@ -271,6 +278,17 @@ pub enum ActionToPerform {
 }
 
 impl ActionToPerform {
+    pub(crate) fn open_file(path: String, folder: Option<&Path>) -> Self {
+        if cfg!(windows)
+            && dirfleet_core::Location::parse(&path).as_local().is_some()
+            && let Some(script) =
+                dirfleet_core::app::BashScript::from_path(Path::new(&path), folder)
+        {
+            return Self::OpenBashScript(script);
+        }
+        Self::SystemOpen(path.into())
+    }
+
     pub fn schedule(self) {
         COMMANDS_QUEUE.push(self);
     }
@@ -319,6 +337,9 @@ impl From<&ActionToPerform> for Cow<'static, str> {
                 }
             }
             ActionToPerform::SystemOpen(path) => Cow::Owned(format!("Open {path}")),
+            ActionToPerform::OpenBashScript(script) => {
+                Cow::Owned(format!("Open {}", script.path.display()))
+            }
             ActionToPerform::RunCommand(command) => Cow::Borrowed(command.label()),
             ActionToPerform::FileOp(op) => Cow::Owned(op.describe()),
             ActionToPerform::CancelFileOp(_) => Cow::Borrowed("Cancel file operation"),

@@ -3223,6 +3223,127 @@ fn path(text: &str) -> String {
     Path::new(text).to_string_lossy().into_owned()
 }
 
+#[cfg(windows)]
+#[test]
+fn script_open_uses_the_originating_pane_and_keeps_ordinary_files_in_the_selection() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let first = window(&app, &mut model);
+    let folder = r"C:\projects";
+    let script = Path::new(folder).join("build.SH");
+    open(
+        &app,
+        &mut model,
+        first,
+        folder,
+        &[entry("build.SH", false), entry("notes.txt", false)],
+    );
+    let _ = app.update(
+        Event::NewTab {
+            window: 1,
+            path: Some(r"C:\other".into()),
+        },
+        &mut model,
+    );
+    let second = tabs_of(&app, &model, 0).1;
+    let _ = app.update(
+        Event::SplitTab {
+            tab: second,
+            side: Side::Right,
+        },
+        &mut model,
+    );
+    assert_eq!(shown(&app, &model).id, second);
+
+    let expected = SystemOp::OpenFromTab {
+        paths: vec![script.to_string_lossy().into_owned()],
+        folder: Some(folder.into()),
+    };
+    let mut cmd = app.update(Event::OpenRow { tab: first, row: 0 }, &mut model);
+    assert_eq!(system_ops(&mut cmd), [expected.clone()]);
+    click(&app, &mut model, first, 0, false, false);
+    let mut cmd = app.update(Event::OpenSelection { tab: first }, &mut model);
+    assert_eq!(system_ops(&mut cmd), [expected]);
+    let target = BashScript {
+        path: script,
+        folder: folder.into(),
+    };
+    let view = app.view(&model);
+    let pane = view.windows[0]
+        .panes
+        .iter()
+        .find(|pane| pane.shown.id == first)
+        .expect("first pane");
+    assert_eq!(pane.shown.bash_script.as_ref(), Some(&target));
+
+    let _ = app.update(Event::SelectAll { tab: first }, &mut model);
+    let mut cmd = app.update(Event::OpenSelection { tab: first }, &mut model);
+    let path_text = |name| Path::new(folder).join(name).to_string_lossy().into_owned();
+    assert_eq!(
+        system_ops(&mut cmd),
+        [SystemOp::OpenFromTab {
+            paths: vec![path_text("build.SH"), path_text("notes.txt")],
+            folder: Some(folder.into()),
+        }]
+    );
+    assert!(
+        app.view(&model).windows[0]
+            .panes
+            .iter()
+            .all(|pane| pane.shown.bash_script.is_none())
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn script_search_results_use_the_tab_folder_or_the_scripts_parent_for_a_multi_root_search() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    let folder = r"C:\projects";
+    let found = DirEntry::test_new(r"C:\projects\nested\build.sh");
+    let script = found.get_path();
+    open(&app, &mut model, tab, folder, &[]);
+    let _ = app.update(Event::SetSearchDepth { tab, depth: 3 }, &mut model);
+    let mut search = search_text(&app, &mut model, tab, "build");
+    for roots in [None, Some(vec![folder.into(), r"C:\other".into()])] {
+        let multiple = roots.is_some();
+        if let Some(folders) = roots {
+            search = app.update(Event::SetScope { tab, folders }, &mut model);
+        }
+        let mut walk = walks(&mut search).pop().expect("a walk was requested");
+        walk.resolve(WalkUpdate {
+            output: listing(std::slice::from_ref(&found), walk.operation.view.clone()),
+            done: true,
+            root: folder.into(),
+            matched: Arc::default(),
+            scanned: 1,
+        })
+        .expect("search results were accepted");
+        let event = search.events().next().expect("search results");
+        let _ = app.update(event, &mut model);
+        click(&app, &mut model, tab, 0, false, false);
+        let target = shown(&app, &model)
+            .bash_script
+            .expect("a runnable local script");
+        assert_eq!(target.path, script);
+        let expected_folder = if multiple {
+            script.parent().expect("a parent")
+        } else {
+            Path::new(folder)
+        };
+        assert_eq!(target.folder, expected_folder);
+        let mut cmd = app.update(Event::OpenRow { tab, row: 0 }, &mut model);
+        assert_eq!(
+            system_ops(&mut cmd),
+            [SystemOp::OpenFromTab {
+                paths: vec![script.to_string_lossy().into_owned()],
+                folder: (!multiple).then(|| folder.into()),
+            }]
+        );
+    }
+}
+
 #[test]
 fn opening_several_folders_opens_tabs_and_files_open_together() {
     let app = DirFleet;

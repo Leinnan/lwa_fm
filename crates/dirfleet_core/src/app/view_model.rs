@@ -270,6 +270,10 @@ pub struct TabViewModel {
     #[serde(skip)]
     #[facet(skip)]
     pub scope: Vec<String>,
+    /// The single local script selected in a Windows pane.
+    #[serde(skip)]
+    #[facet(skip)]
+    pub bash_script: Option<super::BashScript>,
 }
 
 /// A tab's listing and its shown order, shared without copying the entries.

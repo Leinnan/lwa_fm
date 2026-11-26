@@ -38,7 +38,9 @@ mod raw;
 pub use self::{
     drag::{DataObject, DragOutcome, data_object, start_drag, start_polled_drag},
     error::Error,
-    explorer::{display_in_explorer, open_properties, open_with},
+    explorer::{
+        display_in_explorer, git_installations, open_associated_in, open_properties, open_with,
+    },
     picker::{pick_folder, pick_program},
     preview_handler::{Insets, PreviewHost, has_preview_handler},
 };

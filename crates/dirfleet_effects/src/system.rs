@@ -8,7 +8,10 @@ use std::sync::Weak;
 
 use crux_core::Request;
 use crux_core::effects::ResolveSink;
-use dirfleet_core::app::{SystemDone, SystemOp};
+use dirfleet_core::app::{BashScript, SystemDone, SystemOp};
+
+#[cfg(windows)]
+mod bash;
 
 /// Starts `command` with no terminal attached, reaping it when it exits.
 pub(crate) fn spawn_detached(command: &mut Command) -> io::Result<()> {
@@ -34,12 +37,20 @@ fn failed(what: &str, error: impl std::fmt::Display) -> String {
     format!("{what}: {error}")
 }
 
-fn open(paths: &[String]) -> Result<(), String> {
-    for path in paths {
-        open::that_detached(path)
-            .map_err(|error| failed(&format!("Could not open {path}"), error))?;
-    }
-    Ok(())
+fn open_default(path: &str) -> Result<(), String> {
+    open::that_detached(path).map_err(|error| failed(&format!("Could not open {path}"), error))
+}
+
+/// Opens a shell script through the system's association with its pane's working directory.
+///
+/// # Errors
+/// The system could not open the file.
+pub fn open_script(script: &BashScript) -> Result<(), String> {
+    #[cfg(windows)]
+    let result = dirfleet_winshell::open_associated_in(&script.path, &script.folder);
+    #[cfg(not(windows))]
+    let result = open::that_detached(&script.path);
+    result.map_err(|error| failed(&format!("Could not open {}", script.path.display()), error))
 }
 
 fn open_with(app: &str, paths: &[String]) -> Result<(), String> {
@@ -59,7 +70,7 @@ fn open_folder(path: &str) -> Result<(), String> {
     if crate::fs_enum::is_package(Path::new(path)) {
         reveal(&[path.to_owned()])
     } else {
-        open(&[path.to_owned()])
+        open_default(path)
     }
 }
 
@@ -159,7 +170,20 @@ pub fn run(op: &SystemOp) -> Result<(), String> {
         return logged;
     }
     match op {
-        SystemOp::Open(paths) => open(paths),
+        SystemOp::Open(paths) => paths.iter().try_for_each(|path| open_default(path)),
+        SystemOp::OpenFromTab { paths, folder } => paths.iter().try_for_each(|path| {
+            if cfg!(windows)
+                && let Some(script) = BashScript::from_path(Path::new(path), folder.as_deref())
+            {
+                open_script(&script)
+            } else {
+                open_default(path)
+            }
+        }),
+        #[cfg(windows)]
+        SystemOp::RunBash { script, runtime } => bash::run(script, *runtime),
+        #[cfg(not(windows))]
+        SystemOp::RunBash { .. } => Err("Run with Bash is available on Windows".into()),
         SystemOp::OpenWith { app, paths } => open_with(app, paths),
         SystemOp::Reveal(paths) => reveal(paths),
         SystemOp::OpenFolder(path) => open_folder(path),

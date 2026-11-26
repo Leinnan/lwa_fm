@@ -12,6 +12,7 @@ use crate::app::top_bottom::sort_submenu;
 use crate::data::files::EntryRef;
 use crate::locations::Locations;
 use crate::toast;
+use dirfleet_core::app::{BashRuntime, BashScript, Event};
 use egui::Id;
 use egui::Ui;
 use egui::Vec2;
@@ -74,6 +75,29 @@ impl EntryMenu<'_, '_> {
             crate::shell::open_with(&path);
             crate::app::open_history::opened(&path);
             ui.close();
+        }
+        if cfg!(windows)
+            && self.single
+            && !self.is_dir
+            && !self.entry.is_package()
+            && dirfleet_core::Location::parse(&self.entry.full_path_string())
+                .as_local()
+                .is_some()
+            && let Some(script) =
+                BashScript::from_path(&path, self.tab.current_path.single_path().as_deref())
+        {
+            ui.menu_button("Run with Bash", |ui| {
+                for runtime in BashRuntime::ALL {
+                    if ui.button(runtime.label()).clicked() {
+                        ActionToPerform::CoreEvent(Box::new(Event::RunBash {
+                            script: script.clone(),
+                            runtime,
+                        }))
+                        .schedule();
+                        ui.close();
+                    }
+                }
+            });
         }
         #[cfg(any(windows, target_os = "macos"))]
         if self.single && ui.button(crate::app::menus::reveal_label()).clicked() {
@@ -384,10 +408,15 @@ impl MyTabViewer<'_> {
     #[cfg(test)]
     pub(crate) fn activate_entry_for_test(entry: &crate::data::files::DirEntry, tab: u32) {
         let id = TabId::new(std::num::NonZeroU32::new(tab).expect("a tab id"));
-        Self::activate_entry(&entry.entry_ref(), id, false);
+        Self::activate_entry(&entry.entry_ref(), id, false, None);
     }
 
-    pub(super) fn activate_entry(entry: &EntryRef<'_>, tab_id: TabId, open_in_new_tab: bool) {
+    pub(super) fn activate_entry(
+        entry: &EntryRef<'_>,
+        tab_id: TabId,
+        open_in_new_tab: bool,
+        folder: Option<&Path>,
+    ) {
         // Inside an archive or on a server, and an archive itself, the core
         // opens: it
         // browses into archives (when the setting says so) and copies out
@@ -404,7 +433,7 @@ impl MyTabViewer<'_> {
             return;
         }
         if entry.is_file() {
-            ActionToPerform::SystemOpen(entry.full_path_string().into()).schedule();
+            ActionToPerform::open_file(path, folder).schedule();
         } else if let Ok(path) = std::fs::canonicalize(entry.get_path()) {
             if open_in_new_tab {
                 ActionToPerform::NewTab(path).schedule();

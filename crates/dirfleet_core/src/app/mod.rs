@@ -145,7 +145,9 @@ pub use sidebar::{
     SidebarItem, SidebarSection, SidebarSectionView, UserFolders, WatchDrives,
 };
 pub use sizes::{FolderSize, StopFolderSize};
-pub use system::{OpenHistoryOp, PickApp, SystemDone, SystemOp};
+pub use system::{
+    BashRuntime, BashScript, OpenHistoryOp, PickApp, SystemDone, SystemOp, is_bash_script,
+};
 pub use tags::{
     ListTagged, TagColor, TagDef, TagDraftView, TagOp, TagPlaceView, TagView, Tagged, TaggedListing,
 };
@@ -1452,6 +1454,7 @@ impl DirFleet {
                 order: Arc::from(tab.order.as_slice()),
             },
             scope: tab.scope.clone().unwrap_or_default(),
+            bash_script: tab.selected_bash_script(),
         }
     }
 }

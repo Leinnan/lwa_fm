@@ -178,8 +178,39 @@ pub struct Run<'a> {
 /// # Errors
 /// When the command can't start, is cancelled, runs past its deadline or
 /// writes more than its limit.
-#[allow(clippy::too_many_lines)]
 pub fn run(command: &mut Command, options: Run<'_>) -> Result<Output, RunError> {
+    run_with_capture(command, options, false)
+}
+
+/// Runs a noninteractive command with bounded byte capture, even for long lines.
+///
+/// # Errors
+/// When the command cannot be started, waited on, or run within its deadline.
+#[cfg(windows)]
+pub fn run_captured(
+    command: &mut Command,
+    deadline: Option<Instant>,
+    output_limit: usize,
+) -> Result<Output, RunError> {
+    run_with_capture(
+        command,
+        Run {
+            cancel: &AtomicBool::new(false),
+            deadline,
+            stdin: None,
+            output_limit,
+            on_line: None,
+        },
+        true,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_with_capture(
+    command: &mut Command,
+    options: Run<'_>,
+    capture_bytes: bool,
+) -> Result<Output, RunError> {
     let Run {
         cancel,
         deadline,
@@ -219,6 +250,19 @@ pub fn run(command: &mut Command, options: Run<'_>) -> Result<Output, RunError> 
     };
     let (lines_tx, lines) = mpsc::channel::<String>();
     let output_reader = thread::spawn(move || {
+        if capture_bytes {
+            let mut reader = stdout;
+            let mut retained = Vec::new();
+            let mut buffer = [0; 4096];
+            while let Ok(count) = reader.read(&mut buffer) {
+                if count == 0 {
+                    break;
+                }
+                let keep = count.min(output_limit.saturating_sub(retained.len()));
+                retained.extend_from_slice(&buffer[..keep]);
+            }
+            return Some(String::from_utf8_lossy(&retained).into_owned());
+        }
         let mut reader = BufReader::new(stdout);
         let mut line = Vec::new();
         while let Ok(count) = reader.read_until(b'\n', &mut line) {
@@ -233,6 +277,7 @@ pub fn run(command: &mut Command, options: Run<'_>) -> Result<Output, RunError> 
                 break;
             }
         }
+        None
     });
     let error_reader = thread::spawn(move || {
         let mut retained = Vec::new();
@@ -277,11 +322,13 @@ pub fn run(command: &mut Command, options: Run<'_>) -> Result<Output, RunError> 
         }
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
-            Ok(None) => {
-                if let Ok(line) = lines.recv_timeout(Duration::from_millis(15)) {
-                    take_line(line, &mut stdout);
+            Ok(None) => match lines.recv_timeout(Duration::from_millis(15)) {
+                Ok(line) => take_line(line, &mut stdout),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    thread::sleep(Duration::from_millis(15))
                 }
-            }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            },
             Err(error) => {
                 tree.kill(&mut child);
                 break Err(RunError::Spawn(error.to_string()));
@@ -292,7 +339,9 @@ pub fn run(command: &mut Command, options: Run<'_>) -> Result<Output, RunError> 
     #[cfg_attr(not(windows), allow(clippy::drop_non_drop))]
     drop(tree);
     let grace_until = Instant::now() + READER_GRACE;
-    let _ = join_reader(output_reader, grace_until);
+    if let Some(Some(captured)) = join_reader(output_reader, grace_until) {
+        stdout = captured;
+    }
     while let Ok(line) = lines.try_recv() {
         take_line(line, &mut stdout);
     }

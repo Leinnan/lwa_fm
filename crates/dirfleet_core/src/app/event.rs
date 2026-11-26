@@ -1356,6 +1356,13 @@ pub enum Event {
         tab: u32,
         folders: Vec<String>,
     },
+    /// Run the local script captured when the context menu was opened.
+    #[serde(skip)]
+    #[facet(skip)]
+    RunBash {
+        script: super::BashScript,
+        runtime: super::BashRuntime,
+    },
 }
 
 impl Event {
@@ -1685,6 +1692,7 @@ impl Event {
         matches!(
             self,
             Self::RevealSelection { .. }
+                | Self::RunBash { .. }
                 | Self::OpenWith { .. }
                 | Self::OpenInTerminal { .. }
                 | Self::GetInfo { .. }

@@ -14,6 +14,7 @@ pub struct InspectorView {
     pub tab_id: TabId,
     pub paths: Vec<PathBuf>,
     pub entry: Option<DirEntry>,
+    pub folder: Option<PathBuf>,
 }
 impl App {
     pub(crate) fn inspector_view(&mut self, _ctx: &Context) -> Option<InspectorView> {
@@ -25,6 +26,7 @@ impl App {
             .collect();
         Some(InspectorView {
             tab_id: tab.id,
+            folder: tab.current_path.single_path(),
             paths: entries.iter().map(DirEntry::get_path).collect(),
             entry: if entries.len() == 1 {
                 entries.into_iter().next()
@@ -124,7 +126,11 @@ impl App {
                 ui.horizontal(|ui| {
                     if ui.button("Open").clicked() {
                         if entry.is_file() {
-                            ActionToPerform::SystemOpen(entry.full_path_string().into()).schedule();
+                            ActionToPerform::open_file(
+                                entry.full_path_string(),
+                                view.folder.as_deref(),
+                            )
+                            .schedule();
                         } else {
                             TabAction::ChangePaths(crate::app::dock::existing_dir(
                                 entry.get_path(),

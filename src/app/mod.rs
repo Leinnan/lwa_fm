@@ -1011,6 +1011,13 @@ impl App {
                     open_history::opened(Path::new(cow.as_str()));
                 }
             }
+            ActionToPerform::OpenBashScript(script) => {
+                if let Err(error) = dirfleet_effects::system::open_script(&script) {
+                    toast!(Error, "{error}");
+                } else {
+                    open_history::opened(&script.path);
+                }
+            }
             ActionToPerform::RunCommand(command) => self.run_command(ctx, command),
             ActionToPerform::FileOp(op) => {
                 self.submit_file_op(ctx, op, file_ops::AfterOp::Select);

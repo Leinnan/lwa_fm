@@ -6,6 +6,7 @@ use crux_core::Command;
 use crux_core::capability::Operation;
 use facet::Facet;
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
 use super::archives::Opening;
 use super::{DirFleet, Effect, Event, Model, PickFolderOutput, Tab, ToastKind, tab_id};
@@ -16,6 +17,16 @@ use crate::listing::EntryType;
 pub enum SystemOp {
     /// Open each in its default app.
     Open(Vec<String>),
+    /// Open files in their default apps, supplying the originating folder for shell scripts.
+    OpenFromTab {
+        paths: Vec<String>,
+        folder: Option<PathBuf>,
+    },
+    /// Run a Bash script explicitly and report its exit status.
+    RunBash {
+        script: BashScript,
+        runtime: BashRuntime,
+    },
     /// Open these with the app at `app`.
     OpenWith { app: String, paths: Vec<String> },
     /// Show these selected in the system's file manager.
@@ -34,6 +45,52 @@ pub enum SystemOp {
     /// Start the app again once this process has quit, so a new Full Disk
     /// Access grant takes effect.
     Relaunch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Facet)]
+#[facet(opaque)]
+#[repr(u8)]
+pub enum BashRuntime {
+    GitBash,
+    Wsl,
+}
+
+impl BashRuntime {
+    pub const ALL: [Self; 2] = [Self::GitBash, Self::Wsl];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::GitBash => "Git Bash",
+            Self::Wsl => "WSL",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Facet)]
+#[facet(opaque)]
+pub struct BashScript {
+    pub path: PathBuf,
+    pub folder: PathBuf,
+}
+
+impl BashScript {
+    pub fn from_path(path: &Path, folder: Option<&Path>) -> Option<Self> {
+        if !path.is_absolute() || !is_bash_script(path) {
+            return None;
+        }
+        Some(Self {
+            path: path.to_owned(),
+            folder: folder
+                .filter(|folder| folder.is_absolute())
+                .or_else(|| path.parent())?
+                .to_owned(),
+        })
+    }
+}
+
+pub fn is_bash_script(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("sh"))
 }
 
 /// How a [`SystemOp`] went. Opaque to facet: it never leaves the core.
@@ -71,6 +128,37 @@ impl Operation for PickApp {
 }
 
 impl Tab {
+    fn script_folder(&self) -> Option<PathBuf> {
+        if self.trash || self.results.is_some() || self.scope.is_some() {
+            return None;
+        }
+        self.location()?.as_local().map(PathBuf::from)
+    }
+
+    pub(super) fn selected_bash_script(&self) -> Option<BashScript> {
+        if !cfg!(windows) || self.trash || self.selection.len() != 1 {
+            return None;
+        }
+        let row = self.selection.rows().next()?;
+        let entry = *self.order.get(row)? as usize;
+        if self.listing.meta(entry).entry_type != EntryType::File {
+            return None;
+        }
+        BashScript::from_path(&self.row_path(row)?, self.script_folder().as_deref())
+    }
+
+    fn file_open_op(&self, paths: Vec<String>) -> SystemOp {
+        if cfg!(windows) && !self.trash && paths.iter().any(|path| is_bash_script(Path::new(path)))
+        {
+            SystemOp::OpenFromTab {
+                paths,
+                folder: self.script_folder(),
+            }
+        } else {
+            SystemOp::Open(paths)
+        }
+    }
+
     /// The selected rows' paths, or the cursor's when nothing is selected,
     /// each with whether it is a folder to browse.
     fn chosen(&self) -> Vec<(String, bool)> {
@@ -124,7 +212,7 @@ impl DirFleet {
         match state.opening(row as usize, model.settings.browse_archives) {
             None => Command::done(),
             Some(Opening::Browse(path)) => Command::event(Event::Navigate { tab, path }),
-            Some(Opening::Open(path)) => Self::system(SystemOp::Open(vec![path.clone()]))
+            Some(Opening::Open(path)) => Self::system(state.file_open_op(vec![path.clone()]))
                 .and(Self::record_opens(model, tab, vec![path])),
             Some(Opening::OpenElsewhere(location)) => Self::open_elsewhere(location),
         }
@@ -151,7 +239,8 @@ impl DirFleet {
         let open_files = if files.is_empty() {
             Command::done()
         } else {
-            Self::system(SystemOp::Open(files.clone())).and(Self::record_opens(model, tab, files))
+            Self::system(state.file_open_op(files.clone()))
+                .and(Self::record_opens(model, tab, files))
         };
         let open_files = open_files.and(Command::all(
             elsewhere.into_iter().map(Self::open_elsewhere),
@@ -197,6 +286,9 @@ impl DirFleet {
         }
         let state = |tab: u32| tab_id(tab).and_then(|id| model.tabs.get(&id));
         match event {
+            Event::RunBash { script, runtime } => {
+                Self::system(SystemOp::RunBash { script, runtime })
+            }
             Event::RevealSelection { tab } => state(tab)
                 .map(Tab::chosen_or_folder)
                 .filter(|paths| !paths.is_empty())
