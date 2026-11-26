@@ -5,14 +5,13 @@
 //! a file already counted (hard links). What is left is told apart first by
 //! its opening bytes, then by a BLAKE3 of the whole file, so most files are
 //! never read to their end. Each scan runs on its own thread and reads on
-//! the threads that search file contents.
+//! the threads that search file contents. The hashes are kept between scans
+//! (`hash_cache`), so a file that has not changed is not read again.
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crux_core::Request;
 use crux_core::effects::ResolveSink;
@@ -20,18 +19,13 @@ use dirfleet_core::app::{
     DuplicateSets, DuplicatesUpdate, FindDuplicates, ListDirOutput, ScanProgress, StillThere,
 };
 use dirfleet_core::listing::{EntryFlags, EntryType, Listing, ListingBuilder};
-use rayon::prelude::*;
 
-use crate::access_time::PreserveAccessTime;
+use crate::hash_cache::{Candidate, HEAD, HashCache, Job, Stamp};
 use crate::list::display_order_with;
 use crate::open_history::OpenHistory;
 use crate::searching::scan_pool;
 use crate::walk::{WalkOptions, walk};
 
-/// Files are first told apart by this many of their opening bytes.
-const HEAD: u64 = 64 * 1024;
-/// Files are read in pieces of this size, so progress and stopping stay live.
-const CHUNK: u64 = 1024 * 1024;
 /// How often a scan says how far it is.
 const REPORT_INTERVAL: Duration = Duration::from_millis(200);
 /// Deep enough for any folder: the walk stops where the folders do.
@@ -55,110 +49,100 @@ pub struct Sets {
 /// One scan's reading of the files a walk found.
 struct Scan<'a> {
     listing: &'a Listing,
-    cancel: &'a AtomicBool,
+    cache: &'a dyn HashCache,
     progress: &'a (dyn Fn(ScanProgress) + Sync),
     /// What the walk found, and how many of its files may be copies.
     found: u64,
     candidates: u64,
-    compared: AtomicU64,
-    to_compare: AtomicU64,
-    unread: AtomicU32,
-    last_report: Mutex<Instant>,
+    /// The reading of whole files: its `done` is how far the scan is.
+    whole: Job,
+    to_compare: std::sync::atomic::AtomicU64,
 }
 
 impl Scan<'_> {
     fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
+        self.whole.stopped()
     }
 
     fn size(&self, entry: u32) -> u64 {
         self.listing.meta(entry as usize).size
     }
 
-    fn path(&self, entry: u32) -> PathBuf {
-        self.listing.entry(entry as usize).get_path()
-    }
-
-    /// Says how far the scan is, unless it just did.
-    fn report(&self, now: bool) {
-        if !now {
-            let Ok(mut last) = self.last_report.try_lock() else {
-                return;
-            };
-            if last.elapsed() < REPORT_INTERVAL {
-                return;
-            }
-            *last = Instant::now();
-        }
+    /// Says how far the scan is.
+    fn report(&self) {
         (self.progress)(ScanProgress {
             found: self.found,
             candidates: self.candidates,
-            compared: self.compared.load(Ordering::Relaxed),
+            compared: self.whole.done.load(Ordering::Relaxed),
             to_compare: self.to_compare.load(Ordering::Relaxed),
         });
     }
 
-    /// The BLAKE3 of the first `limit` bytes of `entry`'s file, read without
-    /// counting as opening it. `None` when the scan was stopped, or the file
-    /// could not be read: it is then counted as unread.
-    fn digest(&self, entry: u32, limit: u64) -> Option<blake3::Hash> {
-        let path = self.path(entry);
-        let read = || -> io::Result<Option<blake3::Hash>> {
-            let _accessed = PreserveAccessTime::new(&path);
-            let mut file = File::open(&path)?.take(limit);
-            let mut hasher = blake3::Hasher::new();
-            let piece = limit.min(CHUNK).min(self.size(entry).max(1));
-            let piece = usize::try_from(piece).unwrap_or(usize::MAX);
-            let mut buffer = vec![0; piece];
-            loop {
-                if self.cancelled() {
-                    return Ok(None);
-                }
-                let read = match file.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(read) => read,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error),
-                };
-                hasher.update(&buffer[..read]);
-                if limit > HEAD {
-                    self.compared.fetch_add(read as u64, Ordering::Relaxed);
-                    self.report(false);
-                }
-            }
-            Ok(Some(hasher.finalize()))
-        };
-        read().unwrap_or_else(|_| {
-            self.unread.fetch_add(1, Ordering::Relaxed);
-            None
-        })
+    /// `entry`'s file as the hashes are kept by: its path and what it was
+    /// when the walk found it.
+    fn candidate(&self, entry: u32) -> Candidate {
+        let meta = self.listing.meta(entry as usize);
+        Candidate {
+            path: self.listing.entry(entry as usize).full_path_string(),
+            stamp: Stamp {
+                size: meta.size,
+                modified: meta.source_revision,
+                file_id: meta.file_id,
+            },
+        }
     }
 
     /// Splits each of `groups` by the first `limit` bytes of its files,
-    /// keeping what still has two files or more.
+    /// keeping what still has two files or more. A file that could not be
+    /// read drops out, counted as unread.
     fn split(&self, groups: &[Vec<u32>], limit: u64) -> Vec<Vec<u32>> {
         let files: Vec<(usize, u32)> = groups
             .iter()
             .enumerate()
             .flat_map(|(group, files)| files.iter().map(move |&entry| (group, entry)))
             .collect();
-        let read: Vec<(usize, u32, Option<blake3::Hash>)> = files
-            .par_iter()
-            .map(|&(group, entry)| (group, entry, self.digest(entry, limit)))
+        let candidates: Vec<Candidate> = files
+            .iter()
+            .map(|&(_, entry)| self.candidate(entry))
             .collect();
+        let digests = if limit > HEAD {
+            self.reporting(|| self.cache.digests(&candidates, limit, &self.whole))
+        } else {
+            // Opening bytes are no part of how far the scan is.
+            let job = Job {
+                read: Arc::default(),
+                done: Arc::default(),
+                ..self.whole.clone()
+            };
+            self.cache.digests(&candidates, limit, &job)
+        };
         let mut split: HashMap<(usize, [u8; 32]), Vec<u32>> = HashMap::new();
-        for (group, entry, hash) in read {
-            if let Some(hash) = hash {
-                split
-                    .entry((group, *hash.as_bytes()))
-                    .or_default()
-                    .push(entry);
+        for ((group, entry), digest) in files.into_iter().zip(digests) {
+            if let Some(digest) = digest {
+                split.entry((group, digest)).or_default().push(entry);
             }
         }
         split
             .into_values()
             .filter(|files| files.len() >= 2)
             .collect()
+    }
+
+    /// Runs `read`, saying how far the scan is every so often meanwhile.
+    fn reporting<T>(&self, read: impl FnOnce() -> T) -> T {
+        std::thread::scope(|scope| {
+            let (ended, end) = std::sync::mpsc::channel::<()>();
+            scope.spawn(move || {
+                while end.recv_timeout(REPORT_INTERVAL)
+                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    self.report();
+                }
+            });
+            let result = read();
+            drop(ended);
+            result
+        })
     }
 }
 
@@ -203,8 +187,9 @@ fn same_sized(listing: &Listing) -> Vec<Vec<u32>> {
 pub fn find(
     roots: &[PathBuf],
     show_hidden: bool,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
     progress: &(dyn Fn(ScanProgress) + Sync),
+    cache: &dyn HashCache,
 ) -> Option<Sets> {
     let on_count = |count: usize| {
         progress(ScanProgress {
@@ -228,16 +213,17 @@ pub fn find(
     let groups = same_sized(listing);
     let scan = Scan {
         listing,
-        cancel,
+        cache,
         progress,
         found: listing.len() as u64,
         candidates: groups.iter().map(|files| files.len() as u64).sum(),
-        compared: AtomicU64::new(0),
-        to_compare: AtomicU64::new(0),
-        unread: AtomicU32::new(0),
-        last_report: Mutex::new(Instant::now()),
+        whole: Job {
+            cancel: Arc::clone(cancel),
+            ..Job::default()
+        },
+        to_compare: std::sync::atomic::AtomicU64::new(0),
     };
-    scan.report(true);
+    scan.report();
     // Opening bytes first: files that differ there are never read whole.
     let (small, large): (Vec<_>, Vec<_>) = scan
         .split(&groups, HEAD)
@@ -249,10 +235,12 @@ pub fn find(
         .map(|&entry| scan.size(entry))
         .sum::<u64>();
     scan.to_compare.store(to_compare, Ordering::Relaxed);
-    scan.report(true);
+    scan.report();
     // A small file's opening bytes are all of it.
     let mut sets = small;
     sets.extend(scan.split(&large, u64::MAX));
+    // What was read is kept for the next scan, stopped or not.
+    cache.idle();
     if scan.cancelled() {
         return None;
     }
@@ -292,7 +280,7 @@ pub fn find(
         listing: builder.finish(),
         set_of,
         sizes,
-        unread: scan.unread.load(Ordering::Relaxed),
+        unread: scan.whole.unread.load(Ordering::Relaxed),
         files,
     })
 }
@@ -319,7 +307,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl DuplicateHandler {
-    pub fn new<R>(sink: Weak<R>, history: Arc<OpenHistory>) -> Self
+    pub fn new<R>(sink: Weak<R>, history: Arc<OpenHistory>, cache: Arc<dyn HashCache>) -> Self
     where
         R: ResolveSink<FindDuplicates> + Send + Sync + 'static,
     {
@@ -334,6 +322,7 @@ impl DuplicateHandler {
                     sink.clone(),
                     finished.clone(),
                     Arc::clone(&history),
+                    Arc::clone(&cache),
                 );
             }),
         }
@@ -364,6 +353,7 @@ fn spawn<R>(
     sink: Weak<R>,
     running: Weak<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
     history: Arc<OpenHistory>,
+    cache: Arc<dyn HashCache>,
 ) where
     R: ResolveSink<FindDuplicates> + Send + Sync + 'static,
 {
@@ -385,7 +375,15 @@ fn spawn<R>(
                     cancel.store(true, Ordering::Relaxed);
                 }
             };
-            let run = || find(&roots, operation.view.show_hidden, &cancel, &progress);
+            let run = || {
+                find(
+                    &roots,
+                    operation.view.show_hidden,
+                    &cancel,
+                    &progress,
+                    &*cache,
+                )
+            };
             let found = scan_pool().map_or_else(run, |pool| pool.install(run));
             if let Some(sets) = found.filter(|_| !cancel.load(Ordering::Relaxed)) {
                 let listing = Arc::new(sets.listing);
@@ -416,8 +414,12 @@ mod tests {
     use super::*;
 
     fn found(root: &Path, show_hidden: bool) -> Sets {
-        let cancel = AtomicBool::new(false);
-        find(&[root.to_path_buf()], show_hidden, &cancel, &|_| {}).expect("not stopped")
+        found_with(root, show_hidden, &crate::hash_cache::NoCache)
+    }
+
+    fn found_with(root: &Path, show_hidden: bool, cache: &dyn HashCache) -> Sets {
+        let cancel = Arc::new(AtomicBool::new(false));
+        find(&[root.to_path_buf()], show_hidden, &cancel, &|_| {}, cache).expect("not stopped")
     }
 
     /// Each set's size and the names of its files, as the listing has them.
@@ -523,14 +525,30 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         write(dir.path(), "a.txt", b"twice");
         write(dir.path(), "b.txt", b"twice");
-        let stopped = AtomicBool::new(true);
-        assert!(find(&[dir.path().to_path_buf()], false, &stopped, &|_| {}).is_none());
+        let stopped = Arc::new(AtomicBool::new(true));
+        let cache = crate::hash_cache::NoCache;
+        assert!(
+            find(
+                &[dir.path().to_path_buf()],
+                false,
+                &stopped,
+                &|_| {},
+                &cache
+            )
+            .is_none()
+        );
 
         let said = Mutex::new(Vec::new());
-        let cancel = AtomicBool::new(false);
-        let found = find(&[dir.path().to_path_buf()], false, &cancel, &|progress| {
-            lock(&said).push(progress);
-        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let found = find(
+            &[dir.path().to_path_buf()],
+            false,
+            &cancel,
+            &|progress| {
+                lock(&said).push(progress);
+            },
+            &cache,
+        );
         assert!(found.is_some());
         let said = lock(&said).clone();
         assert!(
@@ -538,6 +556,78 @@ mod tests {
                 .any(|progress| progress.found == 2 && progress.candidates == 2),
             "{said:?}"
         );
+    }
+
+    /// A store that counts what it is asked for, and reads none of it
+    /// again that the plain store kept.
+    struct Counting {
+        kept: crate::hash_cache::PlainHashCache,
+        read: std::sync::atomic::AtomicU64,
+    }
+
+    impl HashCache for Counting {
+        fn digests(
+            &self,
+            files: &[Candidate],
+            limit: u64,
+            job: &Job,
+        ) -> Vec<Option<crate::hash_cache::Digest>> {
+            let before = job.read.load(Ordering::Relaxed);
+            let digests = self.kept.digests(files, limit, job);
+            self.read
+                .fetch_add(job.read.load(Ordering::Relaxed) - before, Ordering::Relaxed);
+            digests
+        }
+    }
+
+    #[test]
+    fn a_second_scan_reads_only_what_changed() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let big = vec![3u8; 200_000];
+        for file in ["a.bin", "b.bin", "c.bin"] {
+            write(dir.path(), file, &big);
+        }
+        // Written a while ago: files still changing are not kept.
+        let old = std::time::SystemTime::now() - Duration::from_secs(60);
+        let settle = |file: &str| {
+            std::fs::File::options()
+                .write(true)
+                .open(dir.path().join(file))
+                .and_then(|file| file.set_modified(old))
+                .expect("set the time");
+        };
+        for file in ["a.bin", "b.bin", "c.bin"] {
+            settle(file);
+        }
+        let cache = Counting {
+            kept: crate::hash_cache::PlainHashCache::open(None),
+            read: std::sync::atomic::AtomicU64::new(0),
+        };
+        let read = || cache.read.swap(0, Ordering::Relaxed);
+
+        let first = found_with(dir.path(), false, &cache);
+        assert_eq!(sets(&first).len(), 1);
+        assert_eq!(first.set_of.len(), 3);
+        // Each file's opening bytes, then all of it.
+        assert_eq!(read(), 3 * (HEAD + 200_000));
+
+        let again = found_with(dir.path(), false, &cache);
+        assert_eq!(again.set_of.len(), 3);
+        assert_eq!(read(), 0, "nothing changed: nothing is read");
+
+        // One file changes, at the same size: it alone is read again, and
+        // is no copy any more.
+        let mut other = big;
+        other[100_000] = 4;
+        write(dir.path(), "c.bin", &other);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join("c.bin"))
+            .and_then(|file| file.set_modified(old - Duration::from_secs(1)))
+            .expect("set the time");
+        let changed = found_with(dir.path(), false, &cache);
+        assert_eq!(changed.set_of.len(), 2);
+        assert_eq!(read(), HEAD + 200_000);
     }
 
     #[test]

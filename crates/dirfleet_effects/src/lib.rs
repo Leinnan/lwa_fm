@@ -22,6 +22,7 @@ pub mod fileops;
 pub mod fs_changes;
 pub mod fs_enum;
 pub mod fs_ops;
+pub mod hash_cache;
 pub mod hashing;
 mod list;
 pub mod listing_cache;
@@ -210,7 +211,15 @@ impl Handlers {
             ),
             watch: watch::WatchHandler::new(sink.clone(), listings),
             walk: searching::WalkHandler::new(sink.clone(), Arc::clone(&history)),
-            duplicates: duplicates::DuplicateHandler::new(sink.clone(), Arc::clone(&history)),
+            duplicates: duplicates::DuplicateHandler::new(
+                sink.clone(),
+                Arc::clone(&history),
+                // The hashes scans work out, kept beside the thumbnails;
+                // for the run only when nothing is kept in files.
+                Arc::new(hash_cache::PlainHashCache::open(
+                    cache_folder(state_file.as_deref()).map(|cache| cache.join("hashes.bin")),
+                )),
+            ),
             still_there: on_thread(sink, duplicates::still_there),
             compare: compare::CompareHandler::new(sink.clone(), Arc::clone(&history)),
             recompare: on_thread(sink, compare::recompare),
@@ -658,14 +667,26 @@ fn configure_plugins(state_file: Option<&std::path::Path>) {
 #[cfg(not(feature = "plugins"))]
 const fn configure_plugins(_: Option<&std::path::Path>) {}
 
-fn configure_media(state_file: Option<&std::path::Path>) {
-    if let Some(folder) = state_file.and_then(std::path::Path::parent) {
-        let cache = directories::BaseDirs::new()
+/// Where what can be made again is kept, for the app whose state is in
+/// `state_file`: the system's cache folder, under the name of the state's
+/// folder. `None` for a run that keeps nothing in files.
+fn cache_folder(state_file: Option<&std::path::Path>) -> Option<PathBuf> {
+    let folder = state_file.and_then(std::path::Path::parent)?;
+    Some(
+        directories::BaseDirs::new()
             .zip(folder.file_name())
             .map_or_else(
                 || folder.join("cache"),
                 |(base, name)| base.cache_dir().join(name),
-            );
+            ),
+    )
+}
+
+fn configure_media(state_file: Option<&std::path::Path>) {
+    if let Some((folder, cache)) = state_file
+        .and_then(std::path::Path::parent)
+        .zip(cache_folder(state_file))
+    {
         media::configure(media::MediaDirs {
             cache,
             data: folder.to_path_buf(),

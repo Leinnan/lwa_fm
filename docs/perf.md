@@ -146,3 +146,28 @@ thread that delivers the listing, with the core locked.
   selected row on every view: `view()` with 100,000 rows selected had gone from
   the 75 µs recorded in `crux-migration/perf.md` to 13–15 ms. It is about
   140 µs again (`view_and_events_with_everything_selected`).
+
+## Kept hashes (scans for duplicates)
+
+A scan for duplicates read every candidate file each time. The hashes it
+works out are kept now (`dirfleet_effects::hash_cache`, one file beside the
+thumbnails), each with what its file was when it was read, so a second scan
+reads only what changed. A file modified in the last three seconds is hashed
+but its hash is not kept: it may still change within the same tick of its
+clock.
+
+Measured with `hashes_kept_in_a_plain_map` in
+`crates/dirfleet_effects/tests/hash_cache_perf.rs`, 20,000 files of 16 KiB:
+
+| Measurement | Before | Now |
+|---|---|---|
+| First scan's hashing | 190–280 ms | 236–282 ms |
+| Scan again | 190–280 ms | **1.6–4.2 ms** |
+| Scan again after a restart | 190–280 ms | **1.3–5.0 ms**, after 2–3 ms to load |
+| 200 files changed, scan again | 190–280 ms | **6–10 ms** |
+| Kept on disk | — | 2.8 MB (142 B a file) |
+
+These files are small and were in the system's cache; a scan of large files,
+or from a cold disk, saves in proportion to what it no longer reads.
+`docs/ajika-spike.md` has the same measurement of an ajika database in the
+map's place, and why the map stayed.
