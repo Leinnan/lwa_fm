@@ -1431,6 +1431,8 @@ impl App {
     /// and toasts when they belong to it.
     fn render_window(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // Before anything reads the frame's keys.
+        keymap::clipboard_keys_for_text(&ctx);
         let id = self.tabs.current_window();
         let (focused, outer, content) = ctx.input(|i| {
             let viewport = i.viewport();

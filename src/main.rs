@@ -61,6 +61,10 @@ fn main() -> anyhow::Result<()> {
 
     let mut native_options = eframe::NativeOptions {
         persistence_path: paths::settings_file(),
+        // Cut, copy and paste arrive as key presses, for the keymap: the
+        // window's own handling pastes only text, and copied files put none
+        // on the clipboard (`keymap::clipboard_keys_for_text` has the rest).
+        clipboard_shortcuts: false,
         viewport: egui::ViewportBuilder::default()
             .with_app_id(consts::APP_ID)
             .with_inner_size([1100.0, 720.0])

@@ -407,6 +407,82 @@ pub fn pressed(ctx: &Context) -> Vec<Command> {
     commands
 }
 
+/// What a cut, copy or paste key asks of a text field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipboardKey {
+    Cut,
+    Copy,
+    Paste,
+}
+
+/// The clipboard key `key` with `modifiers` is, as the window system has
+/// them: Cmd/Ctrl+X/C/V, the keys named Cut, Copy and Paste, and on Windows
+/// also Shift+Delete, Ctrl+Insert and Shift+Insert.
+fn clipboard_key(key: Key, modifiers: Modifiers) -> Option<ClipboardKey> {
+    let windows = cfg!(target_os = "windows");
+    let command = modifiers.command_only();
+    match key {
+        Key::Cut => Some(ClipboardKey::Cut),
+        Key::Copy => Some(ClipboardKey::Copy),
+        Key::Paste => Some(ClipboardKey::Paste),
+        Key::X if command => Some(ClipboardKey::Cut),
+        Key::C if command => Some(ClipboardKey::Copy),
+        Key::V if command => Some(ClipboardKey::Paste),
+        Key::Delete if windows && modifiers.shift => Some(ClipboardKey::Cut),
+        Key::Insert if windows && modifiers.ctrl => Some(ClipboardKey::Copy),
+        Key::Insert if windows && modifiers.shift => Some(ClipboardKey::Paste),
+        _ => None,
+    }
+}
+
+/// Turns the cut, copy and paste keys into clipboard events while a text
+/// field has the keyboard. Call it first in a window's frame.
+///
+/// The window passes these keys on as key presses (`clipboard_shortcuts` is
+/// off in `main`), so that they reach the keymap whatever the clipboard
+/// holds. Left to the window, Cmd+V arrived only as a paste of the
+/// clipboard's text, and files copied here put no text there: pasting them
+/// with the keyboard did nothing. A text field reads clipboard events, though,
+/// so its keys are made into those here.
+pub fn clipboard_keys_for_text(ctx: &Context) {
+    clipboard_keys_with(ctx, || {
+        arboard::Clipboard::new()
+            .and_then(|mut clipboard| clipboard.get_text())
+            .ok()
+    });
+}
+
+fn clipboard_keys_with(ctx: &Context, text: impl Fn() -> Option<String>) {
+    if !ctx.text_edit_focused() {
+        return;
+    }
+    ctx.input_mut(|input| {
+        for event in &mut input.events {
+            let egui::Event::Key {
+                key,
+                modifiers,
+                pressed: true,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            *event = match clipboard_key(*key, *modifiers) {
+                Some(ClipboardKey::Cut) => egui::Event::Cut,
+                Some(ClipboardKey::Copy) => egui::Event::Copy,
+                Some(ClipboardKey::Paste) => {
+                    // Nothing to paste: the key does nothing, as before.
+                    let Some(text) = text().filter(|text| !text.is_empty()) else {
+                        continue;
+                    };
+                    egui::Event::Paste(text.replace("\r\n", "\n"))
+                }
+                None => continue,
+            };
+        }
+    });
+}
+
 /// The first shortcut bound to `command`, formatted for this platform.
 pub fn shortcut_text(ctx: &Context, command: Command) -> Option<String> {
     keymap().shortcut_text(ctx, &command)
@@ -607,7 +683,73 @@ mod tests {
         commands
     }
 
-    /// egui-winit sends these as clipboard events instead of key presses.
+    /// The cut, copy and paste keys as the app's windows pass them on: key
+    /// presses, whatever the clipboard holds.
+    #[test]
+    fn clipboard_keys_run_their_shortcuts() {
+        let ctx = egui::Context::default();
+        let key = |key: Key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        assert_eq!(
+            clipboard(&ctx, Modifiers::COMMAND, key(Key::V)),
+            vec![Command::Paste]
+        );
+        assert_eq!(
+            clipboard(&ctx, Modifiers::COMMAND, key(Key::C)),
+            vec![Command::Copy]
+        );
+        assert_eq!(
+            clipboard(&ctx, Modifiers::COMMAND, key(Key::X)),
+            vec![Command::Cut]
+        );
+    }
+
+    /// While a text field has the keyboard the same keys cut, copy and
+    /// paste its text, and run no command on the files.
+    #[test]
+    fn clipboard_keys_edit_a_focused_text_field() {
+        let ctx = egui::Context::default();
+        let mut text = String::from("name");
+        let id = egui::Id::unique("field");
+        let frame = |events: Vec<Event>, text: &mut String| {
+            let mut commands = Vec::new();
+            let input = RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                super::clipboard_keys_with(ui.ctx(), || Some(" pasted".to_owned()));
+                commands = pressed(ui.ctx());
+                let field = ui.add(egui::TextEdit::singleline(text).id(id));
+                field.request_focus();
+            });
+            output.textures_delta.clear();
+            commands
+        };
+        // A frame for the field to take the keyboard.
+        assert_eq!(frame(Vec::new(), &mut text), Vec::new());
+        let paste = Event::Key {
+            key: Key::V,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        let commands = frame(
+            vec![Event::ModifiersChanged(Modifiers::COMMAND), paste],
+            &mut text,
+        );
+        assert_eq!(commands, Vec::new(), "the files are left alone");
+        assert_eq!(text, "name pasted");
+    }
+
+    /// A host that sends clipboard events instead (egui-winit by default)
+    /// runs the same shortcuts.
     #[test]
     fn clipboard_events_run_their_shortcuts() {
         let ctx = egui::Context::default();
