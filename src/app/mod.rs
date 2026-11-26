@@ -68,6 +68,8 @@ mod top_bottom;
 mod trash_view;
 pub mod ui;
 #[cfg(test)]
+mod core_reads_tests;
+#[cfg(test)]
 mod ui_tests;
 
 /// Dedicated thread pool for filesystem reads. Deep walks run their
@@ -1805,19 +1807,18 @@ impl eframe::App for App {
     }
 }
 
-/// Whether the core lists `tab`'s folder: one folder, searched (if at all)
-/// from it, as deep as asked. Several folders, the Trash and a search that
-/// takes in other folders too are read by egui until they move to the core.
-fn core_lists(tab: &crate::app::dock::TabData) -> bool {
+/// Whether the core lists what `tab` shows: a folder or several (the
+/// favorites), searched as deep and in whatever other folders its search
+/// says. The Trash is read by egui until it moves to the core.
+const fn core_lists(tab: &crate::app::dock::TabData) -> bool {
     // A scan's results are the core's alone.
     if tab.results.is_some() {
         return true;
     }
-    matches!(tab.current_path, CurrentPath::One(_))
-        && tab
-            .search
-            .as_ref()
-            .is_none_or(|search| search.extra_dirs().next().is_none())
+    matches!(
+        tab.current_path,
+        CurrentPath::One(_) | CurrentPath::Multiple(_)
+    )
 }
 
 /// Tabs to open at startup: a folder given on the command line, otherwise

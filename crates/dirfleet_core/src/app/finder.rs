@@ -293,7 +293,12 @@ impl Tab {
 
     /// What the tab reads now; `None` for the Trash and an empty tab.
     pub(super) fn read_key(&self) -> Option<ReadKey> {
-        let path = self.path.clone()?;
+        // Folders shown instead of the tab's own need no folder of its own.
+        let path = match (&self.path, &self.scope) {
+            (Some(path), _) => path.clone(),
+            (None, Some(_)) => String::new(),
+            (None, None) => return None,
+        };
         // Inside an archive only the folder shown is searched.
         if !self.is_local() {
             return Some(ReadKey {
@@ -638,17 +643,18 @@ impl DirFleet {
 
     /// The events that change a tab's search.
     pub(super) fn search_event(model: &mut Model, event: Event) -> Command<Effect, Event> {
-        if let Event::SetSearch { tab, search } = event {
-            return Self::set_whole_search(model, tab, search.0);
-        }
-        if let Event::Walked {
-            tab,
-            generation,
-            update,
-        } = event
-        {
-            return Self::walked(model, tab, generation, update);
-        }
+        let event = match event {
+            Event::SetSearch { tab, search } => {
+                return Self::set_whole_search(model, tab, search.0);
+            }
+            Event::SetScope { tab, folders } => return Self::set_scope(model, tab, folders),
+            Event::Walked {
+                tab,
+                generation,
+                update,
+            } => return Self::walked(model, tab, generation, update),
+            event => event,
+        };
         let Some(tab) = search_tab(&event) else {
             return Command::done();
         };
@@ -759,6 +765,19 @@ impl DirFleet {
             return Command::done();
         }
         state.set_search(search);
+        render().and(Self::refilter(state, tab, &mut model.generation))
+    }
+
+    /// The folders a Rust shell shows in the tab instead of its own.
+    fn set_scope(model: &mut Model, tab: u32, folders: Vec<String>) -> Command<Effect, Event> {
+        let Some(state) = tab_id(tab).and_then(|id| model.tabs.get_mut(&id)) else {
+            return Command::done();
+        };
+        let scope = (!folders.is_empty()).then_some(folders);
+        if state.scope == scope {
+            return Command::done();
+        }
+        state.scope = scope;
         render().and(Self::refilter(state, tab, &mut model.generation))
     }
 }

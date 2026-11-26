@@ -119,6 +119,12 @@ fn followable(tab: &dirfleet_core::app::TabViewModel) -> Option<CurrentPath> {
     if tab.results.is_some() {
         return Some(CurrentPath::None);
     }
+    // Several folders at once, as egui gave them (`Workspace::navigated`).
+    if !tab.scope.is_empty() {
+        return Some(CurrentPath::Multiple(
+            tab.scope.iter().map(PathBuf::from).collect(),
+        ));
+    }
     let location = dirfleet_core::Location::parse(&tab.path);
     match location.kind() {
         // A place inside an archive or on a server is egui's too, written
@@ -388,8 +394,15 @@ impl Workspace {
                 path: folder.to_string_lossy().into_owned(),
             },
             CurrentPath::Trash => Event::OpenTrash { tab: id.number() },
-            // Several folders at once are egui's alone for now.
-            CurrentPath::None | CurrentPath::Multiple(_) => return,
+            // Several folders at once (the favorites): read together.
+            CurrentPath::Multiple(folders) => Event::SetScope {
+                tab: id.number(),
+                folders: folders
+                    .iter()
+                    .map(|folder| folder.to_string_lossy().into_owned())
+                    .collect(),
+            },
+            CurrentPath::None => return,
         };
         self.send(event);
     }
@@ -1636,6 +1649,82 @@ mod tests {
             "nothing to change"
         );
         let _ = std::fs::remove_dir_all(&folder);
+        drain();
+    }
+
+    #[test]
+    fn several_folders_and_a_search_s_other_folders_are_read_by_the_core() {
+        use crate::app::Search;
+        use dirfleet_core::search::Chip;
+        let _guard = lock();
+        let root =
+            std::env::temp_dir().join(format!("dirfleet_core_scopes_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (here, fav, other) = (root.join("here"), root.join("fav"), root.join("other"));
+        for (folder, file) in [
+            (&here, "here.txt"),
+            (&fav, "fav.txt"),
+            (&other, "other.txt"),
+        ] {
+            std::fs::create_dir_all(folder).expect("creates");
+            std::fs::write(folder.join(file), file).expect("writes");
+        }
+        let mut workspace = Workspace::from_tabs(vec![tab(&here.to_string_lossy())]);
+        let id = workspace.get_current_index().expect("a tab");
+        assert_eq!(names(&listed(&mut workspace, id)), ["here.txt"]);
+        // Until what the core shows names every file wanted, and no other.
+        let shows = |workspace: &mut Workspace, wanted: &[&str]| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                let shared = listed(workspace, id);
+                let mut found = names(&shared);
+                found.sort_unstable();
+                if found == wanted {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the core shows {found:?}, not {wanted:?}"
+                );
+            }
+        };
+
+        // The favorites, as "Search favorites" shows them.
+        let favorites = CurrentPath::Multiple(vec![fav, other.clone()]);
+        // As the app goes somewhere: the tab first, then the core.
+        let go = |workspace: &mut Workspace, path: &CurrentPath| {
+            let _ = workspace
+                .get_tab_by_id(id)
+                .expect("tab")
+                .set_path(path.clone());
+            workspace.navigated(id, path);
+        };
+        go(&mut workspace, &favorites);
+        shows(&mut workspace, &["fav.txt", "other.txt"]);
+        assert_eq!(workspace.core_path(id), Some(&favorites));
+        assert!(
+            workspace.take_follows().is_empty(),
+            "egui went there itself: there is nothing to follow"
+        );
+
+        // Back in the tab's folder.
+        let folder = CurrentPath::One(here);
+        go(&mut workspace, &folder);
+        assert_eq!(workspace.take_follows(), Vec::new());
+        shows(&mut workspace, &["here.txt"]);
+        assert_eq!(workspace.core_path(id), Some(&folder));
+
+        // A search that takes in another folder (`in:`).
+        assert!(workspace.set_core_search(
+            id,
+            Some(Search {
+                value: "txt".into(),
+                chips: vec![Chip::In(other)],
+                ..Search::default()
+            })
+        ));
+        shows(&mut workspace, &["here.txt", "other.txt"]);
+        let _ = std::fs::remove_dir_all(&root);
         drain();
     }
 

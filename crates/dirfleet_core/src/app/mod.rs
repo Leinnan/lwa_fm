@@ -1504,6 +1504,16 @@ pub enum Event {
     StartedWithShellWindows {
         home: String,
     },
+    /// Show these folders in the tab instead of its own, read together and
+    /// searched together, for a Rust shell that keeps its own favorites
+    /// (the egui app); none shows the tab's folder again. Going anywhere
+    /// ends it, as it ends [`Event::SetSearchFavorites`].
+    #[serde(skip)]
+    #[facet(skip)]
+    SetScope {
+        tab: u32,
+        folders: Vec<String>,
+    },
 }
 
 impl Event {
@@ -1540,6 +1550,7 @@ impl Event {
             self,
             Self::SetSearchText { .. }
                 | Self::SetSearch { .. }
+                | Self::SetScope { .. }
                 | Self::CommitSearchText { .. }
                 | Self::ToggleSearchFilter { .. }
                 | Self::RemoveSearchChip { .. }
@@ -2465,6 +2476,11 @@ pub struct TabViewModel {
     #[serde(skip)]
     #[facet(skip)]
     pub shared: SharedListing,
+    /// The folders shown instead of the tab's own (the favorites, or what
+    /// `SetScope` gave), for a shell in Rust. Never serialized.
+    #[serde(skip)]
+    #[facet(skip)]
+    pub scope: Vec<String>,
 }
 
 /// A tab's listing and its shown order, shared without copying the entries.
@@ -3525,6 +3541,7 @@ impl DirFleet {
                 listing: Arc::clone(&tab.listing),
                 order: Arc::from(tab.order.as_slice()),
             },
+            scope: tab.scope.clone().unwrap_or_default(),
         }
     }
 }

@@ -317,6 +317,55 @@ fn a_change_in_the_folder_lists_it_again() {
     assert_eq!(listed.events().next(), Some(Event::Refresh { tab }));
 }
 
+#[test]
+fn a_shell_s_folders_are_read_instead_of_the_tab_s_own_until_it_goes_somewhere() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    open(&app, &mut model, tab, "/a", &[entry("one", false)]);
+    let walk_roots = |cmd: &mut Command<Effect, Event>| {
+        cmd.effects().find_map(|effect| match effect {
+            Effect::SearchWalk(request) => Some(request.operation.roots),
+            _ => None,
+        })
+    };
+    let scope = |folders: &[&str]| Event::SetScope {
+        tab,
+        folders: folders.iter().map(|&folder| folder.to_owned()).collect(),
+    };
+
+    let mut cmd = app.update(scope(&["/fav", "/other"]), &mut model);
+    assert_eq!(
+        walk_roots(&mut cmd),
+        Some(vec!["/fav".to_owned(), "/other".to_owned()]),
+        "the folders are read together"
+    );
+    assert_eq!(shown(&app, &model).scope, ["/fav", "/other"]);
+    let mut again = app.update(scope(&["/fav", "/other"]), &mut model);
+    assert_eq!(
+        walk_roots(&mut again),
+        None,
+        "the same folders change nothing"
+    );
+
+    // None of them: the tab's own folder again.
+    let mut cmd = app.update(scope(&[]), &mut model);
+    assert_eq!(list_request(&mut cmd).operation.path, "/a");
+    assert_eq!(shown(&app, &model).scope, Vec::<String>::new());
+
+    // Going somewhere ends it.
+    let _ = app.update(scope(&["/fav"]), &mut model);
+    let mut cmd = app.update(
+        Event::Navigate {
+            tab,
+            path: "/b".into(),
+        },
+        &mut model,
+    );
+    assert_eq!(list_request(&mut cmd).operation.path, "/b");
+    assert_eq!(shown(&app, &model).scope, Vec::<String>::new());
+}
+
 /// The `ListDir` among `cmd`'s effects.
 fn list_request(cmd: &mut Command<Effect, Event>) -> Request<ListDir> {
     cmd.effects()
