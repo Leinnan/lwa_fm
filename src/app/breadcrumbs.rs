@@ -274,18 +274,24 @@ fn chevron(ui: &mut Ui, tab: &TabData, parent: &Crumb, next: Option<&Crumb>) {
         .inner;
     let name = format!("Folders in {}", crumb_name(parent));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
-    let children_id = egui::Id::unique(("breadcrumb_children", &parent.path));
+    let children_id = children_id(&parent.path);
+    let asked_id = children_id.with("asked");
     let menu = egui::Popup::menu(&response).show(|ui| {
-        // Read the folder once when the menu opens, not every frame.
-        let children = ui.data_mut(|data| {
-            data.get_temp_mut_or_insert_with(children_id, || {
-                Arc::new(super::dir_handling::child_directories(
-                    Path::new(&parent.path),
-                    tab.show_hidden,
-                ))
-            })
-            .clone()
-        });
+        // The core reads the folder, off this thread, once each time the
+        // menu opens; `show_children` puts what it read where it is looked
+        // for here. What an earlier opening read shows meanwhile.
+        if !ui.data(|data| data.get_temp::<bool>(asked_id).unwrap_or(false)) {
+            ui.data_mut(|data| data.insert_temp(asked_id, true));
+            ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::ListChildren {
+                tab: tab.id.number(),
+                path: parent.path.clone(),
+            }))
+            .schedule();
+        }
+        let Some(children) = ui.data(|data| data.get_temp::<Children>(children_id)) else {
+            ui.weak("…");
+            return;
+        };
         if children.is_empty() {
             ui.weak("No folders");
             return;
@@ -304,8 +310,30 @@ fn chevron(ui: &mut Ui, tab: &TabData, parent: &Crumb, next: Option<&Crumb>) {
             });
     });
     if menu.is_none() {
-        ui.data_mut(|data| data.remove::<Arc<Vec<(String, PathBuf)>>>(children_id));
+        ui.data_mut(|data| data.remove::<bool>(asked_id));
     }
+}
+
+/// A crumb's subfolders as its menu lists them: each name and its path.
+type Children = Arc<Vec<(String, PathBuf)>>;
+
+fn children_id(parent: &str) -> egui::Id {
+    egui::Id::unique(("breadcrumb_children", parent))
+}
+
+/// Hands the subfolders the core read of the folder at `parent` to that
+/// crumb's menu.
+pub fn show_children(ctx: &egui::Context, parent: &str, names: &[String]) {
+    let id = children_id(parent);
+    let shown = ctx.data(|data| data.get_temp::<Children>(id));
+    if shown.is_some_and(|shown| shown.iter().map(|(name, _)| name).eq(names)) {
+        return;
+    }
+    let children: Vec<(String, PathBuf)> = names
+        .iter()
+        .map(|name| (name.clone(), Path::new(parent).join(name)))
+        .collect();
+    ctx.data_mut(|data| data.insert_temp(id, Arc::new(children)));
 }
 
 /// "…": the folders that did not fit, nearest first.

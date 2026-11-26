@@ -63,11 +63,11 @@ mod system_menu;
 pub mod thumbnail_choice;
 mod thumbnail_picker;
 use dirfleet_core::thumbnail_timeline;
+#[cfg(test)]
+mod core_reads_tests;
 mod top_bottom;
 mod trash_view;
 pub mod ui;
-#[cfg(test)]
-mod core_reads_tests;
 #[cfg(test)]
 mod ui_tests;
 
@@ -1063,6 +1063,18 @@ impl App {
         for (id, listing) in self.tabs.take_listings() {
             self.take_core_listing(id, listing);
         }
+        // The subfolders a crumb's menu asked the core for.
+        for tab in self
+            .tabs
+            .core_view()
+            .windows
+            .iter()
+            .flat_map(|window| window.panes.iter().map(|pane| &pane.shown))
+        {
+            if let Some(children) = &tab.children {
+                breadcrumbs::show_children(ctx, &children.path, &children.names);
+            }
+        }
     }
 
     /// A refresh of a tab the core lists: egui's sort and hidden-files
@@ -1081,9 +1093,10 @@ impl App {
         let settings = ctx.data_get_path_or_persisted::<DirectoryViewSettings>(&path);
         // Waiting first, so whatever the core finishes from here on, even at
         // once, is shown with the next frame, as egui's own reads were.
-        tab.load = crate::app::dock::LoadState::loading(path.is_trash().then(|| {
-            format!("Reading the {}…", crate::fileops::trash_bin::LABEL)
-        }));
+        tab.load = crate::app::dock::LoadState::loading(
+            path.is_trash()
+                .then(|| format!("Reading the {}…", crate::fileops::trash_bin::LABEL)),
+        );
         self.tabs.navigated(id, &path);
         let reordering = self.tabs.set_core_view(id, &settings.data, show_hidden)
             | self.tabs.set_core_search(id, search);

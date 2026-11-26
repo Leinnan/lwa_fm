@@ -2006,6 +2006,47 @@ fn breadcrumbs_keep_their_size_when_hovered() {
     while COMMANDS_QUEUE.pop().is_some() {}
 }
 
+/// A crumb's menu lists the folder's subfolders, read by the core rather
+/// than on the frame that opens the menu.
+#[test]
+fn a_crumb_s_menu_lists_the_subfolders_the_core_read() {
+    let _guard = egui_mev_test::snapshot_lock();
+    while COMMANDS_QUEUE.pop().is_some() {}
+    let root = std::env::temp_dir().join(format!("dirfleet_crumb_menu_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let here = root.join("Parent").join("Here");
+    for folder in [&here, &root.join("Parent").join("Sibling")] {
+        std::fs::create_dir_all(folder).expect("creates");
+    }
+    std::fs::write(root.join("Parent").join("a file.txt"), "x").expect("writes");
+    let mut harness = bar_harness(&here, false, false, 1100.0);
+    assert!(!has_label(&harness, "Sibling"));
+
+    // What making the fixture queued (going to its first folder) is not
+    // for this test: only the menu's own request is to run.
+    while COMMANDS_QUEUE.pop().is_some() {}
+    harness.get_by_label("Folders in Parent").click();
+    let ctx = harness.ctx.clone();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    // The menu asks through the command queue, and the core answers from
+    // another thread: frames until the answer shows.
+    while !has_label(&harness, "Sibling") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the menu never listed the subfolders"
+        );
+        harness.run_steps(1);
+        harness.state_mut().drain_command_queue(&ctx);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        !has_label(&harness, "a file.txt"),
+        "only folders are listed"
+    );
+    let _ = std::fs::remove_dir_all(root);
+    while COMMANDS_QUEUE.pop().is_some() {}
+}
+
 /// Items dropped onto a folder wait for confirmation, and Esc leaves them
 /// where they were. The delete dialog uses the same button row.
 #[test]
