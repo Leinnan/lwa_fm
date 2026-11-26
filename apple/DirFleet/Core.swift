@@ -849,60 +849,26 @@ private struct WeakWindow {
 }
 
 extension Core {
-    /// Runs a command from the palette, as its menu item would.
+    /// Runs a command from the palette, as its menu item would. The core
+    /// knows what each command does (`runCommand`); only what needs this
+    /// app's own windows and panels, or asks first, is done here.
     func run(_ command: CommandId, tab: UInt32, window: UInt32) {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
         switch command {
-        case .back: update(.back(tab: tab))
-        case .forward: update(.forward(tab: tab))
-        case .up: update(.up(tab: tab))
-        case .refresh: update(.refresh(tab: tab))
         case .find: find(tab: tab)
-        case .goToFolder: update(.openGoTo(tab: tab))
-        case .palette: update(.setPaletteText(text: ""))
         case .settings: NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
         case .toggleSidebar: NSApp.sendAction(#selector(NSSplitViewController.toggleSidebar(_:)), to: nil, from: nil)
-        case .toggleInspector: update(.setInspector(shown: !view.inspectorShown))
-        case .toggleHidden:
-            if let shown = self.tab(tab) { update(.setShowHidden(tab: tab, show: !shown.view.showHidden)) }
-        case .viewList: update(.setDisplay(tab: tab, display: .list))
-        case .viewIcons: update(.setDisplay(tab: tab, display: .icons))
-        case .newTab: newTab(of: window, path: self.tab(tab)?.path ?? home)
-        case .newWindow: update(.newWindow(path: home))
+        // Tabs are the system's window tabs here.
+        case .newTab:
+            newTab(of: window, path: self.tab(tab)?.path ?? FileManager.default.homeDirectoryForCurrentUser.path)
         case .closeTab: NSApp.keyWindow?.performClose(nil)
         case .reopenClosedTab: reopenClosedTab(of: window)
-        case .newFolder: update(.newFolder(tab: tab))
-        case .newTextFile: update(.newTextFile(tab: tab))
-        case .rename: update(.startRename(tab: tab))
-        case .duplicate: update(.duplicate(tab: tab))
         case .moveToTrash: trashSelection(tab: tab)
         case .deleteImmediately: purgeSelection(tab: tab)
-        case .undo: update(.undo)
-        case .redo: update(.redo)
-        case .cut: update(.cutSelection(tab: tab))
-        case .copy: update(.copySelection(tab: tab))
-        case .paste: update(.paste(tab: tab))
-        case .copyAsPath: update(.copyPaths(tab: tab))
-        case .selectAll: update(.selectAll(tab: tab))
-        case .invertSelection: update(.invertSelection(tab: tab))
         case .quickLook: toggleQuickLook(tab: tab)
-        case .showInFinder: update(.revealSelection(tab: tab))
-        case .getInfo: update(.getInfo(tab: tab))
-        case .openInTerminal: update(.openInTerminal(tab: tab))
         case .saveSearch: saveSearch(tab: tab)
-        case .openTrash: update(.openTrash(tab: tab))
         case .emptyTrash: emptyTrash()
-        case .addToFavorites:
-            if let path = self.tab(tab)?.path, !path.isEmpty { update(.addFavorite(path: path)) }
         case .shortcutHelp: showingShortcuts = true
-        case .copyToOtherPane: update(.copyToOtherPane(window: window))
-        case .moveToOtherPane: update(.moveToOtherPane(window: window))
-        case .swapPanes: update(.swapPanes(window: window))
-        case .mirrorPane: update(.mirrorToOtherPane(window: window))
-        case .selectByPattern: update(.openSelectPattern(tab: tab))
-        case .selectSameExtension: update(.selectSameExtension(tab: tab))
-        case .findDuplicates: update(.findDuplicates(tab: tab, selected: false))
-        case .compareFolders: update(.compareFolders(window: window))
+        default: update(.runCommand(command: command, window: window, tab: tab))
         }
     }
 

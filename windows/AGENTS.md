@@ -39,7 +39,7 @@ needs network, `curl.exe` and `tar.exe`) and stages its DLLs beside the exe.
 | `window.rs` | `WindowRoot`: title bar (with the tabs of a window's only pane), More menu, panes laid out from the core's `FlatLayout`, splitters |
 | `theme.rs` | The surfaces, edges and gaps that set the window's areas apart; the switch without the system's words |
 | `hwnd.rs` | Native window subclass: activation (`WindowFocused`), the active window for dialogs |
-| `commands.rs` | `CommandId` → core event, or a command the window carries out itself |
+| `commands.rs` | `CommandId` → core event, or a command the window carries out itself. The core now has the same map (`Event::RunCommand`, `CommandId::is_the_shells`), which the Mac and egui apps use; this one can go once it is switched over and built on Windows |
 | `shortcuts.rs` | Key chords parsed from the core's shortcut labels |
 | `pane.rs` | `Pane`: the strip of its tabs (when the window has several panes), header, empty states, the plugins' bar, status line |
 | `pathbar.rs` | Crumbs, folding, the anchor's and each crumb's folder lists |

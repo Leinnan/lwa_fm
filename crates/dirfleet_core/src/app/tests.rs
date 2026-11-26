@@ -366,6 +366,62 @@ fn a_shell_s_folders_are_read_instead_of_the_tab_s_own_until_it_goes_somewhere()
     assert_eq!(shown(&app, &model).scope, Vec::<String>::new());
 }
 
+#[test]
+fn a_command_runs_as_the_event_it_stands_for_and_the_shell_s_own_do_nothing() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    open(&app, &mut model, tab, "/a", &[entry("one", false)]);
+    let window = app.view(&model).windows[0].id;
+    let run = |model: &mut Model, command: CommandId| -> Vec<Event> {
+        app.update(
+            Event::RunCommand {
+                command,
+                window,
+                tab,
+            },
+            model,
+        )
+        .events()
+        .collect()
+    };
+    assert_eq!(
+        run(&mut model, CommandId::SelectAll),
+        [Event::SelectAll { tab }]
+    );
+    // What a command does may depend on where things stand.
+    assert_eq!(
+        run(&mut model, CommandId::ToggleHidden),
+        [Event::SetShowHidden { tab, show: true }]
+    );
+    assert_eq!(
+        run(&mut model, CommandId::ToggleInspector),
+        [Event::SetInspector { shown: true }]
+    );
+    assert_eq!(
+        run(&mut model, CommandId::AddToFavorites),
+        [Event::AddFavorite { path: "/a".into() }]
+    );
+    assert_eq!(
+        run(&mut model, CommandId::NewTab),
+        [Event::NewTab {
+            window,
+            path: Some("/a".into())
+        }]
+    );
+    // Every command is either the shell's own or an event here.
+    for command in CommandId::ALL {
+        assert_eq!(
+            run(&mut model, command).is_empty(),
+            command.is_the_shells(),
+            "{command:?}"
+        );
+    }
+    // A tab that shows no folder has none to make a favorite.
+    let _ = app.update(Event::OpenTrash { tab }, &mut model);
+    assert_eq!(run(&mut model, CommandId::AddToFavorites), []);
+}
+
 /// The `ListDir` among `cmd`'s effects.
 fn list_request(cmd: &mut Command<Effect, Event>) -> Request<ListDir> {
     cmd.effects()

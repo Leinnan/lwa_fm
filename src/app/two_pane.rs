@@ -17,20 +17,27 @@ impl App {
         let Some(tab) = self.tabs.get_current_index() else {
             return;
         };
-        let tab_number = tab.number();
-        let event = match command {
-            Command::CopyToOtherPane => Event::CopyToOtherPane { window },
-            Command::MoveToOtherPane => Event::MoveToOtherPane { window },
-            Command::SwapPanes => Event::SwapPanes { window },
-            Command::MirrorPane => Event::MirrorToOtherPane { window },
-            Command::SelectSameExtension => Event::SelectSameExtension { tab: tab_number },
-            Command::SelectByPattern => Event::OpenSelectPattern { tab: tab_number },
-            Command::FindDuplicates => Event::FindDuplicates {
-                tab: tab_number,
-                selected: false,
-            },
-            Command::CompareFolders => Event::CompareFolders { window },
-            _ => return,
+        if !matches!(
+            command,
+            Command::CopyToOtherPane
+                | Command::MoveToOtherPane
+                | Command::SwapPanes
+                | Command::MirrorPane
+                | Command::SelectSameExtension
+                | Command::SelectByPattern
+                | Command::FindDuplicates
+                | Command::CompareFolders
+        ) {
+            return;
+        }
+        // The core knows what each of its commands does.
+        let Some(id) = command.core_id() else {
+            return;
+        };
+        let event = Event::RunCommand {
+            command: id,
+            window,
+            tab: tab.number(),
         };
         if matches!(command, Command::CopyToOtherPane | Command::MoveToOtherPane)
             && let Some(reason) = self.other_pane_refusal()

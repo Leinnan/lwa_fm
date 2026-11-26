@@ -10,7 +10,7 @@ use fuzzy_matcher::skim::SkimMatcherV2;
 use serde::{Deserialize, Serialize};
 
 use super::keymap::{KeyView, Keymap};
-use super::{Model, title_of};
+use super::{Event, Model, title_of};
 use crate::shortcut::{Shortcut, parse_shown};
 
 /// Items the palette shows at most.
@@ -68,6 +68,122 @@ pub enum CommandId {
     SelectSameExtension,
     FindDuplicates,
     CompareFolders,
+}
+
+impl CommandId {
+    /// Only a shell can carry the command out: it shows one of the shell's
+    /// own windows or panels, or asks before it acts. `Event::RunCommand`
+    /// does nothing for it.
+    #[must_use]
+    pub const fn is_the_shells(self) -> bool {
+        matches!(
+            self,
+            Self::Find
+                | Self::Settings
+                | Self::ToggleSidebar
+                | Self::QuickLook
+                | Self::SaveSearch
+                | Self::ShortcutHelp
+                | Self::MoveToTrash
+                | Self::DeleteImmediately
+                | Self::EmptyTrash
+        )
+    }
+}
+
+impl super::DirFleet {
+    /// The event `command` stands for in window `window`, on its tab `tab`;
+    /// `None` for a command of the shell's ([`CommandId::is_the_shells`]) and
+    /// for one that has nothing to act on.
+    pub(super) fn command_event(
+        model: &Model,
+        command: CommandId,
+        window: u32,
+        tab: u32,
+    ) -> Option<Event> {
+        let state = super::tab_id(tab).and_then(|id| model.tabs.get(&id));
+        let path = || state?.path.clone().filter(|path| !path.is_empty());
+        // Where a new tab or window opens: the tab's folder, or home when
+        // it shows none.
+        let folder = || path().unwrap_or_else(|| model.home.clone());
+        Some(match command {
+            CommandId::Back => Event::Back { tab },
+            CommandId::Forward => Event::Forward { tab },
+            CommandId::Up => Event::Up { tab },
+            CommandId::Refresh => Event::Refresh { tab },
+            CommandId::GoToFolder => Event::OpenGoTo { tab },
+            CommandId::Palette => Event::SetPaletteText {
+                text: String::new(),
+            },
+            CommandId::ToggleInspector => Event::SetInspector {
+                shown: !model.inspector_shown,
+            },
+            CommandId::ToggleHidden => Event::SetShowHidden {
+                tab,
+                show: !state?.view.show_hidden,
+            },
+            CommandId::ViewList => Event::SetDisplay {
+                tab,
+                display: crate::DisplayType::List,
+            },
+            CommandId::ViewIcons => Event::SetDisplay {
+                tab,
+                display: crate::DisplayType::Icons,
+            },
+            CommandId::NewTab => Event::NewTab {
+                window,
+                path: Some(folder()),
+            },
+            // A new Finder window opens at home; a new Explorer window
+            // where you are.
+            CommandId::NewWindow => Event::NewWindow {
+                path: Some(if cfg!(target_os = "macos") {
+                    model.home.clone()
+                } else {
+                    folder()
+                }),
+            },
+            CommandId::CloseTab => Event::CloseTab { tab },
+            CommandId::ReopenClosedTab => Event::ReopenClosedTab { window },
+            CommandId::NewFolder => Event::NewFolder { tab },
+            CommandId::NewTextFile => Event::NewTextFile { tab },
+            CommandId::Rename => Event::StartRename { tab },
+            CommandId::Duplicate => Event::Duplicate { tab },
+            CommandId::Undo => Event::Undo,
+            CommandId::Redo => Event::Redo,
+            CommandId::Cut => Event::CutSelection { tab },
+            CommandId::Copy => Event::CopySelection { tab },
+            CommandId::Paste => Event::Paste { tab },
+            CommandId::CopyAsPath => Event::CopyPaths { tab },
+            CommandId::SelectAll => Event::SelectAll { tab },
+            CommandId::InvertSelection => Event::InvertSelection { tab },
+            CommandId::ShowInFinder => Event::RevealSelection { tab },
+            CommandId::GetInfo => Event::GetInfo { tab },
+            CommandId::OpenInTerminal => Event::OpenInTerminal { tab },
+            CommandId::OpenTrash => Event::OpenTrash { tab },
+            CommandId::AddToFavorites => Event::AddFavorite { path: path()? },
+            CommandId::CopyToOtherPane => Event::CopyToOtherPane { window },
+            CommandId::MoveToOtherPane => Event::MoveToOtherPane { window },
+            CommandId::SwapPanes => Event::SwapPanes { window },
+            CommandId::MirrorPane => Event::MirrorToOtherPane { window },
+            CommandId::SelectByPattern => Event::OpenSelectPattern { tab },
+            CommandId::SelectSameExtension => Event::SelectSameExtension { tab },
+            CommandId::FindDuplicates => Event::FindDuplicates {
+                tab,
+                selected: false,
+            },
+            CommandId::CompareFolders => Event::CompareFolders { window },
+            CommandId::Find
+            | CommandId::Settings
+            | CommandId::ToggleSidebar
+            | CommandId::QuickLook
+            | CommandId::SaveSearch
+            | CommandId::ShortcutHelp
+            | CommandId::MoveToTrash
+            | CommandId::DeleteImmediately
+            | CommandId::EmptyTrash => return None,
+        })
+    }
 }
 
 impl CommandId {

@@ -2511,8 +2511,8 @@ egui_ref = "src/app/command_palette.rs"
 egui_test = ["command_palette_supports_keyboard_choice"]
 status = "done"
 windows = "done"
-events = ["SetPaletteText", "ClosePalette"]
-core_test = ["the_palette_matches_commands_favorites_and_saved_searches"]
+events = ["SetPaletteText", "ClosePalette", "RunCommand"]
+core_test = ["the_palette_matches_commands_favorites_and_saved_searches", "a_command_runs_as_the_event_it_stands_for_and_the_shell_s_own_do_nothing"]
 swift_test = ["testThePaletteFindsAFavoriteAndRunsIt"]
 notes = "Mac: Edit ▸ Commands… (⇧⌘P) opens it in the focused window; arrows choose, Return runs"
 

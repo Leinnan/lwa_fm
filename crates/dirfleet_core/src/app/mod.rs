@@ -1131,6 +1131,16 @@ pub enum Event {
         path: String,
         algorithm: Algorithm,
     },
+    /// Run `command` in window `window`, on its tab `tab`, as its menu item
+    /// or shortcut would: the event the command stands for follows. A
+    /// command only a shell can carry out (its own windows and panels, a
+    /// question asked first) does nothing here; see
+    /// [`CommandId::is_the_shells`].
+    RunCommand {
+        command: CommandId,
+        window: u32,
+        tab: u32,
+    },
 
     #[serde(skip)]
     #[facet(skip)]
@@ -1574,6 +1584,7 @@ impl Event {
             Self::DismissToast { .. }
                 | Self::SetPaletteText { .. }
                 | Self::ClosePalette
+                | Self::RunCommand { .. }
                 | Self::SetInspector { .. }
                 | Self::CalculateSize { .. }
                 | Self::SizeCalculated { .. }
@@ -3115,6 +3126,12 @@ impl DirFleet {
                 model.palette = None;
                 render()
             }
+            Event::RunCommand {
+                command,
+                window,
+                tab,
+            } => Self::command_event(model, command, window, tab)
+                .map_or_else(Command::done, Command::event),
             Event::ChangeSettings { .. }
             | Event::RestoreDefaultSettings
             | Event::SetFolderDefaults { .. } => Self::settings_event(model, event),
