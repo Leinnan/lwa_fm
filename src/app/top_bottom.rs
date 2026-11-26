@@ -511,13 +511,6 @@ impl App {
             .commit
             .as_deref()
             .is_some_and(|label| label.contains(" in:"));
-        if out.stop {
-            tab.refresh_generation
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            tab.cancel_token
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            tab.load.cancel_rerun();
-        }
         if out.to_results && !tab.visible_entries.is_empty() {
             tab.selection.select_only(0);
         }
@@ -530,6 +523,13 @@ impl App {
             TabAction::RequestFilesRefresh.schedule_tab(tab_id);
         } else if out.typed || out.preview || out.commit.is_some() {
             TabAction::FilterChanged.schedule_tab(tab_id);
+        }
+        if out.stop {
+            // The core walks the search: it keeps what it found so far.
+            self.tabs
+                .send_to_core(dirfleet_core::app::Event::StopSearch {
+                    tab: tab_id.number(),
+                });
         }
         if out.typed {
             self.search_typed(tab_id);

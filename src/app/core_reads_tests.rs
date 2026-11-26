@@ -136,3 +136,124 @@ fn the_favorites_and_a_search_s_other_folders_are_read_by_the_core() {
     }
     while COMMANDS_QUEUE.pop().is_some() {}
 }
+
+#[test]
+fn the_trash_is_read_by_the_core() {
+    use super::dock::CurrentPath;
+    let _guard = egui_mev_test::snapshot_lock();
+    while COMMANDS_QUEUE.pop().is_some() {}
+    let here = folder("before_trash", &["here.txt"]);
+    let mut tabs = Workspace::from_tabs(vec![TabData::from_path(&here)]);
+    let id = tabs.get_current_index().expect("tab");
+    let mut app = App {
+        tabs,
+        ..Default::default()
+    };
+    let ctx = Context::default();
+    run(&mut app, &ctx, "listed", &|app| {
+        shows(app, id, &["here.txt"])
+    });
+
+    // Whatever the Trash holds, or even when it may not be read (a Mac
+    // without Full Disk Access, which says so in a toast): the tab stops
+    // waiting and shows what the core has.
+    act(
+        &mut app,
+        &ctx,
+        id,
+        TabAction::ChangePaths(CurrentPath::Trash),
+    );
+    run(&mut app, &ctx, "showed the Trash", &|app| {
+        shown(app, id).is_some()
+            && app
+                .tabs
+                .shown_in_core(id)
+                .is_some_and(|tab| tab.in_trash && !tab.loading)
+    });
+    assert!(from_the_core(&mut app, id));
+    assert!(
+        app.tabs
+            .get_tab_by_id(id)
+            .expect("tab")
+            .current_path
+            .is_trash()
+    );
+
+    // Back in the folder, which the core reads again.
+    act(
+        &mut app,
+        &ctx,
+        id,
+        TabAction::ChangePaths(CurrentPath::One(here.clone())),
+    );
+    run(&mut app, &ctx, "showed the folder again", &|app| {
+        shows(app, id, &["here.txt"])
+    });
+    assert!(from_the_core(&mut app, id));
+    let _ = std::fs::remove_dir_all(here);
+    // A toast about the Trash is not for the tests that follow.
+    super::PENDING_TOASTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    while COMMANDS_QUEUE.pop().is_some() {}
+}
+
+#[test]
+fn a_tab_behind_another_is_read_when_it_is_shown() {
+    let _guard = egui_mev_test::snapshot_lock();
+    while COMMANDS_QUEUE.pop().is_some() {}
+    let front = folder("front", &["front.txt"]);
+    let behind = folder("behind", &["behind.txt"]);
+    let (first, second) = (TabData::from_path(&front), TabData::from_path(&behind));
+    let ids = [first.id, second.id];
+    let mut tabs = Workspace::from_tabs(vec![first, second]);
+    let shown_id = tabs.get_current_index().expect("tab");
+    let hidden_id = ids
+        .into_iter()
+        .find(|id| *id != shown_id)
+        .expect("the other tab");
+    let mut app = App {
+        tabs,
+        ..Default::default()
+    };
+    let ctx = Context::default();
+
+    let shown_name = if shown_id == ids[0] {
+        "front.txt"
+    } else {
+        "behind.txt"
+    };
+    run(&mut app, &ctx, "listed the tab in front", &|app| {
+        shows(app, shown_id, &[shown_name])
+    });
+
+    // Nothing shows the other tab: egui has the core's rows only of what
+    // its panes show, so a refresh waits for the tab to come to the front.
+    assert!(app.tabs.shown_in_core(hidden_id).is_none());
+    act(&mut app, &ctx, hidden_id, TabAction::RequestFilesRefresh);
+    let tab = app.tabs.get_tab_by_id(hidden_id).expect("tab");
+    assert!(tab.refresh_when_shown);
+    assert!(tab.visible_entries.is_empty() && !tab.load.is_loading());
+
+    // Shown: the files view asks again when it draws the tab.
+    app.tabs
+        .send_to_core(dirfleet_core::app::Event::ActivateTab {
+            tab: hidden_id.number(),
+        });
+    assert!(app.tabs.shown_in_core(hidden_id).is_some());
+    act(&mut app, &ctx, hidden_id, TabAction::RequestFilesRefresh);
+    let name = if hidden_id == ids[0] {
+        "front.txt"
+    } else {
+        "behind.txt"
+    };
+    run(&mut app, &ctx, "listed the tab", &|app| {
+        shows(app, hidden_id, &[name])
+    });
+    assert!(from_the_core(&mut app, hidden_id));
+    for folder in [front, behind] {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+    while COMMANDS_QUEUE.pop().is_some() {}
+}

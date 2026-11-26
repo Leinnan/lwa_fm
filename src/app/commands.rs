@@ -1,6 +1,5 @@
 use crate::app::dock::{TabId, WindowId};
 use crate::app::{DataSource, dock::CurrentPath};
-use crate::data::files::Listing;
 use crossbeam::queue::SegQueue;
 use std::cell::Cell;
 use std::{borrow::Cow, fmt::Display, path::PathBuf, str::FromStr};
@@ -127,24 +126,6 @@ pub enum TabAction {
     SearchInFavorites(bool),
     /// Search filter changed
     FilterChanged,
-    /// Background thread has finished loading directory entries.
-    FilesLoaded {
-        listing: std::sync::Arc<Listing>,
-        order: Vec<u32>,
-        visible: Vec<u32>,
-        generation: u64,
-        /// Directory symlinks the walk followed (extra watch roots).
-        linked_dirs: Vec<std::path::PathBuf>,
-    },
-    /// Partial results of a deep walk that is still running.
-    FilesPartial {
-        listing: std::sync::Arc<Listing>,
-        order: Vec<u32>,
-        visible: Vec<u32>,
-        generation: u64,
-    },
-    /// Background thread progress update.
-    FilesProgress { progress: String, generation: u64 },
 }
 
 impl TabAction {
@@ -314,9 +295,6 @@ impl From<&ActionToPerform> for Cow<'static, str> {
                     }
                 }
                 TabAction::FilterChanged => Cow::Borrowed("Filter changed"),
-                TabAction::FilesLoaded { .. } => Cow::Borrowed("Files loaded"),
-                TabAction::FilesPartial { .. } => Cow::Borrowed("Files partially loaded"),
-                TabAction::FilesProgress { .. } => Cow::Borrowed("Files loading progress"),
             },
             ActionToPerform::AddToFavorites(_) => Cow::Borrowed("Add to favorites"),
             ActionToPerform::RemoveFromFavorites(_) => Cow::Borrowed("Remove from favorites"),

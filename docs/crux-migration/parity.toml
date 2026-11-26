@@ -126,9 +126,9 @@ notes = "Partial results stream in and the search bar says 'Scanning N foldersâ€
 id = "listing.cache"
 area = 1
 summary = "Folders reopen instantly from the listing cache (sled)"
-egui_ref = "src/app/database.rs:86"
+egui_ref = "src/app/database.rs:11"
 status = "open"
-notes = "Part of it, for every shell: `dirfleet_effects::listing_cache` keeps listings in memory for the run, so a folder gone back to shows at once and a watched change is patched in (`a_folder_gone_back_to_shows_from_what_was_kept_and_changes_are_patched_in`). Still open: keeping them between launches, as egui's sled cache does, and a Swift test"
+notes = "Part of it, for every shell: `dirfleet_effects::listing_cache` keeps listings in memory for the run, so a folder gone back to shows at once and a watched change is patched in (`a_folder_gone_back_to_shows_from_what_was_kept_and_changes_are_patched_in`). Still open: keeping them between launches, and a Swift test. egui's sled cache of listings is gone (2026-11-26): the core reads every folder egui shows, so only the Trash, several folders at once and hidden tabs still went through it"
 
 [[feature]]
 id = "listing.collation"
@@ -1604,8 +1604,10 @@ notes = "Not in the egui app before the core. egui: Settings > Files & folders >
 id = "trash.view"
 area = 10
 summary = "Show the Trash (reads ~/.Trash, needs Full Disk Access)"
-egui_ref = "src/app/trash_view.rs:20"
+egui_ref = "src/app/trash_view.rs:15"
 status = "done"
+egui_on_core = true
+egui_test = ["the_trash_is_read_by_the_core"]
 windows = "done"
 events = ["OpenTrash"]
 core_test = ["the_trash_opens_in_a_tab_and_back_returns_to_the_folder", "the_trash_keeps_its_own_view"]

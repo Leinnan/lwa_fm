@@ -8,7 +8,6 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use super::assets::{AssetManager, PreviewIntent};
 use super::commands::ActionToPerform;
@@ -255,8 +254,6 @@ pub struct TabData {
     /// The address bar is being edited: its text and suggestions.
     pub(crate) path_edit: Option<crate::app::directory_path_info::DirectoryPathInfo>,
     pub load: LoadState,
-    pub(crate) refresh_generation: Arc<AtomicU64>,
-    pub(crate) cancel_token: Arc<AtomicBool>,
     pub(crate) history: History,
     pub id: TabId,
     pub top_display_path: TopDisplayPath,
@@ -265,8 +262,6 @@ pub struct TabData {
     /// `extra_dirs` change, so the per-frame `should_refresh_for_directories`
     /// path avoids `walkdir` + `canonicalize` syscalls during change bursts.
     pub(crate) watcher_specs_cache: WatcherSpecsCache,
-    /// Directory symlinks followed by the last deep walk (extra watch roots).
-    pub(crate) linked_watch_roots: crate::app::dir_handling::LinkedWatchRoots,
     /// Selected rows (positions in `visible_entries`), anchor and cursor.
     pub selection: Selection,
     /// What the selection referred to when last drawn; see [`SelectionSnapshot`].
@@ -287,66 +282,39 @@ pub struct TabData {
     /// shown, so tabs left in the background never touch the disk (nor make
     /// macOS ask for folder access) at launch.
     pub(crate) unloaded: bool,
+    /// A refresh was asked for while no pane showed the tab: the core reads
+    /// only what its panes show, so the folder is read when the tab is
+    /// next drawn.
+    pub(crate) refresh_when_shown: bool,
     /// What a scan the core runs found, when the tab shows that rather
     /// than a folder: duplicates, or two folders compared. The core makes
     /// such tabs and fills them.
     pub results: Option<dirfleet_core::app::ResultsView>,
 }
 
-/// Whether a tab's listing is being read in the background.
+/// Whether the tab waits for the core to read what it shows.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum LoadState {
     #[default]
     Idle,
     Loading {
-        /// What the reader is doing, once it has said.
+        /// What the core is doing, once it has said.
         progress: Option<String>,
-        /// Another refresh was asked for meanwhile: run it when this ends.
-        rerun: bool,
     },
 }
 
 impl LoadState {
     pub const fn loading(progress: Option<String>) -> Self {
-        Self::Loading {
-            progress,
-            rerun: false,
-        }
+        Self::Loading { progress }
     }
     pub const fn is_loading(&self) -> bool {
         matches!(self, Self::Loading { .. })
     }
     pub fn progress(&self) -> Option<&str> {
         match self {
-            Self::Loading { progress, .. } => progress.as_deref(),
+            Self::Loading { progress } => progress.as_deref(),
             Self::Idle => None,
         }
-    }
-    pub fn set_progress(&mut self, text: String) {
-        if let Self::Loading { progress, .. } = self {
-            *progress = Some(text);
-        }
-    }
-    /// Asks for a refresh once the running load ends. False when idle,
-    /// so the caller refreshes now.
-    pub const fn defer_refresh(&mut self) -> bool {
-        match self {
-            Self::Loading { rerun, .. } => {
-                *rerun = true;
-                true
-            }
-            Self::Idle => false,
-        }
-    }
-    /// Drops a refresh deferred by [`Self::defer_refresh`].
-    pub const fn cancel_rerun(&mut self) {
-        if let Self::Loading { rerun, .. } = self {
-            *rerun = false;
-        }
-    }
-    /// Ends the load. Returns whether a deferred refresh is waiting.
-    pub fn finish(&mut self) -> bool {
-        matches!(std::mem::take(self), Self::Loading { rerun: true, .. })
     }
 }
 
@@ -804,12 +772,10 @@ fn next_tab_id() -> TabId {
 }
 
 impl TabData {
-    /// Stops what a closed tab still runs, its load and its watchers, and
-    /// forgets the per-tab state kept in egui memory.
+    /// Stops the watchers of a closed tab and forgets the per-tab state
+    /// kept in egui memory. (What the core still read for it, the core
+    /// stopped when it closed the tab.)
     pub fn release(self, watchers: &mut crate::watcher::DirectoryWatchers, ctx: &Context) {
-        use std::sync::atomic::Ordering;
-        self.cancel_token.store(true, Ordering::SeqCst);
-        self.refresh_generation.fetch_add(1, Ordering::SeqCst);
         watchers.stop_many(self.active_watch_specs.into_iter().map(|(path, _)| path));
         ctx.data_mut(|data| data.remove::<PopupOpened>(popup_memory_id(self.id)));
     }
@@ -883,12 +849,9 @@ impl TabData {
             closed_search: None,
             path_edit: None,
             load: LoadState::Idle,
-            refresh_generation: Arc::new(AtomicU64::new(0)),
-            cancel_token: Arc::new(AtomicBool::new(false)),
             history: History::default(),
             top_display_path,
             watcher_specs_cache: WatcherSpecsCache::default(),
-            linked_watch_roots: crate::app::dir_handling::LinkedWatchRoots::default(),
             selection: Selection::default(),
             selection_snapshot: None,
             pending_select: None,
@@ -898,6 +861,7 @@ impl TabData {
             quick_look: false,
             view: ViewState::default(),
             unloaded: false,
+            refresh_when_shown: false,
             results: None,
         }
     }
@@ -1234,6 +1198,8 @@ impl TabViewer for MyTabViewer<'_> {
         };
         if std::mem::take(&mut data.unloaded) {
             TabAction::ChangePaths(data.current_path.clone()).schedule_tab(data.id);
+        } else if std::mem::take(&mut data.refresh_when_shown) {
+            TabAction::RequestFilesRefresh.schedule_tab(data.id);
         }
         if let Some(results) = &data.results {
             results_bar::results_bar(ui, data.id, results);
@@ -1867,7 +1833,7 @@ pub mod tests {
     }
 
     #[test]
-    fn closed_tab_releases_its_watchers_and_load() {
+    fn closed_tab_releases_its_watchers() {
         let _guard = egui_mev_test::snapshot_lock();
         let (mut tabs, [_, _, c]) = split_tabs();
         let folder = std::env::temp_dir();
@@ -1875,7 +1841,6 @@ pub mod tests {
         watchers.start(&folder, notify::RecursiveMode::NonRecursive);
         let tab = tabs.get_tab_by_id(c).expect("tab");
         tab.active_watch_specs = vec![(folder, notify::RecursiveMode::NonRecursive)];
-        let cancel = Arc::clone(&tab.cancel_token);
         tabs.close_tab(c);
         assert!(tabs.get_tab_by_id(c).is_none());
         let ctx = egui::Context::default();
@@ -1883,7 +1848,6 @@ pub mod tests {
             tab.release(&mut watchers, &ctx);
         }
         assert_eq!(watchers.watched_roots(), 0);
-        assert!(cancel.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]

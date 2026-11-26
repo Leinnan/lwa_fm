@@ -215,6 +215,8 @@ pub struct CoreListing {
     pub loading: bool,
     /// What the search is doing ("Scanning 12 folders…"), or "".
     pub progress: String,
+    /// Why the core could not read the place, when it could not.
+    pub error: Option<String>,
 }
 
 /// Every window and every tab. Methods without a window argument act on the
@@ -444,52 +446,47 @@ impl Workspace {
             tab.search.as_ref().is_some_and(|s| s.searching)
                 || tab.results.as_ref().is_some_and(|results| results.running)
         };
-        let finished: Vec<(TabId, CurrentPath, SharedListing, bool, Option<String>)> = self
+        let finished: Vec<(TabId, CoreListing)> = self
             .core
             .view()
             .windows
             .iter()
             .flat_map(|window| window.panes.iter().map(|pane| &pane.shown))
-            .filter(|tab| (!tab.loading || searching(tab)) && !tab.in_trash)
+            .filter(|tab| !tab.loading || searching(tab))
             .filter_map(|tab| {
-                let path = followable(tab)?;
-                let going = tab.loading.then(|| tab.progress.clone());
-                Some((
-                    tab_id(tab.id)?,
-                    path,
-                    tab.shared.clone(),
-                    tab.error.is_some(),
-                    going,
-                ))
+                let listing = CoreListing {
+                    path: followable(tab)?,
+                    shared: tab.shared.clone(),
+                    loading: tab.loading,
+                    progress: if tab.loading {
+                        tab.progress.clone()
+                    } else {
+                        String::new()
+                    },
+                    error: tab.error.clone(),
+                };
+                Some((tab_id(tab.id)?, listing))
             })
             .collect();
-        for (id, path, shared, failed, going) in finished {
+        for (id, listing) in finished {
             let seen = self
                 .core_listings
                 .get(&id)
-                .is_some_and(|(seen_path, seen)| *seen_path == path && *seen == shared);
+                .is_some_and(|(path, seen)| *path == listing.path && *seen == listing.shared);
             // A tab still waiting takes the listing even when it is the one
             // before: re-sorting an empty folder changes nothing. While the
             // core still searches, only what changed is taken.
             let waiting =
-                going.is_none() && self.tabs.get(&id).is_some_and(|tab| tab.load.is_loading());
+                !listing.loading && self.tabs.get(&id).is_some_and(|tab| tab.load.is_loading());
             // A folder the core could not read reaches egui only when asked
             // for, as egui's own reads did.
-            if (seen || failed) && !waiting {
+            if (seen || listing.error.is_some()) && !waiting {
                 continue;
             }
             self.core_listings
-                .insert(id, (path.clone(), shared.clone()));
+                .insert(id, (listing.path.clone(), listing.shared.clone()));
             self.listings.retain(|(tab, _)| *tab != id);
-            self.listings.push((
-                id,
-                CoreListing {
-                    path,
-                    shared,
-                    loading: going.is_some(),
-                    progress: going.unwrap_or_default(),
-                },
-            ));
+            self.listings.push((id, listing));
         }
     }
 

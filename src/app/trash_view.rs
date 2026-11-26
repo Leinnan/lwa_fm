@@ -1,58 +1,17 @@
-//! The Recycle Bin / Trash as a tab location: loading it, the sidebar row,
-//! and the actions that make sense on its rows (restore, delete permanently,
-//! empty).
+//! The Recycle Bin / Trash as a tab location (the core lists it): opening
+//! it, the sidebar row, and the actions that make sense on its rows
+//! (restore, delete permanently, empty).
 
 use super::{
-    App, BG_POOL, COMMANDS_QUEUE,
+    App,
     commands::{ActionToPerform, ModalWindow, TabAction, TabTarget},
-    directory_view_settings::DirectoryViewSettings,
-    dock::{CurrentPath, TabData},
+    dock::CurrentPath,
     file_ops::{AfterOp, PendingDelete},
 };
 use crate::fileops::{FileOp, trash_bin, trash_bin::TrashKey};
-use crate::helper::DataHolder;
-use crate::toast;
 use egui::{Context, Ui};
-use std::sync::{Arc, atomic::Ordering};
 
 impl App {
-    /// Lists the Recycle Bin on the background pool for `tab`.
-    pub(crate) fn load_trash(tab: &mut TabData, ctx: &Context) {
-        let tab_id = tab.id;
-        let show_hidden = tab.show_hidden;
-        let search = tab.search.clone();
-        let settings = ctx.data_get_path_or_persisted::<DirectoryViewSettings>(&tab.current_path);
-        tab.load = crate::app::dock::LoadState::loading(Some(format!(
-            "Reading the {}…",
-            trash_bin::LABEL
-        )));
-        tab.cancel_token.store(false, Ordering::SeqCst);
-        let generation = tab.refresh_generation.load(Ordering::SeqCst);
-        BG_POOL.spawn(move || {
-            let listing = match trash_bin::listing() {
-                Ok(listing) => listing,
-                Err(error) => {
-                    toast!(Error, "{error}");
-                    crate::data::files::Listing::default()
-                }
-            };
-            let listing = Arc::new(listing);
-            let order = super::dir_handling::sort_order(&listing, &settings.data);
-            let visible =
-                super::dir_handling::filter_visible(&listing, &order, show_hidden, search.as_ref());
-            COMMANDS_QUEUE.push(ActionToPerform::TabAction(
-                TabTarget::TabWithId(tab_id),
-                TabAction::FilesLoaded {
-                    listing,
-                    order,
-                    visible,
-                    generation,
-                    linked_dirs: Vec::new(),
-                },
-            ));
-        });
-    }
-
     /// Shows the Recycle Bin in the active tab, or in a new one.
     pub(crate) fn open_trash(&mut self, ctx: &Context, new_tab: bool) {
         let tab_id = if new_tab {

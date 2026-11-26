@@ -895,7 +895,6 @@ impl App {
                 .undo
                 .record(outcome.origin, UndoItem::File(undo));
         }
-        crate::app::database::invalidate_dirs(outcome.affected_dirs.iter().cloned());
         self.refresh_tabs_showing(&outcome.affected_dirs, outcome.trash_changed);
         self.plugins.folders_changed(&outcome.affected_dirs);
         if self.plugins.wants("file_op_finished") {

@@ -1,19 +1,16 @@
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    sync::Arc,
 };
 
 use notify::RecursiveMode;
 
-use rayon::{
-    iter::{IntoParallelRefIterator, ParallelIterator},
-    slice::ParallelSlice,
-};
+use rayon::{iter::ParallelIterator, slice::ParallelSlice};
 
 use crate::{
     app::{
-        Data, Search, Sort, database,
+        Data, Search, Sort,
         directory_view_settings::{DirectoryShowHidden, DirectoryViewSettings},
         dock::CurrentPath,
         open_history,
@@ -31,19 +28,7 @@ struct SpecsInputs {
     roots: Vec<PathBuf>,
     is_recursive: bool,
     depth: usize,
-    linked: Vec<PathBuf>,
 }
-
-/// Symlinked directories that the last deep walk followed, together with the
-/// roots and depth it walked, so they are only used for the same view.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LinkedWatchRoots {
-    roots: Vec<PathBuf>,
-    depth: usize,
-    dirs: Vec<PathBuf>,
-}
-
-pub use dirfleet_effects::walk::WalkResult;
 
 /// Memoisation store for `TabData::watcher_specs`, so the change-detection
 /// path (`should_refresh_for_directories`) does not rebuild and re-normalise
@@ -87,26 +72,10 @@ where
 
 impl TabData {
     pub fn watcher_specs(&mut self) -> Vec<(PathBuf, RecursiveMode)> {
-        // Symlinked roots come from the deep walk (`set_linked_watch_roots`),
-        // so the specs are a pure function of the tab state and never walk
+        // The specs are a pure function of the tab state and never walk
         // the filesystem here.
         self.ensure_watcher_specs_cached();
         self.watcher_specs_cache.specs.clone()
-    }
-
-    /// Record the directory symlinks the latest walk followed. Returns whether
-    /// they changed, i.e. whether the tab's watchers need reconciling.
-    pub fn set_linked_watch_roots(&mut self, dirs: Vec<PathBuf>) -> bool {
-        let next = LinkedWatchRoots {
-            roots: self.specs_inputs().roots,
-            depth: self.search_depth(),
-            dirs,
-        };
-        if next == self.linked_watch_roots {
-            return false;
-        }
-        self.linked_watch_roots = next;
-        true
     }
 
     /// Recompute the cached watcher specs only if the spec-relevant inputs
@@ -137,7 +106,6 @@ impl TabData {
             roots,
             is_recursive,
             depth: self.search_depth(),
-            linked: self.linked_watch_roots.dirs.clone(),
         }
     }
 
@@ -149,17 +117,17 @@ impl TabData {
             roots.extend(search.extra_dirs().cloned());
         }
 
-        // A recursive watch does not follow directory symlinks, so each one the
-        // deep walk descended into gets its own watch (see `WalkResult`).
+        // A recursive watch does not follow directory symlinks: what changes
+        // behind one a deep search followed shows at the next refresh.
         //
         // Recursive watching is only used for a SINGLE root. Multi-root views (favorites, multi-dir searches)
         // watch each root non-recursively instead: a change directly inside a
         // root still triggers a refresh, while deeper changes require a manual
         // re-search — an acceptable trade-off for not stalling the UI.
         //
-        // The listing depth itself is NOT affected: `read_directory` still
-        // walks every root to the full requested depth; only the live-update
-        // watch is bounded.
+        // The listing depth itself is NOT affected: the core still walks
+        // every root to the full requested depth; only the live-update watch
+        // is bounded.
         let single_root = roots.len() <= 1;
         let depth = self.search_depth();
         let recursive = single_root && depth > 1;
@@ -172,12 +140,6 @@ impl TabData {
         let mut specs = BTreeSet::new();
         for root in &roots {
             specs.insert((normalize_path(root), mode));
-        }
-        let linked = &self.linked_watch_roots;
-        if recursive && linked.depth == depth && linked.roots == roots {
-            for dir in &linked.dirs {
-                specs.insert((dir.clone(), mode));
-            }
         }
         specs.into_iter().collect()
     }
@@ -419,64 +381,35 @@ impl TabData {
     }
 }
 
-/// Read every root (one level for `depth <= 1`, recursively otherwise) into a
-/// single listing. A single flat root returns the cached listing itself, with
-/// no copying.
+/// Reads every root `depth` levels deep into one listing, as the core's
+/// walk does: for the tests of what a deep search finds.
 #[cfg(test)]
 pub fn read_directory(
     paths: &[PathBuf],
     depth: usize,
     show_hidden: bool,
-    cancel: &AtomicBool,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Arc<Listing> {
-    read_directory_streaming(paths, depth, show_hidden, cancel, &|_| {}).listing
+    walk_roots(paths, depth, show_hidden, cancel).listing
 }
 
-/// [`read_directory`] that also hands partial results of deep walks to
-/// `on_partial` every [`PARTIAL_INTERVAL`], so large searches fill in
-/// progressively.
-pub fn read_directory_streaming(
+#[cfg(test)]
+fn walk_roots(
     paths: &[PathBuf],
     depth: usize,
     show_hidden: bool,
-    cancel: &AtomicBool,
-    on_partial: &(dyn Fn(Arc<Listing>) + Sync),
-) -> WalkResult {
-    #[cfg(feature = "profiling")]
-    puffin::profile_scope!("lwa_fm::dir_handling::read_directory");
-
-    // Normalise each root once; entry paths below it are then derived
-    // lexically instead of paying a `canonicalize` per entry.
+    cancel: &std::sync::atomic::AtomicBool,
+) -> dirfleet_effects::walk::WalkResult {
     let mut roots: Vec<PathBuf> = paths.iter().map(|path| normalize_path(path)).collect();
     roots.sort();
     roots.dedup();
-
-    if depth <= 1 {
-        let mut parts: Vec<Arc<Listing>> = roots
-            .par_iter()
-            .filter_map(|root| database::read_dir(root))
-            .collect();
-        let listing = match parts.len() {
-            0 => Arc::default(),
-            1 => parts.pop().unwrap_or_default(),
-            _ => Arc::new(Listing::concat(parts.iter().map(AsRef::as_ref))),
-        };
-        return WalkResult {
-            listing,
-            linked_dirs: Vec::new(),
-            matched: Arc::default(),
-            scanned: 0,
-        };
-    }
-
-    // This app searches names only: nothing is read inside files.
     dirfleet_effects::walk::walk(
         &roots,
-        depth,
+        depth.max(1),
         show_hidden,
         cancel,
         dirfleet_effects::walk::WalkOptions::default(),
-        &|found| on_partial(found.listing),
+        &|_| {},
     )
 }
 
@@ -970,33 +903,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    #[test]
-    fn linked_watch_roots_apply_only_to_the_view_that_produced_them() {
-        let root = std::path::PathBuf::from("/virtual/root");
-        let linked = std::path::PathBuf::from("/virtual/elsewhere");
-        let mut tab = TabData::from_path(&root);
-        tab.current_path = crate::app::dock::CurrentPath::One(root);
-        tab.search = Some(Search {
-            depth: 3,
-            value: "query".to_owned(),
-            ..Default::default()
-        });
-        assert!(tab.set_linked_watch_roots(vec![linked.clone()]));
-        assert!(!tab.set_linked_watch_roots(vec![linked.clone()]));
-        let specs = tab.watcher_specs();
-        assert!(specs.contains(&(linked.clone(), notify::RecursiveMode::Recursive)));
-        assert!(specs.iter().any(
-            |(path, mode)| path.ends_with("root") && *mode == notify::RecursiveMode::Recursive
-        ));
-        // A different depth (or root) ignores links recorded for another view.
-        tab.search = Some(Search {
-            depth: 2,
-            value: "query".to_owned(),
-            ..Default::default()
-        });
-        assert!(!tab.watcher_specs().iter().any(|(path, _)| path == &linked));
-    }
-
     #[cfg(windows)]
     #[test]
     fn deep_walk_reports_followed_junctions_once_and_survives_loops() {
@@ -1018,13 +924,7 @@ mod tests {
         // A loop back to the root must terminate.
         mklink(&root.join("sub").join("loop"), &root);
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let result = super::read_directory_streaming(
-            std::slice::from_ref(&root),
-            6,
-            false,
-            &cancel,
-            &|_| {},
-        );
+        let result = super::walk_roots(std::slice::from_ref(&root), 6, false, &cancel);
         let outside = crate::helper::normalize_path(&outside);
         let root_norm = crate::helper::normalize_path(&root);
         assert_eq!(

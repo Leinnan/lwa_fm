@@ -11,7 +11,6 @@ use command_palette::CommandPalette;
 use commands::{ActionToPerform, ModalWindow};
 use egui::TextBuffer;
 use egui_mev_widgets::{ToastKind, Toasts};
-use rayon::ThreadPoolBuilder;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,18 +70,6 @@ pub mod ui;
 mod core_reads_tests;
 #[cfg(test)]
 mod ui_tests;
-
-/// Dedicated thread pool for filesystem reads. Deep walks run their
-/// per-directory tasks here, so it scales with the machine (bounded, to keep
-/// disk concurrency sane). It stays separate from the global rayon pool, which
-/// the UI thread uses for sorting and filtering.
-static BG_POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
-    ThreadPoolBuilder::new()
-        .num_threads(std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8)))
-        .thread_name(|i| format!("lwa_fm_bg_{i}"))
-        .build()
-        .expect("Failed to create background thread pool")
-});
 
 /// Toasts waiting for the next frame. `toast!` runs on threads without a `Context` too.
 static PENDING_TOASTS: std::sync::Mutex<Vec<(ToastKind, String)>> =
@@ -387,7 +374,6 @@ impl App {
 
         self.assets
             .invalidate_directories(ready_structural.iter().cloned());
-        crate::app::database::invalidate_dirs(ready_structural.iter().cloned());
         let refreshed: Vec<PathBuf> = ready_structural.iter().cloned().collect();
         self.plugins.folders_changed(&refreshed);
         if self.plugins.wants("fs_changed") {
@@ -444,7 +430,6 @@ impl App {
         for (parent, changes) in by_parent {
             self.assets
                 .invalidate_files(changes.iter().map(|change| change.path.clone()));
-            crate::app::database::apply_file_changes(parent.clone(), changes.clone());
             self.plugins.folders_changed(std::slice::from_ref(&parent));
             self.apply_file_changes_to_tabs(&parent, &changes, ctx, degraded_structural);
         }
@@ -746,8 +731,6 @@ impl App {
                         let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
                             return;
                         };
-                        tab.refresh_generation
-                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         if let Some(edit) = &tab.path_edit {
                             // An address being typed survives only when it
                             // is where the tab went.
@@ -811,25 +794,8 @@ impl App {
                     commands::TabAction::ForceRefresh => {
                         #[cfg(feature = "profiling")]
                         puffin::profile_scope!("lwa_fm::handle_action::ForceRefresh");
-                        // Invalidate sled cache for all watched directories
-                        let force_dirs: Vec<PathBuf> = {
-                            #[cfg(feature = "profiling")]
-                            puffin::profile_scope!(
-                                "lwa_fm::handle_action::ForceRefresh::collect_dirs"
-                            );
-                            let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
-                                return;
-                            };
-                            let mut dirs: Vec<PathBuf> = tab.current_path.get_paths();
-                            if let Some(search) = &tab.search {
-                                dirs.extend(search.extra_dirs().cloned());
-                                dirs.sort();
-                                dirs.dedup();
-                            }
-                            dirs
-                        };
-                        crate::app::database::invalidate_dirs(force_dirs);
-                        // Fall through to normal refresh
+                        // The core's read after a refresh is always from the
+                        // disk, never from a kept listing.
                         self.handle_action(
                             ctx,
                             ActionToPerform::TabAction(
@@ -853,10 +819,6 @@ impl App {
                         let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
                             return;
                         };
-                        tab.refresh_generation
-                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        tab.cancel_token
-                            .store(true, std::sync::atomic::Ordering::SeqCst);
                         let core_lists = core_lists(tab);
                         if core_lists && self.tabs.shown_in_core(tab_id).is_some() {
                             self.refresh_from_core(ctx, tab_id);
@@ -865,163 +827,16 @@ impl App {
                         let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
                             return;
                         };
-                        if tab.load.defer_refresh() {
-                            return;
+                        if core_lists {
+                            // The core reads what its panes show: a tab
+                            // behind another is read when it comes to the
+                            // front (`MyTabViewer::ui`).
+                            tab.refresh_when_shown = true;
+                        } else {
+                            // Nowhere: nothing to show.
+                            tab.set_listing(std::sync::Arc::default(), Vec::new(), Vec::new());
+                            tab.load = crate::app::dock::LoadState::Idle;
                         }
-                        tab.update_settings(ctx);
-
-                        if tab.current_path.is_trash() {
-                            Self::load_trash(tab, ctx);
-                            return;
-                        }
-                        let mut directories: Vec<PathBuf> = tab.current_path.get_paths();
-                        if let Some(search) = &tab.search {
-                            directories.extend(search.extra_dirs().cloned());
-                            directories.sort();
-                            directories.dedup();
-                        }
-                        let depth = tab.search_depth();
-                        let show_hidden = tab.show_hidden;
-                        let current_path = tab.current_path.clone();
-                        let search = tab.search.clone();
-
-                        let settings =
-                            ctx.data_get_path_or_persisted::<DirectoryViewSettings>(&current_path);
-
-                        tab.load = crate::app::dock::LoadState::loading(None);
-                        tab.cancel_token
-                            .store(false, std::sync::atomic::Ordering::SeqCst);
-                        let refresh_gen = std::sync::Arc::clone(&tab.refresh_generation);
-                        let generation = refresh_gen.load(std::sync::atomic::Ordering::SeqCst);
-                        let cancel = std::sync::Arc::clone(&tab.cancel_token);
-
-                        BG_POOL.spawn(move || {
-                            #[cfg(feature = "profiling")]
-                            puffin::profile_scope!(
-                                "lwa_fm::handle_action::RefreshFiles::bg_thread"
-                            );
-                            // A superseded or cancelled task MUST still post a terminal
-                            // `FilesLoaded`. That handler is the only thing that clears
-                            // the loading state, and it is where a deferred rerun (set when a
-                            // refresh is requested while one is already running) gets
-                            // re-spawned. Bailing silently leaves the tab parked in
-                            // loading forever, so a depth/path change made during a
-                            // slow (e.g. deep favorites) search would never take effect.
-                            //
-                            // The generation carried here is always stale at abort time
-                            // (cancel/gen are only flipped by a *newer* RequestFilesRefresh),
-                            // so the handler discards the empty payload without blanking
-                            // the view, clears `loading`, and re-spawns with fresh inputs.
-                            let abort = move || {
-                                COMMANDS_QUEUE.push(ActionToPerform::TabAction(
-                                    TabTarget::TabWithId(tab_id),
-                                    TabAction::FilesLoaded {
-                                        listing: std::sync::Arc::default(),
-                                        order: Vec::new(),
-                                        visible: Vec::new(),
-                                        generation,
-                                        linked_dirs: Vec::new(),
-                                    },
-                                ));
-                            };
-                            if refresh_gen.load(std::sync::atomic::Ordering::SeqCst) != generation {
-                                abort();
-                                return;
-                            }
-                            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                                abort();
-                                return;
-                            }
-
-                            let progress = |msg: &str| {
-                                COMMANDS_QUEUE.push(ActionToPerform::TabAction(
-                                    TabTarget::TabWithId(tab_id),
-                                    TabAction::FilesProgress {
-                                        progress: msg.to_string(),
-                                        generation,
-                                    },
-                                ));
-                            };
-
-                            progress(&format!(
-                                "Scanning {} director{}…",
-                                directories.len(),
-                                if directories.len() == 1 { "y" } else { "ies" }
-                            ));
-
-                            // Deep walks publish partial (sorted, filtered) results
-                            // so the first matches appear while scanning continues.
-                            let partial_search = search.clone();
-                            let partial_settings = settings.data.clone();
-                            let partial_refresh_gen = std::sync::Arc::clone(&refresh_gen);
-                            let on_partial =
-                                move |listing: std::sync::Arc<crate::data::files::Listing>| {
-                                    if partial_refresh_gen.load(std::sync::atomic::Ordering::SeqCst)
-                                        != generation
-                                    {
-                                        return;
-                                    }
-                                    let order = crate::app::dir_handling::sort_order(
-                                        &listing,
-                                        &partial_settings,
-                                    );
-                                    let visible = crate::app::dir_handling::filter_visible(
-                                        &listing,
-                                        &order,
-                                        show_hidden,
-                                        partial_search.as_ref(),
-                                    );
-                                    COMMANDS_QUEUE.push(ActionToPerform::TabAction(
-                                        TabTarget::TabWithId(tab_id),
-                                        TabAction::FilesPartial {
-                                            listing,
-                                            order,
-                                            visible,
-                                            generation,
-                                        },
-                                    ));
-                                };
-                            let crate::app::dir_handling::WalkResult {
-                                listing,
-                                linked_dirs,
-                                ..
-                            } = crate::app::dir_handling::read_directory_streaming(
-                                &directories,
-                                depth,
-                                show_hidden,
-                                &cancel,
-                                &on_partial,
-                            );
-                            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                                abort();
-                                return;
-                            }
-
-                            progress(&format!("Sorting {} entries…", listing.len()));
-
-                            let order =
-                                crate::app::dir_handling::sort_order(&listing, &settings.data);
-                            #[cfg(feature = "profiling")]
-                            puffin::profile_scope!(
-                                "lwa_fm::handle_action::RefreshFiles::filter_visible"
-                            );
-                            let visible = crate::app::dir_handling::filter_visible(
-                                &listing,
-                                &order,
-                                show_hidden,
-                                search.as_ref(),
-                            );
-                            COMMANDS_QUEUE.push(ActionToPerform::TabAction(
-                                TabTarget::TabWithId(tab_id),
-                                TabAction::FilesLoaded {
-                                    listing,
-                                    order,
-                                    visible,
-                                    generation,
-                                    linked_dirs,
-                                },
-                            ));
-                        });
                     }
                     commands::TabAction::FilesSort => {
                         #[cfg(feature = "profiling")]
@@ -1045,78 +860,6 @@ impl App {
                         };
                         tab.sort_entries(&settings.data);
                         tab.update_visible_entries();
-                    }
-                    commands::TabAction::FilesLoaded {
-                        listing,
-                        order,
-                        visible,
-                        generation,
-                        linked_dirs,
-                    } => {
-                        #[cfg(feature = "profiling")]
-                        puffin::profile_scope!("lwa_fm::handle_action::FilesLoaded");
-                        let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
-                            return;
-                        };
-                        if tab
-                            .refresh_generation
-                            .load(std::sync::atomic::Ordering::SeqCst)
-                            != generation
-                        {
-                            // Stale generation — but if the list is empty, apply as a
-                            // visual fallback so the user sees something while the
-                            // "true" refresh is still in flight.
-                            if tab.visible_entries.is_empty() {
-                                tab.set_listing(listing, order, visible);
-                            }
-                            if tab.load.finish() {
-                                TabAction::RequestFilesRefresh.schedule_tab(tab_id);
-                            }
-                            return;
-                        }
-                        tab.update_settings(ctx);
-                        tab.set_listing(listing, order, visible);
-                        let linked_changed = tab.set_linked_watch_roots(linked_dirs);
-                        if tab.load.finish() {
-                            TabAction::RequestFilesRefresh.schedule_tab(tab_id);
-                        }
-                        if linked_changed {
-                            self.reconcile_tab_watchers(tab_id);
-                        }
-                    }
-                    commands::TabAction::FilesPartial {
-                        listing,
-                        order,
-                        visible,
-                        generation,
-                    } => {
-                        let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
-                            return;
-                        };
-                        if tab.load.is_loading()
-                            && tab
-                                .refresh_generation
-                                .load(std::sync::atomic::Ordering::SeqCst)
-                                == generation
-                        {
-                            tab.set_listing(listing, order, visible);
-                        }
-                    }
-                    commands::TabAction::FilesProgress {
-                        progress,
-                        generation: progress_gen,
-                    } => {
-                        let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
-                            return;
-                        };
-                        if tab
-                            .refresh_generation
-                            .load(std::sync::atomic::Ordering::SeqCst)
-                            != progress_gen
-                        {
-                            return;
-                        }
-                        tab.load.set_progress(progress);
                     }
                     commands::TabAction::SearchInFavorites(start) => {
                         let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
@@ -1338,7 +1081,9 @@ impl App {
         let settings = ctx.data_get_path_or_persisted::<DirectoryViewSettings>(&path);
         // Waiting first, so whatever the core finishes from here on, even at
         // once, is shown with the next frame, as egui's own reads were.
-        tab.load = crate::app::dock::LoadState::loading(None);
+        tab.load = crate::app::dock::LoadState::loading(path.is_trash().then(|| {
+            format!("Reading the {}…", crate::fileops::trash_bin::LABEL)
+        }));
         self.tabs.navigated(id, &path);
         let reordering = self.tabs.set_core_view(id, &settings.data, show_hidden)
             | self.tabs.set_core_search(id, search);
@@ -1362,6 +1107,13 @@ impl App {
         };
         if !core_lists(tab) || tab.current_path != listing.path {
             return;
+        }
+        // The Trash that can't be read says why (on a Mac, that the app
+        // needs Full Disk Access), as egui's own read of it did.
+        if tab.current_path.is_trash()
+            && let Some(error) = &listing.error
+        {
+            crate::toast!(Error, "{error}");
         }
         let (listing_loading, progress) = (listing.loading, listing.progress);
         let dirfleet_core::app::SharedListing { listing, order } = listing.shared;
@@ -1809,16 +1561,10 @@ impl eframe::App for App {
 
 /// Whether the core lists what `tab` shows: a folder or several (the
 /// favorites), searched as deep and in whatever other folders its search
-/// says. The Trash is read by egui until it moves to the core.
+/// says, the Trash, or what a scan found. Only a tab that is nowhere
+/// (`CurrentPath::None` without results) has nothing to list.
 const fn core_lists(tab: &crate::app::dock::TabData) -> bool {
-    // A scan's results are the core's alone.
-    if tab.results.is_some() {
-        return true;
-    }
-    matches!(
-        tab.current_path,
-        CurrentPath::One(_) | CurrentPath::Multiple(_)
-    )
+    tab.results.is_some() || !matches!(tab.current_path, CurrentPath::None)
 }
 
 /// Tabs to open at startup: a folder given on the command line, otherwise

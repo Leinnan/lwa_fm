@@ -9,7 +9,7 @@ app and the Mac app search the same way.
 |---|---|---|
 | Query model and syntax (`Search`, `Chip`, `query::parse`) | already `dirfleet_core::search` | unchanged |
 | Matching (`CompiledQuery`, `Highlights`, `kind_of`, `pattern_error`) | `src/app/search/filter.rs` | `dirfleet_core::search::filter`. The current time and the open-history times are passed in, so the core stays pure. |
-| Deep walk (`Walk`, partial results every 300 ms, symlink loop guard) | `src/app/dir_handling.rs` | `dirfleet_effects::walk`. egui's `read_directory_streaming` keeps its cached flat reads and calls it for deep walks. |
+| Deep walk (`Walk`, partial results every 300 ms, symlink loop guard) | `src/app/dir_handling.rs` | `dirfleet_effects::walk`. egui's own reader (`read_directory_streaming`), which called it for deep walks, is gone: the core reads everything egui shows. |
 | Filtering and ordering a listing | egui `filter_visible` on the UI thread | the listing thread's `display_order`, given the tab's filter |
 | Search state, history, view model | `TabData.search`, `search_state.rs` | `Tab.search` in the core |
 
