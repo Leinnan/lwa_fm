@@ -39,11 +39,20 @@ const COMPRESSED_TAR: [&str; 8] = [
 
 /// Whether a file called `name` opens as a folder.
 pub fn is_archive_name(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    COMPRESSED_TAR.iter().any(|end| name.ends_with(end))
-        || name
-            .rsplit_once('.')
-            .is_some_and(|(stem, extension)| !stem.is_empty() && EXTENSIONS.contains(&extension))
+    // Compared in place: this is asked of every selected row.
+    let ends_with = |end: &str| {
+        name.len()
+            .checked_sub(end.len())
+            .and_then(|start| name.get(start..))
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(end))
+    };
+    COMPRESSED_TAR.iter().any(|end| ends_with(end))
+        || name.rsplit_once('.').is_some_and(|(stem, extension)| {
+            !stem.is_empty()
+                && EXTENSIONS
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(extension))
+        })
 }
 
 /// Bring the item at `location` to this machine as a real file, to open it.
@@ -394,9 +403,25 @@ impl Tab {
         })
     }
 
-    /// Whether Extract has something to take from the tab.
-    pub(super) fn can_extract(&self) -> bool {
-        !self.extractions(Some("")).is_empty()
+    /// Whether Extract has something to take from the tab: whether
+    /// [`Self::extractions`] would give any, without making them. Asked for
+    /// every view through [`Self::can_extract`], which keeps the answer.
+    pub(super) fn can_extract_now(&self) -> bool {
+        // Inside an archive there always is: the selection, or the folder shown.
+        if matches!(self.location(), Some(Location::Archive { .. })) {
+            return true;
+        }
+        if self.path.is_none() || !self.is_local() {
+            return false;
+        }
+        self.selection.rows().any(|row| {
+            self.order.get(row).is_some_and(|&entry| {
+                let entry = entry as usize;
+                self.listing.meta(entry).entry_type == crate::listing::EntryType::File
+                    && is_archive_name(self.listing.name(entry))
+                    && self.row_path(row).is_some()
+            })
+        })
     }
 }
 

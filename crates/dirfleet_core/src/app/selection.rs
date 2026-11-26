@@ -34,6 +34,7 @@ struct Memo {
     targets: Option<(Stamp, Arc<Vec<TargetInfo>>)>,
     targets_key: Option<(Stamp, u64)>,
     summary: Option<(Stamp, SelectionSummary)>,
+    can_extract: Option<(Stamp, bool)>,
 }
 
 /// The selection's revision and the listing it selects from: rows keep
@@ -269,6 +270,20 @@ impl Tab {
         let summary = self.selection_summary_now();
         self.selection.memo().summary = Some((stamp, summary.clone()));
         summary
+    }
+
+    /// Whether Extract has something to take from the tab, found once per
+    /// selection: it looks at every selected row.
+    pub(super) fn can_extract(&self) -> bool {
+        let stamp = self.selection_stamp();
+        if let Some((at, can)) = self.selection.memo().can_extract
+            && at == stamp
+        {
+            return can;
+        }
+        let can = self.can_extract_now();
+        self.selection.memo().can_extract = Some((stamp, can));
+        can
     }
 
     pub(super) fn click(&mut self, row: u32, command: bool, shift: bool) {
