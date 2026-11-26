@@ -37,7 +37,9 @@ pub fn log(line: &str) -> Option<Result<(), String>> {
                 .append(true)
                 .open(dir.join("system.log"))
         })
-        .and_then(|mut file| writeln!(file, "{line}"));
+        // In one write: handlers on different threads log at once, and a
+        // line written in pieces lets another land in the middle of it.
+        .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()));
     Some(written.map_err(|error| format!("Could not write the stand-in log: {error}")))
 }
 

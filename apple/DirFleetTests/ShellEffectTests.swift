@@ -2132,9 +2132,14 @@ final class ShellEffectTests: XCTestCase {
         // Double-click, File ▸ Open and the row menu all send Open.
         core.update(.openRow(tab: 1, row: file))
         try await waitFor("opened") { system.log().count == 1 }
+        // One at a time: each is handed over on a thread of its own, so
+        // only waiting for it says which line of the log it wrote.
         choose(row(), "Open")
+        try await waitFor("opened again") { system.log().count == 2 }
         choose(row(), "Show in Finder")
+        try await waitFor("shown in Finder") { system.log().count == 3 }
         choose(row(), "Get Info")
+        try await waitFor("info asked for") { system.log().count == 4 }
         core.run(.openInTerminal, tab: 1, window: 1)
         try await waitFor("everything handed over") { system.log().count == 5 }
         XCTAssertEqual(system.log(), [
@@ -2148,6 +2153,7 @@ final class ShellEffectTests: XCTestCase {
         // A folder's own menu opens it in Finder or shows it there.
         let photos = active()!.path.appending("/photos")
         choose(FileMenus.folderActions(core: core, path: photos), "Open in Finder")
+        try await waitFor("the folder opened") { system.log().count == 6 }
         choose(FileMenus.folderActions(core: core, path: photos), "Show in Finder")
         try await waitFor("the folder handed over") { system.log().count == 7 }
         XCTAssertEqual(Array(system.log().suffix(2)), ["OpenFolder(\"\(photos)\")", "Reveal([\"\(photos)\"])"])
