@@ -75,11 +75,8 @@ jobs:
         with:
           targets: aarch64-apple-darwin
       - uses: extractions/setup-just@v2
-      - name: Install xcodegen and boltffi
-        run: |
-          brew install xcodegen
-          version=$(sed -n 's/^boltffi_version := "\(.*\)"/\1/p' justfile)
-          boltffi --version 2>/dev/null | grep -q " $version$" || cargo install boltffi_cli --version "=$version" --locked
+      - name: Install native build tools
+        run: brew install xcodegen jq
       - name: Test the native shell
         run: just apple-test
 

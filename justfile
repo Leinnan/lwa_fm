@@ -146,88 +146,161 @@ create_mac_installer: build_mac_app
 
 apple_dir := "apple"
 apple_app := apple_dir / "build/Build/Products/Release/DirFleet.app"
-apple_xcodebuild := "xcodebuild -project DirFleetNative.xcodeproj -scheme DirFleet-macOS -configuration Release -derivedDataPath build ONLY_ACTIVE_ARCH=YES -skipPackagePluginValidation"
-apple_xcodebuild_perf := "xcodebuild -project DirFleetNative.xcodeproj -scheme DirFleet-perf -configuration Release -derivedDataPath build ONLY_ACTIVE_ARCH=YES -skipPackagePluginValidation"
+apple_root_app := "DirFleetNative.app"
+apple_xcodebuild := "xcodebuild -project DirFleetNative.xcodeproj -configuration Release -derivedDataPath build -destination 'platform=macOS,arch=arm64' ARCHS=arm64 ONLY_ACTIVE_ARCH=YES"
 # Must match the `boltffi` crate version in crates/dirfleet_ffi/Cargo.toml.
 boltffi_version := "0.32.1"
-# The pinned boltffi lives here, apart from any global one other projects use.
 boltffi_root := justfile_directory() / "target/tools/boltffi-" + boltffi_version
 
-# Install the pinned boltffi into target/tools (once)
+# Install the pinned workspace-local BoltFFI CLI
 [group('native')]
 [macos]
 apple-tools:
-    @test -x "{{boltffi_root}}/bin/boltffi" || cargo install boltffi_cli --version '={{boltffi_version}}' --locked --root "{{boltffi_root}}"
+    @"{{boltffi_root}}/bin/boltffi" --version 2>/dev/null | grep -q " {{boltffi_version}}$" || cargo install boltffi_cli --version '={{boltffi_version}}' --locked --force --root "{{boltffi_root}}"
 
 # Check the tools the native macOS shell needs
 [group('native')]
 [macos]
-apple-doctor: apple-tools
-    @command -v xcodebuild >/dev/null || { echo "xcodebuild missing: install Xcode"; exit 1; }
+apple-doctor:
+    @test "$(uname -m)" = arm64 || { echo "Native builds require Apple Silicon and an arm64 shell"; exit 1; }
+    @xcodebuild -version >/dev/null 2>&1 && xcrun --sdk macosx --show-sdk-path >/dev/null 2>&1 || { echo "Select a full Xcode installation with the macOS SDK"; exit 1; }
     @command -v xcodegen >/dev/null || { echo "xcodegen missing: brew install xcodegen"; exit 1; }
-    @"{{boltffi_root}}/bin/boltffi" --version | grep -q " {{boltffi_version}}$" || { echo "{{boltffi_root}} doesn't hold boltffi {{boltffi_version}}: remove it and run just apple-tools"; exit 1; }
-    @rustup target list --installed | grep -q aarch64-apple-darwin || { echo "missing Rust target: rustup target add aarch64-apple-darwin"; exit 1; }
+    @command -v jq >/dev/null || { echo "jq missing: brew install jq"; exit 1; }
+    @command -v cargo >/dev/null || { echo "cargo missing: install Rust with rustup"; exit 1; }
+    @rustup target list --installed | grep -qx aarch64-apple-darwin || { echo "missing Rust target: rustup target add aarch64-apple-darwin"; exit 1; }
     @echo "native shell tools OK"
 
 # Swift types for the core's events, effects and view model
 [group('native')]
 [macos]
-apple-typegen:
-    cargo run -p dirfleet_ffi --bin codegen --features codegen -- --output-dir {{apple_dir}}/generated
+apple-typegen: apple-doctor
+    #!/bin/bash
+    set -euo pipefail
+    mkdir -p "{{apple_dir}}/generated/App"
+    stage=$(mktemp -d "{{apple_dir}}/generated/.types.XXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+    cargo run --locked -p dirfleet_ffi --bin codegen --features codegen -- --output-dir "$stage"
     # The generated reader makes an array per number read; ours reads in place.
-    cp {{apple_dir}}/Serde/BinaryDeserializer.swift {{apple_dir}}/generated/App/Sources/Serde/BinaryDeserializer.swift
+    cp "{{apple_dir}}/Serde/BinaryDeserializer.swift" "$stage/App/Sources/Serde/BinaryDeserializer.swift"
+    rsync -rc --delete "$stage/App/" "{{apple_dir}}/generated/App/"
 
-# The Rust core as a Swift package
-[group('native')]
+# Generate the Rust core's Swift package
+[private]
 [macos]
 [working-directory('crates/dirfleet_ffi')]
-apple-package: apple-doctor
-    rm -rf ../../{{apple_dir}}/generated/Shared
-    PATH="{{boltffi_root}}/bin:$PATH" boltffi pack apple --release
-    # lua-src links Lua as `static:-bundle`, which leaves it out of the static
-    # library; the Swift package gets it merged in (the newest build's copy).
-    # Cargo 1.100 builds it in `build/mlua-sys/<hash>`, earlier ones in
-    # `build/mlua-sys-<hash>`.
-    build=../../target/aarch64-apple-darwin/release/build && lua="$(ls -t $build/mlua-sys/*/out/lib/liblua5.4.a $build/mlua-sys-*/out/lib/liblua5.4.a 2>/dev/null | head -1)" && test -n "$lua" && lib=../../{{apple_dir}}/generated/Shared/Shared.xcframework/macos-arm64/libdirfleet_ffi.a && libtool -static -o "$lib.merged" "$lib" "$lua" && mv "$lib.merged" "$lib"
+_apple-ffi-package: apple-doctor apple-tools
+    #!/bin/bash
+    set -euo pipefail
+    # Match Cargo commands that run from the workspace root.
+    if [[ -n "${CARGO_TARGET_DIR:-}" && "$CARGO_TARGET_DIR" != /* ]]; then
+        workspace={{quote(justfile_directory())}}
+        export CARGO_TARGET_DIR="$workspace/$CARGO_TARGET_DIR"
+    fi
+    mkdir -p "../../{{apple_dir}}/generated/Shared"
+    stage=$(mktemp -d "../../{{apple_dir}}/generated/.ffi.XXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+    cargo build --locked --release --target aarch64-apple-darwin -p dirfleet_ffi --lib --message-format=json-render-diagnostics > "$stage/cargo.json"
+    lua_out=$(jq -ers '
+        [ .[] | select(.reason == "build-script-executed" and
+            (.package_id | test("[/#]mlua-sys(@|#|$)"))) | .out_dir ] | unique |
+        if length == 1 then .[0] else error("expected one mlua-sys build output") end
+    ' "$stage/cargo.json")
+    lua="$lua_out/lib/liblua5.4.a"
+    if ! test -s "$lua"; then
+        echo "Vendored Lua archive missing or empty: $lua" >&2
+        exit 1
+    fi
+    printf '[targets.apple]\noutput = "%s/Shared"\n' "$stage" > "$stage/overlay.toml"
+    "{{boltffi_root}}/bin/boltffi" pack apple --release --no-build --cargo-arg=--locked --overlay "$stage/overlay.toml"
+    # lua-src uses static:-bundle, so the Rust static library needs Lua added.
+    lib="$stage/Shared/Shared.xcframework/macos-arm64/libdirfleet_ffi.a"
+    xcrun libtool -static -D -no_warning_for_no_symbols -o "$lib.merged" "$lib" "$lua"
+    mv "$lib.merged" "$lib"
+    rsync -rc --delete "$stage/Shared/" "../../{{apple_dir}}/generated/Shared/"
 
 # Generate everything the native macOS shell's Xcode project needs
 [group('native')]
 [macos]
-apple-generate: apple-typegen apple-package
-    cd {{apple_dir}} && xcodegen
+apple-generate: apple-typegen _apple-ffi-package
+    cd "{{apple_dir}}" && xcodegen generate --use-cache --cache-path generated/xcodegen.cache
 
 # Build the native macOS shell
 [group('native')]
 [macos]
 apple-build: apple-generate
-    cd {{apple_dir}} && {{apple_xcodebuild}} build
+    cd "{{apple_dir}}" && {{apple_xcodebuild}} -scheme DirFleet-macOS build
+
+# Build and copy the SwiftUI app to the repository root
+[group('native')]
+[macos]
+apple-package: apple-build
+    #!/bin/bash
+    set -euo pipefail
+    stage=$(mktemp -d .dirfleet-native-package.XXXXXX)
+    cleanup() {
+        if [[ -e "$stage/previous.app" || -L "$stage/previous.app" ]]; then
+            if [[ -e "{{apple_root_app}}" || -L "{{apple_root_app}}" ]] ||
+                ! mv "$stage/previous.app" "{{apple_root_app}}"; then
+                echo "Previous app is at $stage/previous.app" >&2
+                return
+            fi
+        fi
+        rm -rf "$stage"
+    }
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    ditto "{{apple_app}}" "$stage/{{apple_root_app}}"
+    codesign --verify --strict "$stage/{{apple_root_app}}"
+    if [[ -e "{{apple_root_app}}" || -L "{{apple_root_app}}" ]]; then
+        mv "{{apple_root_app}}" "$stage/previous.app"
+    fi
+    mv "$stage/{{apple_root_app}}" "{{apple_root_app}}"
+    trap 'rm -rf "$stage"' EXIT
 
 # Build and launch the native macOS shell
 [group('native')]
 [macos]
 apple-run: apple-build
-    open {{apple_app}}
+    open "{{apple_app}}"
 
 # Test the native macOS shell against the shared golden view models
 [group('native')]
 [macos]
 apple-test: apple-generate
-    # A small SFTP server for the server tests (skipped without it).
-    cargo build -p dirfleet_remote --example sftp_server
-    cd {{apple_dir}} && TEST_RUNNER_DIRFLEET_SFTP_SERVER="{{justfile_directory()}}/target/debug/examples/sftp_server" {{apple_xcodebuild}} test -only-testing:DirFleetTests
+    #!/bin/bash
+    set -euo pipefail
+    server=$(cargo build --locked -p dirfleet_remote --example sftp_server --message-format=json-render-diagnostics | jq -ers '
+        [ .[] | select(.reason == "compiler-artifact" and
+            .target.name == "sftp_server" and (.target.kind | index("example"))) |
+            .executable | select(. != null) ] | unique |
+        if length == 1 then .[0] else error("expected one SFTP server executable") end
+    ')
+    test -x "$server" || { echo "SFTP server is not executable: $server" >&2; exit 1; }
+    cd "{{apple_dir}}"
+    TEST_RUNNER_DIRFLEET_SFTP_SERVER="$server" {{apple_xcodebuild}} -scheme DirFleet-macOS test -only-testing:DirFleetTests
 
-# Measure the native macOS shell on a folder shaped like a busy Desktop and on 10k and 100k files (Release); PERF lines show the numbers
+# Measure the native macOS shell on fixture folders
 [group('native')]
 [macos]
+[positional-arguments]
 apple-perf out="": apple-generate
+    #!/bin/bash
+    set -euo pipefail
+    out="$1"
+    if [[ -n "$out" && "$out" != /* ]]; then
+        invocation_dir={{quote(invocation_directory())}}
+        out="$invocation_dir/$out"
+    fi
     scripts/desktop_like_fixture.sh
-    cd {{apple_dir}} && TEST_RUNNER_DIRFLEET_PERF=1 TEST_RUNNER_DIRFLEET_PERF_OUT="{{out}}" TEST_RUNNER_DIRFLEET_PERF_ONLY="${DIRFLEET_PERF_ONLY:-}" TEST_RUNNER_DIRFLEET_PERF_SKIP_BACK="${DIRFLEET_PERF_SKIP_BACK:-}" {{apple_xcodebuild_perf}} test -only-testing:DirFleetTests/PerfTests 2>&1 | grep -E "^PERF|error:|Executed"
+    cd "{{apple_dir}}"
+    TEST_RUNNER_DIRFLEET_PERF=1 TEST_RUNNER_DIRFLEET_PERF_OUT="$out" TEST_RUNNER_DIRFLEET_PERF_ONLY="${DIRFLEET_PERF_ONLY:-}" TEST_RUNNER_DIRFLEET_PERF_SKIP_BACK="${DIRFLEET_PERF_SKIP_BACK:-}" {{apple_xcodebuild}} -scheme DirFleet-perf test -only-testing:DirFleetTests/PerfTests 2>&1 | awk '/^PERF|error:|Executed|\*\* TEST/ { print; fflush() }'
 
 # Drive the native macOS shell's UI on fixture folders (needs UI automation permission)
 [group('native')]
 [macos]
 apple-uitest: apple-generate
-    cd {{apple_dir}} && {{apple_xcodebuild}} test -only-testing:DirFleetUITests
+    cd "{{apple_dir}}" && {{apple_xcodebuild}} -scheme DirFleet-macOS test -only-testing:DirFleetUITests
 
 # Check the parity ledger against the code and show how far the Mac and Windows apps have come
 [group('native')]
@@ -244,7 +317,7 @@ apple-open: apple-generate
 [group('native')]
 [macos]
 apple-clean:
-    rm -rf {{apple_dir}}/generated {{apple_dir}}/build {{apple_dir}}/DirFleetNative.xcodeproj
+    rm -rf "{{apple_dir}}/generated" "{{apple_dir}}/build" "{{apple_dir}}/DirFleetNative.xcodeproj" "{{apple_root_app}}"
 
 # Lint the native Windows shell (WinUI 3, `windows/`)
 [group('native')]

@@ -14,6 +14,23 @@ Installers are on the [Releases](https://github.com/Leinnan/lwa_fm/releases) pag
 - **macOS** (`.pkg`, Apple Silicon): the builds aren't notarized. After the first blocked attempt, choose "Open Anyway" in System Settings → Privacy & Security. Folder and Full Disk Access may have to be granted again after an update.
 - **Linux** (`.AppImage`, x86_64): run `chmod +x` on the file first. It needs GTK 3 installed on the system.
 
+## Build the native macOS app
+
+The SwiftUI app runs on Apple Silicon with macOS 14 or later. Install Xcode,
+select it as the active developer directory, install Rust via rustup, and run
+`brew install just xcodegen jq` and `rustup target add aarch64-apple-darwin`.
+
+- `just apple-doctor` checks prerequisites. The build installs its pinned BoltFFI
+  CLI locally on first use. Run `just apple-tools` to install it ahead of time.
+- `just apple-package` builds and copies the app to `DirFleetNative.app` in the
+  repository root. Open it with `open DirFleetNative.app`.
+- `just apple-build` builds into `apple/build/Build/Products/Release/DirFleet.app`.
+  `just apple-run` builds and opens that copy.
+- `just apple-test` runs the native tests, including the local SFTP tests.
+  `just apple-uitest` runs the UI tests with macOS UI automation permission.
+- `just apple-clean` removes the generated project, build products, and
+  `DirFleetNative.app`.
+
 ## Configuration
 
 There is no config file to edit by hand. Change settings in the app's Settings dialog, which has these pages: General, Appearance, Files & folders, Previews, Keyboard and Plugins. Each page except Keyboard and Plugins has a "Restore defaults" button.
