@@ -250,12 +250,7 @@ final class FolderController: NSObject, TabRowsObserver, NSTextFieldDelegate {
     /// Whether an Edit menu command applies now.
     func validate(_ action: Selector?) -> Bool {
         guard let tab else { return false }
-        switch action {
-        case #selector(NSText.copy(_:)): return tab.selectedCount > 0
-        case #selector(NSText.cut(_:)), #selector(NSText.delete(_:)): return tab.selectedCount > 0 && !tab.inTrash
-        case #selector(NSText.paste(_:)): return !tab.inTrash && !tab.path.isEmpty
-        default: return true
-        }
+        return EditCommand(action: action)?.applies(to: tab) ?? true
     }
 
     // MARK: Drag and drop

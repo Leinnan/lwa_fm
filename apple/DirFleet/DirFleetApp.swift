@@ -237,6 +237,21 @@ private struct SelectionCommands: Commands {
             Button(core.view.redo.map { "Redo \($0.capitalizedFirst)" } ?? "Redo") { core.undo(redo: true) }
                 .keyboardShortcut(core.shortcut(.redo))
         }
+        // Cut, Copy and Paste are the focused folder's whenever no view
+        // takes them: the system's own items work only while a view that
+        // knows them has the keys, so after a click in the sidebar Paste
+        // did nothing (`Core.edit`).
+        CommandGroup(replacing: .pasteboard) {
+            Button("Cut") { core.edit(.cut, tab: tab) }
+                .keyboardShortcut(core.shortcut(.cut) ?? KeyboardShortcut("x"))
+            Button("Copy") { core.edit(.copy, tab: tab) }
+                .keyboardShortcut(core.shortcut(.copy) ?? KeyboardShortcut("c"))
+            Button("Paste") { core.edit(.paste, tab: tab) }
+                .keyboardShortcut(core.shortcut(.paste) ?? KeyboardShortcut("v"))
+            Button("Delete") { core.edit(.delete, tab: tab) }
+            Button("Select All") { core.edit(.selectAll, tab: tab) }
+                .keyboardShortcut(core.shortcut(.selectAll) ?? KeyboardShortcut("a"))
+        }
         CommandGroup(after: .pasteboard) {
             Button("Copy as Pathname") {
                 if let tab { core.update(.copyPaths(tab: tab)) }

@@ -1674,8 +1674,9 @@ status = "done"
 windows = "done"
 events = ["CopySelection", "CutSelection", "Paste"]
 core_test = ["cut_items_are_dimmed_and_pasting_moves_them"]
-swift_test = ["testCopyCutPasteAndCopyAsPathnameGoThroughTheClipboard"]
-notes = "Core, effects (the egui clipboard code, moved) and Edit ▸ Copy/Cut/Paste on rows. The Swift test writes the clipboard and puts back what was there"
+egui_test = ["clipboard_keys_run_their_shortcuts", "clipboard_keys_edit_a_focused_text_field"]
+swift_test = ["testCopyCutPasteAndCopyAsPathnameGoThroughTheClipboard", "testPasteGoesToTheFolderShownWhenNoViewHasTheKeys", "testTheViewWithTheKeysTakesTheEditCommandsWhenItCan", "testATextBeingEditedTakesPaste"]
+notes = "Core, effects (the egui clipboard code, moved) and Edit ▸ Copy/Cut/Paste on rows. The Swift test writes the clipboard and puts back what was there. The keys (2026-11-26): on the Mac the Edit menu's items are the app's own (`Core.edit`), the focused folder's when no view takes them, since the system's worked only while the list or grid had the keys; in egui the keys reach the keymap as key presses (`clipboard_shortcuts` off), since the window layer's Cmd+V came only with text on the clipboard and copied files put none there"
 
 [[feature]]
 id = "clipboard.paste_into"

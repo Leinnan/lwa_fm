@@ -367,6 +367,112 @@ final class FileViewTests: XCTestCase {
         XCTAssertEqual(selectedRows(core, tab), [1], "the first name starting with f")
         XCTAssertEqual(table.selectedRowIndexes, IndexSet(integer: 1))
     }
+
+    // MARK: The Edit menu's commands
+
+    /// The clipboard as it was, put back when a test ends: these tests
+    /// write the user's clipboard.
+    private func keepingTheClipboard() -> () -> Void {
+        let board = NSPasteboard.general
+        let saved: [NSPasteboardItem] = (board.pasteboardItems ?? []).map { item in
+            let copy = NSPasteboardItem()
+            for type in item.types {
+                if let data = item.data(forType: type) { copy.setData(data, forType: type) }
+            }
+            return copy
+        }
+        return {
+            board.clearContents()
+            if !saved.isEmpty { board.writeObjects(saved) }
+        }
+    }
+
+    /// A file outside the folder shown, copied as Finder copies one.
+    private func copyAFile(named name: String) throws {
+        let elsewhere = dir.appendingPathComponent("elsewhere")
+        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        let file = elsewhere.appendingPathComponent(name)
+        try Data("copied".utf8).write(to: file)
+        let board = NSPasteboard.general
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([file as NSURL]))
+    }
+
+    /// Paste used to work only while the list or the grid had the keys:
+    /// after a click anywhere else in the window (the sidebar, to go to a
+    /// folder) the menu's Paste and its shortcut did nothing.
+    func testPasteGoesToTheFolderShownWhenNoViewHasTheKeys() async throws {
+        let restore = keepingTheClipboard()
+        defer { restore() }
+        let (core, tab) = try await open(2, display: .list)
+        let window = try XCTUnwrap(window)
+        // Nothing has the keys: the window itself is first in line.
+        XCTAssertTrue(window.makeFirstResponder(nil))
+        XCTAssertNil(Core.taker(of: EditCommand.paste.action, in: window))
+
+        try copyAFile(named: "pasted.txt")
+        core.edit(.paste, tab: tab, in: window)
+        let pasted = folder.appendingPathComponent("pasted.txt")
+        try await waitFor("the file pasted into the folder shown") {
+            FileManager.default.fileExists(atPath: pasted.path)
+        }
+
+        // Select All and Copy are the folder's too, then.
+        core.edit(.selectAll, tab: tab, in: window)
+        try await waitFor("everything selected") { core.tab(tab)?.selectedCount == core.tab(tab)?.totalRows }
+        core.edit(.copy, tab: tab, in: window)
+        try await waitFor("the folder's items on the clipboard") {
+            (NSPasteboard.general.readObjects(forClasses: [NSURL.self]) as? [URL])?.count == Int(core.tab(tab)?.totalRows ?? 0)
+        }
+    }
+
+    /// With the keys, the list takes the commands itself, as before; and a
+    /// list of SwiftUI's (the sidebar is one) takes none of them, so they
+    /// reach the folder.
+    func testTheViewWithTheKeysTakesTheEditCommandsWhenItCan() async throws {
+        let (core, tab) = try await open(2, display: .list)
+        let window = try XCTUnwrap(window)
+        let table = try table()
+        XCTAssertTrue(window.makeFirstResponder(table))
+        XCTAssertTrue(Core.taker(of: EditCommand.paste.action, in: window) === table)
+        // Nothing is selected: the list says Copy can't run, and it is
+        // the folder's to refuse.
+        XCTAssertEqual(core.tab(tab)?.selectedCount, 0)
+        XCTAssertNil(Core.taker(of: EditCommand.copy.action, in: window))
+
+        let side = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 400),
+                            styleMask: [.titled], backing: .buffered, defer: false)
+        side.contentView = NSHostingView(rootView: List(["Home", "Desktop"], id: \.self) { Text($0) }.listStyle(.sidebar))
+        side.setFrameOrigin(NSPoint(x: -20000, y: -20000))
+        side.orderFrontRegardless()
+        defer { side.orderOut(nil) }
+        try await Task.sleep(for: .milliseconds(200))
+        side.displayIfNeeded()
+        let list = try XCTUnwrap(side.contentView.flatMap { FolderViewTests.find(NSTableView.self, in: $0) })
+        XCTAssertTrue(side.makeFirstResponder(list))
+        for command in [EditCommand.cut, .copy, .paste] {
+            XCTAssertNil(Core.taker(of: command.action, in: side), "\(command)")
+        }
+    }
+
+    /// A text being edited keeps Cut, Copy and Paste for itself.
+    func testATextBeingEditedTakesPaste() async throws {
+        let restore = keepingTheClipboard()
+        defer { restore() }
+        let (core, tab) = try await open(2, display: .list)
+        let window = try XCTUnwrap(window)
+        let field = NSTextField(frame: NSRect(x: 10, y: 10, width: 200, height: 24))
+        window.contentView?.addSubview(field)
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let board = NSPasteboard.general
+        board.clearContents()
+        board.setString("typed elsewhere", forType: .string)
+
+        core.edit(.paste, tab: tab, in: window)
+        XCTAssertEqual(field.currentEditor()?.string, "typed elsewhere")
+        XCTAssertEqual(core.tab(tab)?.totalRows, 3, "nothing was pasted into the folder")
+    }
+
 }
 
 /// The loader behind the rows' thumbnails.

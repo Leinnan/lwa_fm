@@ -848,6 +848,82 @@ private struct WeakWindow {
     weak var window: NSWindow?
 }
 
+/// The Edit menu's commands for the pasteboard and the selection.
+enum EditCommand: CaseIterable {
+    case cut, copy, paste, delete, selectAll
+
+    /// The action AppKit's own views know the command by.
+    var action: Selector {
+        switch self {
+        case .cut: #selector(NSText.cut(_:))
+        case .copy: #selector(NSText.copy(_:))
+        case .paste: #selector(NSText.paste(_:))
+        case .delete: #selector(NSText.delete(_:))
+        case .selectAll: #selector(NSResponder.selectAll(_:))
+        }
+    }
+
+    init?(action: Selector?) {
+        guard let command = Self.allCases.first(where: { $0.action == action }) else { return nil }
+        self = command
+    }
+
+    /// Whether the command has something to act on in `tab` now.
+    func applies(to tab: TabViewModel) -> Bool {
+        switch self {
+        case .copy: tab.selectedCount > 0
+        case .cut, .delete: tab.selectedCount > 0 && !tab.inTrash
+        case .paste: !tab.inTrash && !tab.path.isEmpty
+        case .selectAll: true
+        }
+    }
+}
+
+extension Core {
+    /// Carries out an Edit menu command in `window`. Whatever has the keys
+    /// there takes it when it can: a text being edited, a file view. When
+    /// nothing does (the sidebar has the keys after a folder was chosen
+    /// there, say), it is the focused tab's, `tab`: so Paste pastes into
+    /// the folder shown, wherever the last click was.
+    func edit(_ command: EditCommand, tab: UInt32?, in window: NSWindow? = NSApp.keyWindow) {
+        if let taker = Self.taker(of: command.action, in: window) {
+            _ = taker.perform(command.action, with: nil)
+            return
+        }
+        guard let shown = self.tab(tab), command.applies(to: shown) else { return }
+        switch command {
+        case .cut: update(.cutSelection(tab: shown.id))
+        case .copy: update(.copySelection(tab: shown.id))
+        case .paste: update(.paste(tab: shown.id))
+        case .delete: trashSelection(tab: shown.id)
+        case .selectAll:
+            update(.selectAll(tab: shown.id))
+            refreshNow()
+        }
+    }
+
+    /// What would carry out `action` in `window`, as a menu finds it: the
+    /// first of the view with the keys and the views around it that knows the
+    /// action. `nil` when none does, or when that one says it can't now.
+    static func taker(of action: Selector, in window: NSWindow?) -> NSResponder? {
+        var responder: NSResponder? = window?.firstResponder
+        while let candidate = responder {
+            if candidate.responds(to: action) {
+                let item = NSMenuItem(title: "", action: action, keyEquivalent: "")
+                if let validating = candidate as? NSUserInterfaceValidations {
+                    return validating.validateUserInterfaceItem(item) ? candidate : nil
+                }
+                if let validating = candidate as? NSMenuItemValidation {
+                    return validating.validateMenuItem(item) ? candidate : nil
+                }
+                return candidate
+            }
+            responder = candidate.nextResponder
+        }
+        return nil
+    }
+}
+
 extension Core {
     /// Runs a command from the palette, as its menu item would. The core
     /// knows what each command does (`runCommand`); only what needs this
