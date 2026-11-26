@@ -20,6 +20,11 @@ use crate::{DisplayType, GroupBy, Sort};
 pub struct ListDir {
     pub path: String,
     pub view: ListView,
+    /// Read the folder from the disk. Without it, a listing kept from an
+    /// earlier read may answer: for a folder just gone to, which is read
+    /// again once its watcher runs, and for a change its watcher reported,
+    /// which is already in the kept listing.
+    pub fresh: bool,
 }
 
 /// How a tab's listing is shown: its order, whether hidden items are, and

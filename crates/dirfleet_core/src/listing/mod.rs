@@ -737,6 +737,29 @@ impl Listing {
         builder.finish()
     }
 
+    /// Whether `other` holds the same entries in the same order: a folder
+    /// read again that has not changed. How long ago each entry was modified
+    /// is left out, since that is counted from when the folder was read.
+    #[must_use]
+    pub fn same_entries(&self, other: &Self) -> bool {
+        let same_meta = |a: &DirEntryMetaData, b: &DirEntryMetaData| {
+            DirEntryMetaData {
+                since_modified: b.since_modified,
+                ..*a
+            } == *b
+        };
+        self.len() == other.len()
+            && self.names == other.names
+            && self.name_ofs == other.name_ofs
+            && self.dirs == other.dirs
+            && (0..self.len()).all(|index| self.dir_index(index) == other.dir_index(index))
+            && self
+                .meta
+                .iter()
+                .zip(&other.meta)
+                .all(|(a, b)| same_meta(a, b))
+    }
+
     #[must_use]
     pub fn position(&self, name: &str) -> Option<usize> {
         (0..self.len()).find(|&index| self.name(index) == name)
@@ -895,6 +918,28 @@ mod tests {
             assert!(entry.is_file());
             assert!(Arc::ptr_eq(entry.dir, &listing.dirs()[0]));
         }
+    }
+
+    #[test]
+    fn a_folder_read_again_unchanged_has_the_same_entries() {
+        let listing = listing_of(&["one.txt", "two.dat"]);
+        let mut entries: Vec<DirEntry> = ["one.txt", "two.dat"]
+            .iter()
+            .map(|name| DirEntry::test_new(&format!("/a/{name}")))
+            .collect();
+        // Read a while later: only the age differs.
+        entries[0].meta.since_modified = ElapsedTime::from_seconds(90);
+        assert!(listing.same_entries(&Listing::from_entries(&entries)));
+
+        entries[0].meta.size += 1;
+        assert!(!listing.same_entries(&Listing::from_entries(&entries)));
+        assert!(!listing.same_entries(&listing_of(&["two.dat", "one.txt"])));
+        assert!(!listing.same_entries(&listing_of(&["one.txt"])));
+        let elsewhere = Listing::from_entries(&[
+            DirEntry::test_new("/b/one.txt"),
+            DirEntry::test_new("/b/two.dat"),
+        ]);
+        assert!(!listing.same_entries(&elsewhere));
     }
 
     #[test]

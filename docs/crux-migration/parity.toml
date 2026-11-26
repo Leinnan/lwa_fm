@@ -128,6 +128,7 @@ area = 1
 summary = "Folders reopen instantly from the listing cache (sled)"
 egui_ref = "src/app/database.rs:86"
 status = "open"
+notes = "Part of it, for every shell: `dirfleet_effects::listing_cache` keeps listings in memory for the run, so a folder gone back to shows at once and a watched change is patched in (`a_folder_gone_back_to_shows_from_what_was_kept_and_changes_are_patched_in`). Still open: keeping them between launches, as egui's sled cache does, and a Swift test"
 
 [[feature]]
 id = "listing.collation"

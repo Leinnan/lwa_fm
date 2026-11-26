@@ -13,6 +13,7 @@ use dirfleet_core::search::filter::CompiledQuery;
 use rayon::iter::ParallelIterator;
 use rayon::slice::ParallelSlice;
 
+use crate::listing_cache::Listings;
 use crate::listing_io::read_listing;
 use crate::open_history::OpenHistory;
 use crate::sort::{AccessTimes, OpeningHistory, sort_order};
@@ -35,7 +36,12 @@ pub struct ListHandler {
 }
 
 impl ListHandler {
-    pub fn new<R>(sink: Weak<R>, history: Arc<OpenHistory>, vfs: Arc<Vfs>) -> Self
+    pub fn new<R>(
+        sink: Weak<R>,
+        history: Arc<OpenHistory>,
+        vfs: Arc<Vfs>,
+        listings: Arc<Listings>,
+    ) -> Self
     where
         R: ResolveSink<ListDir>
             + ResolveSink<OrderListing>
@@ -74,8 +80,10 @@ impl ListHandler {
                     let delivered = match job {
                         Job::List(mut request) => {
                             let operation = &request.operation;
-                            let output = list_dir_with(
-                                Path::new(&operation.path),
+                            let path = Path::new(&operation.path);
+                            let output = listed(
+                                path,
+                                listings.read(path, operation.fresh),
                                 operation.view.clone(),
                                 &history,
                             );
@@ -150,7 +158,18 @@ pub fn list_dir(path: &Path, view: ListView) -> ListDirOutput {
 /// The entries of `path` shown with `view`, in display order, with when
 /// each was opened from `history`.
 pub fn list_dir_with(path: &Path, view: ListView, history: &OpenHistory) -> ListDirOutput {
-    let Some(listing) = read_listing(path) else {
+    listed(path, read_listing(path).map(Arc::new), view, history)
+}
+
+/// `listing`, the entries read from `path`, shown with `view`; or why the
+/// folder couldn't be read when there is none.
+fn listed(
+    path: &Path,
+    listing: Option<Arc<Listing>>,
+    view: ListView,
+    history: &OpenHistory,
+) -> ListDirOutput {
+    let Some(listing) = listing else {
         let error = std::fs::read_dir(path).err();
         let reason = error
             .as_ref()
@@ -165,7 +184,7 @@ pub fn list_dir_with(path: &Path, view: ListView, history: &OpenHistory) -> List
     let order = display_order_with(&listing, &view, history);
     ListDirOutput::Listed {
         opened: Arc::new(history.keys_if_any(&listing)),
-        listing: Arc::new(listing),
+        listing,
         order,
         view,
     }

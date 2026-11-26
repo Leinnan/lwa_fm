@@ -3,6 +3,7 @@
 use std::fs::FileType;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dirfleet_core::listing::{
@@ -144,6 +145,26 @@ fn entry_dir(path: &Path) -> Arc<str> {
 /// persisted with the cache entry.
 #[must_use]
 pub fn read_listing(dir: &Path) -> Option<Listing> {
+    let listing = read_entries(dir)?;
+    let _ = listing.sort_keys();
+    Some(listing)
+}
+
+static FOLDERS_READ: AtomicU64 = AtomicU64::new(0);
+
+/// How many folders this process has read from the disk, for measurements
+/// and tests of what a cache saves.
+#[must_use]
+pub fn folders_read() -> u64 {
+    FOLDERS_READ.load(Ordering::Relaxed)
+}
+
+/// Reads one directory like [`read_listing`], without building its
+/// collation keys: for a read that may turn out to equal a listing already
+/// held, whose keys are then used.
+#[must_use]
+pub fn read_entries(dir: &Path) -> Option<Listing> {
+    FOLDERS_READ.fetch_add(1, Ordering::Relaxed);
     let dir_name: Arc<str> = Arc::from(dir.to_full_path_string());
     let mut builder = ListingBuilder::for_dir(&dir_name, 256, false);
     let mut read = enumerate(dir, &mut |entry| {
@@ -157,9 +178,7 @@ pub fn read_listing(dir: &Path) -> Option<Listing> {
         });
     }
     read.ok()?;
-    let listing = builder.finish();
-    let _ = listing.sort_keys();
-    Some(listing)
+    Some(builder.finish())
 }
 
 /// Sets the collator to the device's language. Shells call this once at start.

@@ -543,6 +543,8 @@ impl DirFleet {
     pub(super) fn load(tab: &mut Tab, number: u32) -> Command<Effect, Event> {
         let stop = tab.stop_walk();
         let generation = tab.generation;
+        // Only the read it was set for may be answered from a kept listing.
+        let fresh = !std::mem::take(&mut tab.cached_read);
         if tab.trash {
             return stop.and(Self::list_trash(number, tab.list_view(), generation));
         }
@@ -560,7 +562,7 @@ impl DirFleet {
         if key.is_flat() {
             let path = key.roots.into_iter().next().unwrap_or_default();
             tab.reading = true;
-            return stop.and(Self::list(number, path, tab.list_view(), generation));
+            return stop.and(Self::list(number, path, tab.list_view(), generation, fresh));
         }
         let walk = Command::stream_from_shell(SearchWalk {
             id: generation,

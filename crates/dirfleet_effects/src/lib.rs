@@ -19,10 +19,12 @@ pub mod duplicates;
 pub mod extracting;
 mod file_jobs;
 pub mod fileops;
+pub mod fs_changes;
 pub mod fs_enum;
 pub mod fs_ops;
 pub mod hashing;
 mod list;
+pub mod listing_cache;
 pub mod listing_io;
 mod local_time;
 pub mod media;
@@ -197,9 +199,16 @@ impl Handlers {
         } else {
             Arc::new(credentials::Memory::default())
         };
+        // What folders hold, shared by the reads and the watchers.
+        let listings = Arc::new(listing_cache::Listings::default());
         Self {
-            list: list::ListHandler::new(sink.clone(), Arc::clone(&history), Arc::clone(&vfs)),
-            watch: watch::WatchHandler::new(sink.clone()),
+            list: list::ListHandler::new(
+                sink.clone(),
+                Arc::clone(&history),
+                Arc::clone(&vfs),
+                Arc::clone(&listings),
+            ),
+            watch: watch::WatchHandler::new(sink.clone(), listings),
             walk: searching::WalkHandler::new(sink.clone(), Arc::clone(&history)),
             duplicates: duplicates::DuplicateHandler::new(sink.clone(), Arc::clone(&history)),
             still_there: on_thread(sink, duplicates::still_there),

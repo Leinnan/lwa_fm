@@ -91,3 +91,58 @@ global rayon pool, which the app does not use for walks.
   re-reads (every write). They now map to row edits, untracked renames pair by
   adjacency, and each path's metadata is read once on the watcher thread
   instead of up to three times on the UI thread.
+
+## Kept listings (the core's reads)
+
+The core's listing pipeline, which the Mac and Windows apps and most egui tabs
+use, read a folder from the disk on every visit and after every change the
+watcher saw. `dirfleet_effects::listing_cache` now keeps listings in memory
+for the run (128 MB at most, least recently used out first):
+
+- **A folder gone to** shows from what was kept while the folder's
+  modification time is the same. Its watcher then starts and the folder is read
+  once from the disk, which corrects what that time cannot show (a file written
+  to in place). A folder read again and found unchanged gives back the listing
+  already shown, and the core then leaves the rows and the selection alone.
+- **A change the watcher saw** is patched into the kept listing on the
+  watcher's thread (each changed entry's state read once), and the read that
+  follows is answered from it. A rename the system does not report in halves,
+  more than 128 changes in a burst, lost events and anything outside the folder
+  forget the listing instead, and the folder is read as before.
+- **Refresh** always reads the disk.
+
+Measured with `browsing_a_100k_folder` in `crates/dirfleet_ffi/tests/latency.rs`
+(`cargo test --release -p dirfleet_ffi --test latency browsing -- --ignored --nocapture`),
+macOS, APFS, a flat folder of 100,000 files, five runs of each, alternating,
+on a machine that was not idle: a run's single outlier (up to 2 s) is left
+out. "Before" is the same build with `DIRFLEET_LISTING_CACHE=none`, which
+keeps nothing.
+
+| Measurement | Before | Now |
+|---|---|---|
+| Open the folder, first visit: rows after / folders read | 234–308 ms / 2 | 223–254 ms / 2 |
+| Leave and come back: rows after / folders read | 228–255 ms / 2 | **3–9 ms** / **1** |
+| A file appears: rows after / folders read | 387–399 ms / 1 | **159–178 ms** ¹ / **0** |
+| A file goes: rows after / folders read | 388–403 ms / 1 | **166–177 ms** ¹ / **0** |
+| Type five letters, each waited for | 20–25 ms | 19–26 ms |
+| Search a tree of 100,000 files (200 folders) | 102–135 ms | 100–116 ms |
+| A listing comes back unchanged, 100k rows selected ² | 10.1 ms | **31 µs** |
+
+¹ 150 ms of it is the watcher waiting for the burst to settle.
+² `an_unchanged_listing_with_everything_selected`: the core's work on the
+thread that delivers the listing, with the core locked.
+
+### Decisions taken from these measurements
+
+- **No memo of the sorted order, and no narrowing of a search as it is
+  typed.** A keystroke costs about 4 ms at 100,000 entries, sort and filter
+  together, off the UI thread.
+- **Partial results of a deep search stay as they are.** The whole search of
+  100,000 files takes about 110 ms.
+- **In memory only, behind `ListingCache`.** A store that outlives the run (the
+  egui app's sled cache, or another) is a second implementation of that trait,
+  to be measured against this one with the same test.
+- **`can_extract` is found once per selection.** It built a path for every
+  selected row on every view: `view()` with 100,000 rows selected had gone from
+  the 75 µs recorded in `crux-migration/perf.md` to 13–15 ms. It is about
+  140 µs again (`view_and_events_with_everything_selected`).

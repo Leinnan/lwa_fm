@@ -2121,6 +2121,11 @@ struct Tab {
     /// The watcher started, or a change came, while the folder was being
     /// read: read it once more when that listing has come.
     refresh_when_listed: bool,
+    /// The next read of the folder may be answered by a listing kept from
+    /// an earlier one: set for a folder just gone to (read again once its
+    /// watcher runs) and for a change its watcher reported (already in the
+    /// kept listing). Any other read is from the disk.
+    cached_read: bool,
 }
 
 impl Tab {
@@ -2563,6 +2568,9 @@ impl DirFleet {
         tab.reset_for(generation);
         tab.path = Some(path.clone());
         tab.trash = false;
+        // Shown at once from an earlier visit; the watch started below
+        // reads the folder again when it is ready.
+        tab.cached_read = true;
 
         let stop_old = tab.stop_watching().and(tab.leave_results());
         let number = id.number();
@@ -2595,11 +2603,19 @@ impl DirFleet {
             ))
     }
 
-    fn list(tab: u32, path: String, view: ListView, generation: u64) -> Command<Effect, Event> {
-        Command::request_from_shell(ListDir { path, view }).then_send(move |output| Event::Listed {
-            tab,
-            generation,
-            output,
+    fn list(
+        tab: u32,
+        path: String,
+        view: ListView,
+        generation: u64,
+        fresh: bool,
+    ) -> Command<Effect, Event> {
+        Command::request_from_shell(ListDir { path, view, fresh }).then_send(move |output| {
+            Event::Listed {
+                tab,
+                generation,
+                output,
+            }
         })
     }
 
@@ -2890,11 +2906,20 @@ impl DirFleet {
                 view,
                 opened,
             } => {
-                let kept = state.keep_selection();
-                state.listing = listing;
                 state.opened = opened;
-                state.set_order(order, now);
-                state.restore_selection(&kept);
+                // The folder was read again and nothing changed (the read
+                // that follows a watcher starting, mostly): the rows, their
+                // groups and the selection stay as they are.
+                let unchanged = Arc::ptr_eq(&state.listing, &listing)
+                    && state.groups.is_empty()
+                    && state.view.group == GroupBy::None
+                    && state.order == order;
+                if !unchanged {
+                    let kept = state.keep_selection();
+                    state.listing = listing;
+                    state.set_order(order, now);
+                    state.restore_selection(&kept);
+                }
                 // Back or Forward: where you were.
                 if let Some(place) = state.returning_to.take() {
                     state.return_to(&place);
@@ -2967,6 +2992,9 @@ impl DirFleet {
                     state.refresh_when_listed = true;
                     Command::done()
                 } else {
+                    // The watcher put the change into the kept listing
+                    // before telling of it.
+                    state.cached_read = true;
                     Command::event(Event::Refresh { tab })
                 };
                 refresh.and(Self::emit_plugin_event(
@@ -2979,13 +3007,25 @@ impl DirFleet {
             // As egui: the listing stays, only without live updates.
             WatchEvent::Failed(_) => {
                 state.watch = None;
+                // No watcher will read the folder again: what shows may
+                // be a kept listing, so it is read now.
+                let read = if state.reading {
+                    state.refresh_when_listed = true;
+                    Command::done()
+                } else {
+                    Command::event(Event::Refresh { tab })
+                };
                 if model
                     .toasts
                     .is_shown(ToastKind::Warning, LIVE_UPDATES_UNAVAILABLE)
                 {
-                    return Command::done();
+                    return read;
                 }
-                Self::toast(model, ToastKind::Warning, LIVE_UPDATES_UNAVAILABLE)
+                read.and(Self::toast(
+                    model,
+                    ToastKind::Warning,
+                    LIVE_UPDATES_UNAVAILABLE,
+                ))
             }
         }
     }

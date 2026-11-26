@@ -317,6 +317,201 @@ fn a_change_in_the_folder_lists_it_again() {
     assert_eq!(listed.events().next(), Some(Event::Refresh { tab }));
 }
 
+/// The `ListDir` among `cmd`'s effects.
+fn list_request(cmd: &mut Command<Effect, Event>) -> Request<ListDir> {
+    cmd.effects()
+        .find_map(|effect| match effect {
+            Effect::ListDir(request) => Some(request),
+            _ => None,
+        })
+        .expect("the folder is listed")
+}
+
+#[test]
+fn only_a_folder_gone_to_and_a_watched_change_may_be_answered_from_a_kept_listing() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    let mut cmd = app.update(
+        Event::Navigate {
+            tab,
+            path: "/a".into(),
+        },
+        &mut model,
+    );
+    let mut list = list_request(&mut cmd);
+    assert!(
+        !list.operation.fresh,
+        "a folder gone to shows what was kept"
+    );
+    let view = list.operation.view.clone();
+    list.resolve(listing(&[entry("one", false)], view))
+        .expect("listing resolves");
+    let event = cmd.events().next().expect("the listing comes back");
+    let _ = app.update(event, &mut model);
+    let generation = model.generation;
+
+    // The watcher's start, and the user's Refresh, read the disk.
+    let mut ready = app.update(
+        Event::Watched {
+            tab,
+            generation,
+            event: WatchEvent::Ready,
+        },
+        &mut model,
+    );
+    let refresh = ready.events().next().expect("read again");
+    let mut cmd = app.update(refresh, &mut model);
+    let mut list = list_request(&mut cmd);
+    assert!(list.operation.fresh, "the read after the watcher started");
+    let view = list.operation.view.clone();
+    list.resolve(listing(&[entry("one", false)], view))
+        .expect("listing resolves");
+    let event = cmd.events().next().expect("the listing comes back");
+    let _ = app.update(event, &mut model);
+    let mut cmd = app.update(Event::Refresh { tab }, &mut model);
+    let mut list = list_request(&mut cmd);
+    assert!(list.operation.fresh, "Refresh");
+    let view = list.operation.view.clone();
+    list.resolve(listing(&[entry("one", false)], view))
+        .expect("listing resolves");
+    let event = cmd.events().next().expect("the listing comes back");
+    let _ = app.update(event, &mut model);
+
+    // A change the watcher reported is already in the kept listing.
+    let mut changed = app.update(
+        Event::Watched {
+            tab,
+            generation,
+            event: WatchEvent::Changed,
+        },
+        &mut model,
+    );
+    let refresh = changed.events().next().expect("listed again");
+    let mut cmd = app.update(refresh, &mut model);
+    let mut list = list_request(&mut cmd);
+    assert!(!list.operation.fresh, "a watched change");
+    let view = list.operation.view.clone();
+    list.resolve(listing(&[entry("one", false)], view))
+        .expect("listing resolves");
+    let event = cmd.events().next().expect("the listing comes back");
+    let _ = app.update(event, &mut model);
+    // ... and only that one read: the next is from the disk again.
+    let mut cmd = app.update(Event::Refresh { tab }, &mut model);
+    assert!(list_request(&mut cmd).operation.fresh);
+}
+
+#[test]
+fn a_folder_that_cannot_be_watched_is_read_once_more() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    open(&app, &mut model, tab, "/a", &[entry("x", false)]);
+    let generation = model.generation;
+    let mut cmd = app.update(
+        Event::Watched {
+            tab,
+            generation,
+            event: WatchEvent::Failed("too many open files".into()),
+        },
+        &mut model,
+    );
+    // No watcher will: what shows may have been kept from an earlier visit.
+    assert_eq!(cmd.events().next(), Some(Event::Refresh { tab }));
+    let mut cmd = app.update(Event::Refresh { tab }, &mut model);
+    assert!(list_request(&mut cmd).operation.fresh);
+}
+
+#[test]
+fn a_listing_that_comes_back_the_same_changes_nothing() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    let entries = [
+        entry("one", false),
+        entry("two", false),
+        entry("three", false),
+    ];
+    let mut cmd = app.update(
+        Event::Navigate {
+            tab,
+            path: "/a".into(),
+        },
+        &mut model,
+    );
+    let mut list = list_request(&mut cmd);
+    let view = list.operation.view.clone();
+    let first = listing(&entries, view);
+    let ListDirOutput::Listed { listing: kept, .. } = &first else {
+        unreachable!()
+    };
+    let kept = Arc::clone(kept);
+    list.resolve(first).expect("listing resolves");
+    let event = cmd.events().next().expect("the listing comes back");
+    let _ = app.update(event, &mut model);
+    let _ = app.update(
+        Event::Click {
+            tab,
+            row: 0,
+            command: false,
+            shift: false,
+        },
+        &mut model,
+    );
+    let before = shown(&app, &model);
+
+    // Read again, and the same listing answers: what a kept listing does
+    // for a folder that has not changed.
+    let again = |model: &mut Model, order: Vec<u32>| {
+        let mut cmd = app.update(Event::Refresh { tab }, model);
+        let mut list = list_request(&mut cmd);
+        let view = list.operation.view.clone();
+        list.resolve(ListDirOutput::Listed {
+            listing: Arc::clone(&kept),
+            order,
+            view,
+            opened: Arc::default(),
+        })
+        .expect("listing resolves");
+        let event = cmd.events().next().expect("the listing comes back");
+        let _ = app.update(event, model);
+    };
+    again(&mut model, vec![0, 1, 2]);
+    assert_eq!(shown(&app, &model), before);
+    // The selection grows from where it was, as if nothing had been read.
+    let _ = app.update(
+        Event::Click {
+            tab,
+            row: 2,
+            command: false,
+            shift: true,
+        },
+        &mut model,
+    );
+    assert_eq!(shown(&app, &model).selected_count, 3);
+
+    // The same listing in another order (its open history changed, say)
+    // is shown in that order, the selection following its entries.
+    let _ = app.update(
+        Event::Click {
+            tab,
+            row: 0,
+            command: false,
+            shift: false,
+        },
+        &mut model,
+    );
+    again(&mut model, vec![2, 1, 0]);
+    let after = shown(&app, &model);
+    let names: Vec<&str> = after.rows.iter().map(|row| row.name.as_str()).collect();
+    assert_eq!(names, ["three", "two", "one"]);
+    assert_eq!(
+        after.selection,
+        [RowRange { start: 2, end: 3 }],
+        "\"one\" is still the selected row"
+    );
+}
+
 #[test]
 fn a_ready_watch_lists_the_folder_again() {
     let app = DirFleet;

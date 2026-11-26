@@ -222,45 +222,62 @@ pub fn enumerate_std(dir: &Path, sink: &mut dyn FnMut(&RawEntry<'_>)) -> io::Res
         let Ok(meta) = entry.metadata() else {
             continue;
         };
-        let file_type = meta.file_type();
-        let mut attributes = 0;
-        let mut reparse_tag = 0;
-        let is_dir = if file_type.is_symlink() {
-            attributes |= ATTR_REPARSE_POINT;
-            reparse_tag = REPARSE_TAG_SYMLINK;
-            // Follow the link once so a linked directory lists as a directory.
-            std::fs::metadata(entry.path()).is_ok_and(|target| target.is_dir())
-        } else {
-            file_type.is_dir()
-        };
-        if is_dir {
-            attributes |= ATTR_DIRECTORY;
-            if is_package(&entry.path()) {
-                attributes |= ATTR_PACKAGE;
-            }
-        }
-        #[cfg(windows)]
-        {
-            attributes |= std::os::windows::fs::MetadataExt::file_attributes(&meta);
-        }
-        #[cfg(target_os = "macos")]
-        {
-            attributes |= macos_hidden_attr(&meta);
-        }
         let name = entry.file_name();
-        let raw = RawEntry {
-            name: EntryName::Str(name.to_string_lossy()),
-            attributes,
-            reparse_tag,
-            size: meta.len(),
-            created: meta.created().ok(),
-            modified: meta.modified().ok(),
-            accessed: meta.accessed().ok(),
-            file_id: file_id_of(&meta),
-        };
-        sink(&raw);
+        sink(&raw_entry(
+            &entry.path(),
+            &meta,
+            EntryName::Str(name.to_string_lossy()),
+        ));
     }
     Ok(())
+}
+
+/// The record [`enumerate_std`] reports for the entry at `path`, whose own
+/// metadata (a link's, not its target's) is `meta`.
+fn raw_entry<'a>(path: &Path, meta: &std::fs::Metadata, name: EntryName<'a>) -> RawEntry<'a> {
+    let file_type = meta.file_type();
+    let mut attributes = 0;
+    let mut reparse_tag = 0;
+    let is_dir = if file_type.is_symlink() {
+        attributes |= ATTR_REPARSE_POINT;
+        reparse_tag = REPARSE_TAG_SYMLINK;
+        // Follow the link once so a linked directory lists as a directory.
+        std::fs::metadata(path).is_ok_and(|target| target.is_dir())
+    } else {
+        file_type.is_dir()
+    };
+    if is_dir {
+        attributes |= ATTR_DIRECTORY;
+        if is_package(path) {
+            attributes |= ATTR_PACKAGE;
+        }
+    }
+    #[cfg(windows)]
+    {
+        attributes |= std::os::windows::fs::MetadataExt::file_attributes(meta);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        attributes |= macos_hidden_attr(meta);
+    }
+    RawEntry {
+        name,
+        attributes,
+        reparse_tag,
+        size: meta.len(),
+        created: meta.created().ok(),
+        modified: meta.modified().ok(),
+        accessed: meta.accessed().ok(),
+        file_id: file_id_of(meta),
+    }
+}
+
+/// The listing metadata of the one entry at `path`, exactly as a read of
+/// its folder with [`enumerate_std`] reports it; `None` when it is gone.
+#[must_use]
+pub fn describe(path: &Path) -> Option<DirEntryMetaData> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some(raw_entry(path, &meta, EntryName::Str(std::borrow::Cow::Borrowed(""))).metadata())
 }
 
 #[cfg(unix)]
