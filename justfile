@@ -186,7 +186,9 @@ apple-package: apple-doctor
     PATH="{{boltffi_root}}/bin:$PATH" boltffi pack apple --release
     # lua-src links Lua as `static:-bundle`, which leaves it out of the static
     # library; the Swift package gets it merged in (the newest build's copy).
-    lua="$(ls -t ../../target/aarch64-apple-darwin/release/build/mlua-sys-*/out/lib/liblua5.4.a | head -1)" && lib=../../{{apple_dir}}/generated/Shared/Shared.xcframework/macos-arm64/libdirfleet_ffi.a && libtool -static -o "$lib.merged" "$lib" "$lua" && mv "$lib.merged" "$lib"
+    # Cargo 1.100 builds it in `build/mlua-sys/<hash>`, earlier ones in
+    # `build/mlua-sys-<hash>`.
+    build=../../target/aarch64-apple-darwin/release/build && lua="$(ls -t $build/mlua-sys/*/out/lib/liblua5.4.a $build/mlua-sys-*/out/lib/liblua5.4.a 2>/dev/null | head -1)" && test -n "$lua" && lib=../../{{apple_dir}}/generated/Shared/Shared.xcframework/macos-arm64/libdirfleet_ffi.a && libtool -static -o "$lib.merged" "$lib" "$lua" && mv "$lib.merged" "$lib"
 
 # Generate everything the native macOS shell's Xcode project needs
 [group('native')]
