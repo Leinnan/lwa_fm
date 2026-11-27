@@ -2149,6 +2149,8 @@ dependencies = [
  "dirfleet_core",
  "dirfleet_effects",
  "dirfleet_winshell",
+ "mev_commands_core",
+ "mev_crux",
  "png",
  "tempfile",
  "windows 0.59.0",
@@ -2510,15 +2512,14 @@ dependencies = [
 [[package]]
 name = "egui_mev_app"
 version = "0.1.0"
-source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=039b0f9d062772e82dd990fb5a23b73fad5d9994#039b0f9d062772e82dd990fb5a23b73fad5d9994"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
 dependencies = [
- "directories",
  "eframe",
  "egui",
  "egui-wgpu",
- "egui_mev_core",
  "egui_mev_theme",
  "log",
+ "mev_desktop",
  "raw-window-handle",
  "web-time",
  "wgpu",
@@ -2527,18 +2528,18 @@ dependencies = [
 [[package]]
 name = "egui_mev_commands"
 version = "0.1.0"
-source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=039b0f9d062772e82dd990fb5a23b73fad5d9994#039b0f9d062772e82dd990fb5a23b73fad5d9994"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
 dependencies = [
  "egui",
  "egui_mev_theme",
  "egui_mev_widgets",
- "fuzzy-matcher",
+ "mev_commands_core",
 ]
 
 [[package]]
 name = "egui_mev_core"
 version = "0.1.0"
-source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=039b0f9d062772e82dd990fb5a23b73fad5d9994#039b0f9d062772e82dd990fb5a23b73fad5d9994"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
 dependencies = [
  "fixedbitset",
  "lru",
@@ -2548,7 +2549,7 @@ dependencies = [
 [[package]]
 name = "egui_mev_data"
 version = "0.1.0"
-source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=039b0f9d062772e82dd990fb5a23b73fad5d9994#039b0f9d062772e82dd990fb5a23b73fad5d9994"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
 dependencies = [
  "egui",
  "egui_mev_data_core",
@@ -2560,7 +2561,7 @@ dependencies = [
 [[package]]
 name = "egui_mev_data_core"
 version = "0.1.0"
-source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=039b0f9d062772e82dd990fb5a23b73fad5d9994#039b0f9d062772e82dd990fb5a23b73fad5d9994"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
 dependencies = [
  "egui_mev_core",
  "serde",
@@ -2571,16 +2572,16 @@ dependencies = [
 [[package]]
 name = "egui_mev_tasks"
 version = "0.1.0"
-source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=039b0f9d062772e82dd990fb5a23b73fad5d9994#039b0f9d062772e82dd990fb5a23b73fad5d9994"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
 dependencies = [
  "egui",
- "web-time",
+ "mev_tasks_core",
 ]
 
 [[package]]
 name = "egui_mev_test"
 version = "0.1.0"
-source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=039b0f9d062772e82dd990fb5a23b73fad5d9994#039b0f9d062772e82dd990fb5a23b73fad5d9994"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
 dependencies = [
  "egui",
  "egui_kittest",
@@ -2590,10 +2591,11 @@ dependencies = [
 [[package]]
 name = "egui_mev_theme"
 version = "0.1.0"
-source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=039b0f9d062772e82dd990fb5a23b73fad5d9994#039b0f9d062772e82dd990fb5a23b73fad5d9994"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
 dependencies = [
  "egui",
  "lucide-icons",
+ "mev_theme_core",
  "objc2-app-kit 0.3.2",
  "raw-window-handle",
  "serde",
@@ -2603,7 +2605,7 @@ dependencies = [
 [[package]]
 name = "egui_mev_widgets"
 version = "0.1.0"
-source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=039b0f9d062772e82dd990fb5a23b73fad5d9994#039b0f9d062772e82dd990fb5a23b73fad5d9994"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
 dependencies = [
  "egui",
  "egui_mev_core",
@@ -5293,6 +5295,44 @@ checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
 ]
+
+[[package]]
+name = "mev_commands_core"
+version = "0.1.0"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
+dependencies = [
+ "fuzzy-matcher",
+]
+
+[[package]]
+name = "mev_crux"
+version = "0.1.0"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
+dependencies = [
+ "crux_core",
+ "mev_tasks_core",
+]
+
+[[package]]
+name = "mev_desktop"
+version = "0.1.0"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
+dependencies = [
+ "directories",
+]
+
+[[package]]
+name = "mev_tasks_core"
+version = "0.1.0"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
+dependencies = [
+ "web-time",
+]
+
+[[package]]
+name = "mev_theme_core"
+version = "0.1.0"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
 
 [[package]]
 name = "mimalloc"

@@ -18,6 +18,8 @@ dirfleet_effects = { path = "../crates/dirfleet_effects" }
 # Win32 shell pieces shared with the egui app: pickers, Properties, Explorer's menu, drag.
 dirfleet_winshell = { path = "../crates/dirfleet_winshell" }
 crux_core = "=0.20.0"
+mev_commands_core = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7" }
+mev_crux = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7" }
 directories = "6"
 # Shell icons are handed to the UI as PNG.
 png = "0.18"

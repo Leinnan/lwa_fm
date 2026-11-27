@@ -5,31 +5,22 @@
 //! Handler threads leave what the shell must do in an inbox and wake the UI
 //! thread, which takes a fresh view model only when the core rendered.
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Weak};
 
 use crux_core::capability::Operation;
 use crux_core::effects::{EffectRouter, ResolveSink, Routes};
 use crux_core::{Core, Request};
 use dirfleet_core::app::{DirFleet, Effect, Event, ViewModel};
 use dirfleet_effects::Handlers;
+use mev_crux::ShellInbox;
 
 use crate::ui_thread;
 
 type Router = EffectRouter<DirFleet, WinRoutes>;
 
-/// What the core left for the UI thread.
-#[derive(Default)]
-struct Inbox {
-    /// The core rendered since the view model was last taken.
-    stale: AtomicBool,
-    /// Effects only a shell can carry out: windows, pickers, previews, quitting.
-    effects: Mutex<Vec<Effect>>,
-}
-
 #[derive(Clone)]
 pub struct WinRoutes {
-    inbox: Arc<Inbox>,
+    inbox: Arc<ShellInbox<Effect>>,
     router: Weak<Router>,
 }
 
@@ -62,15 +53,13 @@ impl CoreLink {
             move |effect| {
                 match handlers.handle(effect) {
                     None => return,
-                    Some(Effect::Render(_)) => routes.inbox.stale.store(true, Ordering::SeqCst),
-                    Some(effect) => routes
-                        .inbox
-                        .effects
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push(effect),
+                    Some(Effect::Render(request)) => {
+                        routes.inbox.render(request.operation, || {});
+                        // The dispatcher coalesces posts and can retry a failed post.
+                        ui_thread::wake();
+                    }
+                    Some(effect) => routes.inbox.push(effect, ui_thread::wake),
                 }
-                ui_thread::wake();
             }
         });
         Self { router }
@@ -83,25 +72,12 @@ impl CoreLink {
 
     /// The new view model, when the core rendered since the last call.
     pub fn take_view(&self) -> Option<ViewModel> {
-        self.router
-            .routes
-            .inbox
-            .stale
-            .swap(false, Ordering::SeqCst)
-            .then(|| self.router.view())
+        self.router.routes.inbox.take_view(|| self.router.view())
     }
 
     /// The effects waiting for the shell, oldest first.
     pub fn take_effects(&self) -> Vec<Effect> {
-        std::mem::take(
-            &mut *self
-                .router
-                .routes
-                .inbox
-                .effects
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        )
+        self.router.routes.inbox.drain()
     }
 
     /// Answers a request the shell carried out.

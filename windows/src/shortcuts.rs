@@ -5,6 +5,7 @@
 //! ("Ctrl+Shift+N"), and as a key with its modifiers. The shell binds the
 //! key, and records new shortcuts by naming keys as the core does.
 use dirfleet_core::app::{CommandId, CommandView, KeyView, PluginShortcutView};
+use mev_commands_core::{Chord as LogicalChord, Modifiers, Platform};
 
 /// A key with the modifiers held, as Windows names keys (virtual-key codes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -42,11 +43,22 @@ impl Chord {
     /// The chord of a key and modifiers as the core names them. The core's
     /// "command" key is Ctrl here; the Mac's Control key is no key here.
     pub fn of(key: &KeyView) -> Option<Self> {
+        let chord = LogicalChord {
+            key: key.key.as_str(),
+            modifiers: Modifiers {
+                primary: key.command,
+                // DirFleet reserves physical Control for Mac-only bindings.
+                control: false,
+                shift: key.shift,
+                alt: key.alt,
+            },
+        };
+        let modifiers = chord.modifiers.physical(Platform::Other);
         Some(Self {
-            key: key_code(&key.key)?,
-            ctrl: key.command,
-            shift: key.shift,
-            alt: key.alt,
+            key: key_code(chord.key)?,
+            ctrl: modifiers.control,
+            shift: modifiers.shift,
+            alt: modifiers.alt,
         })
     }
 

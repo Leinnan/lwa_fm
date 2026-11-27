@@ -14,7 +14,7 @@ mlua = { version = "0.11", features = ["lua54", "vendored", "serialize"], option
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 glob = { version = "0.3", optional = true }
 # Byte formatting for the plugin API; egui-free despite the name.
-egui_mev_core = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "039b0f9d062772e82dd990fb5a23b73fad5d9994", optional = true }
+egui_mev_core = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7", optional = true }
 dirfleet_core = { path = "../dirfleet_core" }
 # Servers as folders (`src/vfs.rs`), and their passwords in the system's keychain.
 dirfleet_remote = { path = "../dirfleet_remote" }
