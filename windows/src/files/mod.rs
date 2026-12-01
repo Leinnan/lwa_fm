@@ -12,8 +12,9 @@ pub use view::{FileView, FileViewInput};
 
 use dirfleet_core::app::TextRange;
 use windows_reactor::{
-    Border, Grid, HorizontalAlignment, Image, Orientation, RichText, RichTextBlock, RichTextInline,
-    RichTextRun, StackPanel, Stretch, TextBlock, TextWrapping, VerticalAlignment, View,
+    Border, Callback, Grid, HorizontalAlignment, Image, Orientation, RichText, RichTextBlock,
+    RichTextInline, RichTextRun, StackPanel, Stretch, TextBlock, TextWrapping, VerticalAlignment,
+    View,
 };
 
 use crate::icons::{self, IconSize};
@@ -123,13 +124,31 @@ pub fn tag_dots(tags: &[dirfleet_core::app::TagColor], size: f64) -> View {
         .into()
 }
 
-/// A row's icon, `size` points on each side, with the entry's tags at its
-/// foot as dots `dot` points across.
-pub fn tagged_icon(row: &dirfleet_core::app::RowView, size: f64, dot: f64) -> Grid {
-    Grid::new().children((
-        entry_icon(&row.name, row.is_dir, size),
-        tag_dots(&row.tags, dot),
-    ))
+/// A row's picture, `size` points on each side, with the entry's tags at
+/// its foot as dots `dot` points across. `unreadable` is told when its
+/// thumbnail file can't be read.
+pub fn tagged_icon(
+    row: &dirfleet_core::app::RowView,
+    size: f64,
+    dot: f64,
+    unreadable: Callback<()>,
+) -> Grid {
+    Grid::new().children((row_picture(row, size, unreadable), tag_dots(&row.tags, dot)))
+}
+
+/// A list row's thumbnail when it has one, else its icon.
+fn row_picture(row: &dirfleet_core::app::RowView, size: f64, unreadable: Callback<()>) -> View {
+    if !row.thumbnail.is_empty()
+        && let Ok(image) = Image::new().source_file(&row.thumbnail)
+    {
+        return image
+            .on_failed(unreadable)
+            .stretch(Stretch::Uniform)
+            .width(size)
+            .height(size)
+            .into();
+    }
+    entry_icon(&row.name, row.is_dir, size)
 }
 
 /// The shell's icon for an entry, `size` points on each side; a glyph when

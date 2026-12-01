@@ -2,13 +2,13 @@
 use super::{
     CancelFileOp, CheckActivation, ChildDirs, ClipboardChanges, ClipboardOp, Clock, CompareFolders,
     Connect, Delay, Disconnect, DiskAccessCheck, Eject, FindConflicts, FindDuplicates, FolderSize,
-    ForgetSecret, HashFile, ListDir, ListTagged, ListTrash, LoadPlugins, LoadState, LocalOffsets,
-    Materialize, MediaNotices, OpenHistoryOp, OpenWindow, OrderListing, PauseFileOp, PickApp,
-    PickFolder, PickerFrame, PickerTiming, PluginControl, PluginMessages, ProbeMedia, QuickLook,
-    QuitApp, ReadSidecar, Recompare, RunFileOp, SaveState, SearchWalk, SetArchivePassword,
-    StillThere, StopCompare, StopDuplicates, StopFolderSize, StopHash, StopWalk, SystemOp, TagOp,
-    TerminalCheck, Thumbnail, ThumbnailChoiceOp, TrashOp, Unwatch, UserFolders, Watch, WatchDrives,
-    WatchPlugins,
+    ForgetSecret, ForgetThumbnails, HashFile, ListDir, ListTagged, ListTrash, LoadPlugins,
+    LoadState, LocalOffsets, Materialize, MediaNotices, OpenHistoryOp, OpenWindow, OrderListing,
+    PauseFileOp, PickApp, PickFolder, PickerFrame, PickerTiming, PluginControl, PluginMessages,
+    ProbeMedia, QuickLook, QuitApp, ReadSidecar, Recompare, RunFileOp, SaveState, SearchWalk,
+    SetArchivePassword, StillThere, StopCompare, StopDuplicates, StopFolderSize, StopHash,
+    StopWalk, SystemOp, TagOp, TerminalCheck, Thumbnail, ThumbnailChoiceOp, TrashOp, Unwatch,
+    UserFolders, Watch, WatchDrives, WatchPlugins,
 };
 use crux_core::macros::effect;
 use crux_core::render::RenderOperation;
@@ -67,6 +67,7 @@ pub enum Effect {
     WatchDrives(WatchDrives),
     Eject(Eject),
     Thumbnail(Thumbnail),
+    ForgetThumbnails(ForgetThumbnails),
     ThumbnailChoice(ThumbnailChoiceOp),
     PickerTiming(PickerTiming),
     PickerFrame(PickerFrame),

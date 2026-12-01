@@ -1072,10 +1072,8 @@ pub enum Event {
         path: String,
         edge: u32,
         animated: bool,
-        revision: u128,
-        size: u64,
-        /// The frame chosen for a video's poster when it was asked for.
-        frame: Option<u64>,
+        /// Which request this answers.
+        attempt: u64,
         outcome: ThumbnailOutcome,
     },
     #[serde(skip)]
@@ -1375,9 +1373,7 @@ pub enum Event {
         path: String,
         edge: u32,
         animated: bool,
-        revision: u128,
-        size: u64,
-        frame: Option<u64>,
+        attempt: u64,
     },
 }
 

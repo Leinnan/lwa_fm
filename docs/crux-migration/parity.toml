@@ -2182,8 +2182,9 @@ area = 16
 summary = "Thumbnails cached on disk"
 egui_ref = "crates/dirfleet_effects/src/media/cache.rs:237"
 status = "open"
-core_test = ["an_image_thumbnail_is_saved_once_and_found_again"]
-notes = "The egui disk cache serves both apps now; no Swift test proves a cache hit yet"
+events = ["ThumbnailUnreadable"]
+core_test = ["an_image_thumbnail_is_saved_once_and_found_again", "a_thumbnail_a_shell_could_not_read_is_made_again"]
+notes = "The egui disk cache serves both apps now; no Swift test proves a cache hit yet. A shell that can't read the file it was given (cleared from the cache since) sends ThumbnailUnreadable and the core makes it again"
 
 [[feature]]
 id = "previews.grid"
@@ -2195,7 +2196,7 @@ windows = "done"
 windows_test = ["a_frames_caption_names_what_it_is"]
 core_test = ["icons_ask_at_the_icon_size_and_changed_files_ask_again"]
 swift_test = ["testImagesGetThumbnailsInRowsTilesAndTheInspector"]
-notes = "Tiles ask at the icon size (2x); thumbnails drawn with a thin frame and shadow"
+notes = "Tiles ask at the grid size their icons fit in at 2x (160, 240), shared with egui's; thumbnails drawn with a thin frame and shadow"
 
 [[feature]]
 id = "previews.ffmpeg"

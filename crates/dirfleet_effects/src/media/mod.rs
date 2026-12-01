@@ -185,18 +185,28 @@ pub fn load_or_generate_thumbnail(
     } else {
         None
     };
-    thumbnail_for_source(&source, source_path, kind, target_edge, chosen, cancel)
+    thumbnail_for_source(
+        &source,
+        source_path,
+        kind,
+        target_edge,
+        chosen,
+        false,
+        cancel,
+    )
 }
 
 /// [`load_or_generate_thumbnail`] for a source already read from the disk
 /// ([`SourceKey::resolve`]): its revision and size name the cache entry.
-/// `chosen` is the frame the user picked for a video's thumbnail.
+/// `chosen` is the frame the user picked for a video's thumbnail;
+/// `poster_checked` says the caller looked for a cached poster already.
 pub fn thumbnail_for_source(
     source: &SourceKey,
     source_path: &Path,
     kind: ThumbnailKind,
     target_edge: u32,
     chosen: Option<Duration>,
+    poster_checked: bool,
     cancel: &AtomicBool,
 ) -> Result<DecodedImage, MediaError> {
     let deadline = Instant::now() + THUMBNAIL_DEADLINE;
@@ -232,7 +242,9 @@ pub fn thumbnail_for_source(
         return video::chosen_poster(source, target_edge, at, path, cancel);
     }
     if kind == ThumbnailKind::Video {
-        if let Some(image) = video::cached_poster_image(source, target_edge, cancel) {
+        if !poster_checked
+            && let Some(image) = video::cached_poster_image(source, target_edge, cancel)
+        {
             // Posters made while building an overview live only in memory;
             // save them once so they survive a restart, without rewriting
             // the file on every hit.
@@ -261,7 +273,8 @@ pub fn thumbnail_for_source(
             {
                 return Ok(image);
             }
-            video::poster_cached_to(source, target_edge, cancel, cacheable.then(|| path.clone()))?
+            // Looked for in the cache above (or by the caller).
+            video::generate_poster(source, target_edge, cancel, cacheable.then(|| path.clone()))?
         }
         ThumbnailKind::Image => {
             // ImageIO writes the cached thumbnail itself, scaled as it
@@ -526,6 +539,31 @@ pub fn thumbnail_file(
     thumbnail_file_result(path, edge, revision, size, cancel).ok()
 }
 
+/// The plain JPEG posters other paths keep for a video, which shells can
+/// draw as they are: `FFmpeg`'s (at the chosen frame, if there is one) and,
+/// for the default frame, the Windows Shell's.
+fn made_poster(
+    path: &Path,
+    edge: u32,
+    source: &SourceKey,
+    chosen: Option<Duration>,
+) -> Vec<PathBuf> {
+    let (revision, size) = (source.revision, source.size);
+    match chosen {
+        Some(at) => vec![cache::chosen_poster_cache_path(
+            path,
+            edge,
+            revision,
+            size,
+            at.as_millis() as u64,
+        )],
+        None => vec![
+            cache::thumbnail_cache_path(path, edge, revision, size),
+            shell_poster_path(&cache::still_cache_path(path, edge, revision, size)),
+        ],
+    }
+}
+
 /// A file that has no thumbnail, or none that can be kept.
 fn no_thumbnail(why: &str) -> MediaError {
     MediaError::new(process::ErrorKind::Unsupported, why)
@@ -586,6 +624,14 @@ pub fn thumbnail_file_result(
         cache::touch(&found);
         return Ok(found);
     }
+    // A poster another path made already is drawn as it is, not copied.
+    let made = (kind == ThumbnailKind::Video)
+        .then(|| made_poster(path, edge, &source, chosen))
+        .unwrap_or_default();
+    if let Some(found) = made.iter().find(|candidate| candidate.is_file()) {
+        cache::touch(found);
+        return Ok(found.clone());
+    }
     if source.settling() {
         return Err(SourceKey::still_written());
     }
@@ -612,8 +658,12 @@ pub fn thumbnail_file_result(
             }
         }
     }
-    let image = thumbnail_for_source(&source, path, kind, edge, chosen, cancel)?;
+    let image = thumbnail_for_source(&source, path, kind, edge, chosen, false, cancel)?;
     if let Some(found) = cache::cached_variant(&file) {
+        return Ok(found);
+    }
+    // The Shell's poster is saved as it is made; FFmpeg's a moment later.
+    if let Some(found) = made.into_iter().find(|candidate| candidate.is_file()) {
         return Ok(found);
     }
     let invalid = || MediaError::new(process::ErrorKind::InvalidMedia, "Invalid thumbnail pixels");

@@ -2426,8 +2426,15 @@ fn process_asset_job(job: AssetJob, media_backend: &dyn MediaBackend) -> JobStep
                     }),
                 };
             }
-            let result =
-                thumbnail_for_source(&source, &source_path, kind, target_edge, chosen, &cancel);
+            let result = thumbnail_for_source(
+                &source,
+                &source_path,
+                kind,
+                target_edge,
+                chosen,
+                cache_checked,
+                &cancel,
+            );
             // The file changed while it was read: the next request reads it
             // again. A source without a revision can't be compared.
             if cancel.load(AtomicOrdering::Acquire) || (source.revision != 0 && !source.unchanged())

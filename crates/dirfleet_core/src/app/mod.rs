@@ -151,7 +151,10 @@ pub use system::{
 pub use tags::{
     ListTagged, TagColor, TagDef, TagDraftView, TagOp, TagPlaceView, TagView, Tagged, TaggedListing,
 };
-pub use thumbnails::{MediaNotice, MediaNotices, PreviewState, Thumbnail, ThumbnailOutcome};
+pub use thumbnails::{
+    ForgetThumbnails, MediaNotice, MediaNotices, PreviewState, Thumbnail, ThumbnailKey,
+    ThumbnailOutcome,
+};
 pub use toasts::{ToastKind, ToastView};
 pub use trash::{ListTrash, TrashDone, TrashInfo, TrashOp};
 pub use view_model::{

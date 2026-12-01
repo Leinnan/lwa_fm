@@ -1,14 +1,20 @@
 //! Thumbnails and animated previews the core asks for, made a few at a time
 //! on worker threads and answered with the cached image file, and the media
 //! service's notices.
+//!
+//! Stills and animated previews wait in queues of their own, so a long
+//! preview never holds up the stills of the rows in view. What the core no
+//! longer wants is dropped from its queue, or cancelled while it is made.
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Mutex, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
-use crossbeam::channel::{self, Sender};
 use crux_core::Request;
 use crux_core::effects::ResolveSink;
-use dirfleet_core::app::{MediaNotice, MediaNotices, Thumbnail, ThumbnailOutcome, ToastKind};
+use dirfleet_core::app::{
+    MediaNotice, MediaNotices, Thumbnail, ThumbnailKey, ThumbnailOutcome, ToastKind,
+};
 
 use crate::media::process::{ErrorKind, MediaError};
 use crate::media::{self, Notice};
@@ -36,8 +42,109 @@ fn workers() -> usize {
     std::thread::available_parallelism().map_or(4, |cores| (cores.get() / 2).clamp(2, 8))
 }
 
+fn key_of(thumbnail: &Thumbnail) -> ThumbnailKey {
+    ThumbnailKey {
+        path: thumbnail.path.clone(),
+        edge: thumbnail.edge,
+        animated: thumbnail.animated,
+    }
+}
+
+/// A thumbnail asked for, and how to stop it.
+struct Job {
+    request: Request<Thumbnail>,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct LaneState {
+    queue: VecDeque<Job>,
+    /// What workers are making, to cancel.
+    running: Vec<(ThumbnailKey, Arc<AtomicBool>)>,
+    closed: bool,
+}
+
+/// A queue and the workers taking from it, in the order the core asked
+/// (which is the order things matter in: what plays, the inspector, the
+/// rows in view from the top).
+#[derive(Default)]
+struct Lane {
+    state: Mutex<LaneState>,
+    ready: Condvar,
+}
+
+impl Lane {
+    fn lock(&self) -> MutexGuard<'_, LaneState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn push(&self, request: Request<Thumbnail>) {
+        self.lock().queue.push_back(Job {
+            request,
+            cancel: Arc::default(),
+        });
+        self.ready.notify_one();
+    }
+
+    /// The next job, once there is one; `None` once the lane is closed.
+    fn next(&self) -> Option<Job> {
+        let mut state = self.lock();
+        loop {
+            if state.closed {
+                return None;
+            }
+            if let Some(job) = state.queue.pop_front() {
+                let key = key_of(&job.request.operation);
+                state.running.push((key, Arc::clone(&job.cancel)));
+                return Some(job);
+            }
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn finished(&self, job: &Job) {
+        self.lock()
+            .running
+            .retain(|(_, cancel)| !Arc::ptr_eq(cancel, &job.cancel));
+    }
+
+    /// Cancels the running jobs `keys` name, and takes the queued ones out,
+    /// for the caller to answer.
+    fn forget(&self, keys: &HashSet<ThumbnailKey>) -> Vec<Job> {
+        let mut state = self.lock();
+        for (key, cancel) in &state.running {
+            if keys.contains(key) {
+                cancel.store(true, Ordering::Release);
+            }
+        }
+        let (dropped, kept): (VecDeque<Job>, VecDeque<Job>) = std::mem::take(&mut state.queue)
+            .into_iter()
+            .partition(|job| keys.contains(&key_of(&job.request.operation)));
+        state.queue = kept;
+        dropped.into()
+    }
+
+    fn close(&self) {
+        self.lock().closed = true;
+        self.ready.notify_all();
+    }
+
+    #[cfg(test)]
+    fn queued(&self) -> usize {
+        self.lock().queue.len()
+    }
+}
+
+/// Answers a request; false once the core is gone.
+type Resolve = dyn Fn(Request<Thumbnail>, ThumbnailOutcome) -> bool + Send + Sync;
+
 pub struct ThumbnailHandler {
-    jobs: Sender<Request<Thumbnail>>,
+    stills: Arc<Lane>,
+    animated: Arc<Lane>,
+    resolve: Arc<Resolve>,
 }
 
 impl ThumbnailHandler {
@@ -45,47 +152,86 @@ impl ThumbnailHandler {
     where
         R: ResolveSink<Thumbnail> + Send + Sync + 'static,
     {
-        let (jobs, queue) = channel::unbounded::<Request<Thumbnail>>();
+        let sink = sink.clone();
+        let resolve: Arc<Resolve> = Arc::new(move |mut request, outcome| {
+            let Some(sink) = sink.upgrade() else {
+                return false;
+            };
+            let _ = sink.resolve_request(&mut request, outcome);
+            true
+        });
+        let handler = Self {
+            stills: Arc::default(),
+            animated: Arc::default(),
+            resolve,
+        };
         for worker in 0..workers() {
-            let (queue, sink) = (queue.clone(), sink.clone());
-            let spawned = std::thread::Builder::new()
-                .name(format!("dirfleet_thumbnail_{worker}"))
-                .spawn(move || {
-                    let cancel = AtomicBool::new(false);
-                    for mut request in queue {
-                        let Thumbnail {
-                            path,
-                            edge,
-                            revision,
-                            size,
-                            animated,
-                        } = &request.operation;
-                        let make = if *animated {
-                            media::animated_preview_file_result
-                        } else {
-                            media::thumbnail_file_result
-                        };
-                        let result = media::process::isolated(path, || {
-                            make(Path::new(path), *edge, *revision, *size, &cancel)
-                        });
-                        if let Err(error) = &result {
-                            media::video::recover_backend(error.kind);
-                        }
-                        let Some(sink) = sink.upgrade() else {
-                            return;
-                        };
-                        let _ = sink.resolve_request(&mut request, outcome(result));
-                    }
-                });
-            if let Err(error) = spawned {
-                log::warn!("could not start a thumbnail worker: {error}");
-            }
+            handler.spawn(&handler.stills, format!("dirfleet_thumbnail_{worker}"));
         }
-        Self { jobs }
+        // Animated previews are long work, one at a time.
+        handler.spawn(&handler.animated, "dirfleet_preview".to_owned());
+        handler
+    }
+
+    fn spawn(&self, lane: &Arc<Lane>, name: String) {
+        let (lane, resolve) = (Arc::clone(lane), Arc::clone(&self.resolve));
+        let spawned = std::thread::Builder::new().name(name).spawn(move || {
+            while let Some(job) = lane.next() {
+                let result = {
+                    let Thumbnail {
+                        path,
+                        edge,
+                        revision,
+                        size,
+                        animated,
+                    } = &job.request.operation;
+                    let make = if *animated {
+                        media::animated_preview_file_result
+                    } else {
+                        media::thumbnail_file_result
+                    };
+                    media::process::isolated(path, || {
+                        make(Path::new(path), *edge, *revision, *size, &job.cancel)
+                    })
+                };
+                if let Err(error) = &result {
+                    media::video::recover_backend(error.kind);
+                }
+                lane.finished(&job);
+                if !resolve(job.request, outcome(result)) {
+                    return;
+                }
+            }
+        });
+        if let Err(error) = spawned {
+            log::warn!("could not start a thumbnail worker: {error}");
+        }
     }
 
     pub fn make(&self, request: Request<Thumbnail>) {
-        let _ = self.jobs.send(request);
+        if request.operation.animated {
+            self.animated.push(request);
+        } else {
+            self.stills.push(request);
+        }
+    }
+
+    /// Stops making the thumbnails `keys` name: queued ones are answered
+    /// at once, running ones when they notice the cancel.
+    pub fn forget(&self, keys: &[ThumbnailKey]) {
+        let keys: HashSet<ThumbnailKey> = keys.iter().cloned().collect();
+        let dropped = self.stills.forget(&keys);
+        let dropped = dropped.into_iter().chain(self.animated.forget(&keys));
+        for job in dropped {
+            (self.resolve)(job.request, ThumbnailOutcome::Retry);
+        }
+    }
+}
+
+impl Drop for ThumbnailHandler {
+    fn drop(&mut self) {
+        self.stills.close();
+        self.animated.close();
     }
 }
 
@@ -123,4 +269,74 @@ where
     }
     #[cfg(any(test, feature = "test-support"))]
     let _ = downloads;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crux_core::Command;
+    use dirfleet_core::app::{Effect, Event};
+
+    /// A request for `path`'s thumbnail, as the core makes one.
+    fn request(path: &str) -> Request<Thumbnail> {
+        let mut cmd: Command<Effect, Event> = Command::request_from_shell(Thumbnail {
+            path: path.into(),
+            edge: 64,
+            revision: 1,
+            size: 1,
+            animated: false,
+        })
+        .then_send(|_| Event::RecheckDiskAccess);
+        cmd.effects()
+            .find_map(|effect| match effect {
+                Effect::Thumbnail(request) => Some(request),
+                _ => None,
+            })
+            .expect("a thumbnail request")
+    }
+
+    fn key(path: &str) -> ThumbnailKey {
+        ThumbnailKey {
+            path: path.into(),
+            edge: 64,
+            animated: false,
+        }
+    }
+
+    #[test]
+    fn what_is_wanted_no_more_is_dropped_or_cancelled() {
+        let lane = Lane::default();
+        for path in ["/a.jpg", "/b.jpg", "/c.jpg", "/d.jpg"] {
+            lane.push(request(path));
+        }
+        let running = lane.next().expect("a job");
+        assert_eq!(
+            running.request.operation.path, "/a.jpg",
+            "first asked, first made"
+        );
+
+        let forgotten: HashSet<ThumbnailKey> = [key("/a.jpg"), key("/c.jpg")].into();
+        let dropped = lane.forget(&forgotten);
+        assert_eq!(
+            dropped
+                .iter()
+                .map(|job| job.request.operation.path.as_str())
+                .collect::<Vec<_>>(),
+            ["/c.jpg"],
+            "a queued one is taken out to be answered"
+        );
+        assert!(
+            running.cancel.load(Ordering::Acquire),
+            "a running one is cancelled"
+        );
+        assert_eq!(lane.queued(), 2);
+        lane.finished(&running);
+        assert_eq!(
+            lane.next().expect("the next").request.operation.path,
+            "/b.jpg"
+        );
+        lane.close();
+        let after = lane.next();
+        assert!(after.is_none(), "a closed lane ends its workers");
+    }
 }

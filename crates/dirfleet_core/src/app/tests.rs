@@ -6590,7 +6590,10 @@ fn icons_ask_at_the_icon_size_and_changed_files_ask_again() {
     ));
     assert_eq!(
         grid.paths(),
-        [("/x/photo.jpg".to_owned(), IconSize::Medium.points() * 2)]
+        [(
+            "/x/photo.jpg".to_owned(),
+            thumbnails::grid_edge_for(IconSize::Medium)
+        )]
     );
     assert_eq!(
         thumbnail_of(&app, &model, "photo.jpg"),
@@ -6703,7 +6706,10 @@ fn a_thumbnail_a_shell_could_not_read_is_made_again() {
         },
         &mut model,
     );
-    assert!(waits(&mut other).is_empty(), "a file no row shows changes nothing");
+    assert!(
+        waits(&mut other).is_empty(),
+        "a file no row shows changes nothing"
+    );
 }
 
 #[test]
@@ -6864,7 +6870,7 @@ fn a_video_tile_plays_once_the_pointer_rests_on_it() {
     let app = DirFleet;
     let mut model = Model::default();
     let tab = media_grid(&app, &mut model);
-    let edge = IconSize::Medium.points() * 2;
+    let edge = thumbnails::grid_edge_for(IconSize::Medium);
 
     let entered = hover(&app, &mut model, tab, 0, true);
     let mut asked = rest(&app, &mut model, entered);
@@ -6893,6 +6899,86 @@ fn a_video_tile_plays_once_the_pointer_rests_on_it() {
     // A photo has nothing to play, so the core doesn't wait on it.
     let (_, delay) = hover(&app, &mut model, tab, 2, true);
     assert!(delay.is_none());
+}
+
+/// The thumbnails `cmd` tells the effects to stop making.
+fn forgotten(cmd: &mut Command<Effect, Event>) -> Vec<ThumbnailKey> {
+    cmd.effects()
+        .filter_map(|effect| match effect {
+            Effect::ForgetThumbnails(request) => Some(request.operation.keys),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+#[test]
+fn a_preview_the_pointer_left_is_forgotten_and_asked_afresh() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = media_grid(&app, &mut model);
+    let entered = hover(&app, &mut model, tab, 0, true);
+    let mut asked = rest(&app, &mut model, entered);
+    assert_eq!(asked.requests.len(), 1);
+
+    let mut left = app.update(
+        Event::HoverRow {
+            tab,
+            row: 0,
+            inside: false,
+        },
+        &mut model,
+    );
+    assert_eq!(
+        forgotten(&mut left),
+        [ThumbnailKey {
+            path: "/x/clip.mp4".into(),
+            edge: thumbnails::grid_edge_for(IconSize::Medium),
+            animated: true,
+        }],
+        "the effects stop making it"
+    );
+    // The effects answer it as not made; that late answer changes nothing.
+    let mut late = asked.answer_with(&app, &mut model, "/x/clip.mp4", ThumbnailOutcome::Retry);
+    assert!(
+        waits(&mut late.cmd).is_empty(),
+        "no retry for what was forgotten"
+    );
+    assert_eq!(animation_of(&app, &model, "clip.mp4"), "");
+
+    // Back on the tile: asked for again at once.
+    let entered = hover(&app, &mut model, tab, 0, true);
+    assert_eq!(rest(&app, &mut model, entered).requests.len(), 1);
+}
+
+#[test]
+fn a_changed_file_shows_its_old_thumbnail_until_the_new_one_comes() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    let mut first = open_media(&app, &mut model, tab, "/x", &[media("photo.jpg", 1)]);
+    let _ = first.answer(&app, &mut model, "/x/photo.jpg", Some("/cache/old.jpg"));
+    let mut changed = open_media(&app, &mut model, tab, "/x", &[media("photo.jpg", 2)]);
+    assert_eq!(changed.requests.len(), 1);
+    assert_eq!(
+        thumbnail_of(&app, &model, "photo.jpg"),
+        "/cache/old.jpg",
+        "no icon in between"
+    );
+    let _ = changed.answer(&app, &mut model, "/x/photo.jpg", Some("/cache/new.jpg"));
+    assert_eq!(thumbnail_of(&app, &model, "photo.jpg"), "/cache/new.jpg");
+}
+
+#[test]
+fn icon_sizes_share_the_grid_sizes_thumbnails_are_made_at() {
+    let edges = [
+        IconSize::Small,
+        IconSize::Medium,
+        IconSize::Large,
+        IconSize::ExtraLarge,
+    ]
+    .map(thumbnails::grid_edge_for);
+    assert_eq!(edges, [160, 160, 160, 240]);
 }
 
 #[test]

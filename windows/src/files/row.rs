@@ -108,13 +108,15 @@ pub struct Row {
     on_drag: Callback<u32>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum RowMessage {
     Pressed(PointerEventInfo),
     Released,
     /// The press has moved far enough to drag the row.
     Dragged,
     Hovered(bool),
+    /// The thumbnail file the row was given couldn't be read.
+    Unreadable(String),
 }
 
 /// The fill behind an entry: marked when selected, lighter under the pointer.
@@ -193,6 +195,8 @@ impl Component for Row {
                 self.held = None;
                 self.on_drag.call(self.index);
             }
+            // Cleared from the cache since: the core makes it again.
+            RowMessage::Unreadable(file) => self.core.send(Event::ThumbnailUnreadable { file }),
         }
     }
 
@@ -288,7 +292,11 @@ impl Component for Row {
                             .corner_radius(1.5)
                             .background(mark)
                             .vertical_alignment(VerticalAlignment::Center),
-                        super::tagged_icon(row, 16.0, 6.0).grid_column(1),
+                        super::tagged_icon(row, 16.0, 6.0, {
+                            let file = row.thumbnail.clone();
+                            context.callback(move |()| RowMessage::Unreadable(file.clone()))
+                        })
+                        .grid_column(1),
                         Grid::new()
                             .grid_column(2)
                             .columns(lengths(&input.cells))

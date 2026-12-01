@@ -11,7 +11,7 @@
 //! inspector always, on a grid tile once the pointer has rested on it for
 //! [`HOVER_MILLIS`], and on the one selected tile when
 //! `Settings::animate_selected_previews` is on.
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crux_core::Command;
@@ -28,8 +28,11 @@ use crate::DisplayType;
 use crate::listing::kinds::{MediaKind, media_kind};
 use crate::listing::{DirEntryMetaData, EntryType};
 
-/// Thumbnails asked for and not answered yet, at most.
+/// Still thumbnails asked for and not answered yet, at most.
 const IN_FLIGHT: usize = 8;
+/// Animated previews asked for and not answered yet, at most: each is long
+/// work, and must not hold up the stills of the rows in view.
+const IN_FLIGHT_ANIMATED: usize = 1;
 /// Thumbnails remembered at most; the oldest go first.
 const KEPT: usize = 4096;
 /// A list row's thumbnail edge, in pixels, as egui's.
@@ -38,6 +41,10 @@ pub const LIST_EDGE: u32 = 64;
 pub const PREVIEW_EDGE: u32 = 480;
 /// Pixels per point on the displays thumbnails are made for.
 const SCALE: u32 = 2;
+/// The sizes grid thumbnails are made at, as egui's: icon sizes share them,
+/// so changing the icon size reuses what was made, and the shells share the
+/// cache with egui.
+const GRID_TIERS: [u32; 4] = [160, 240, 360, 480];
 /// How long the pointer rests on a tile before it plays, as egui's.
 pub const HOVER_MILLIS: u64 = 250;
 
@@ -58,6 +65,27 @@ pub struct Thumbnail {
 
 impl Operation for Thumbnail {
     type Output = ThumbnailOutcome;
+}
+
+/// Which thumbnail: of the file at `path`, at `edge`, animated or not.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ThumbnailKey {
+    pub path: String,
+    pub edge: u32,
+    pub animated: bool,
+}
+
+/// Stops making the thumbnails `keys` name, asked for and no longer wanted
+/// (scrolled out of view, the pointer moved on): a queued one is dropped
+/// and a running one cancelled. Each is still answered, as
+/// [`ThumbnailOutcome::Retry`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgetThumbnails {
+    pub keys: Vec<ThumbnailKey>,
+}
+
+impl Operation for ForgetThumbnails {
+    type Output = ();
 }
 
 /// What became of a thumbnail asked for. Opaque to facet: it never leaves
@@ -135,6 +163,16 @@ enum State {
     Due,
 }
 
+impl From<Key> for ThumbnailKey {
+    fn from(key: Key) -> Self {
+        Self {
+            path: key.path,
+            edge: key.edge,
+            animated: key.animated,
+        }
+    }
+}
+
 /// A thumbnail and the version of the file it is for: its revision, size
 /// and, for a video's poster, the frame chosen for it.
 #[derive(Clone, Debug)]
@@ -145,14 +183,25 @@ struct Known {
     state: State,
     /// Attempts in a row that ended in [`ThumbnailOutcome::Retry`].
     retries: u32,
+    /// Which request this is, so a late answer to an earlier one (asked for,
+    /// forgotten, asked for again) is told apart.
+    attempt: u64,
+    /// The file made for an earlier version, shown until this one's comes,
+    /// instead of the icon.
+    previous: Option<String>,
+    /// The pass that last wanted it, for forgetting the least used first.
+    used: u64,
 }
 
 #[derive(Default)]
 pub(super) struct Thumbnails {
     known: HashMap<Key, Known>,
-    /// Keys in the order they were first asked for.
-    order: VecDeque<Key>,
+    /// Passes over what is wanted so far.
+    pass: u64,
+    /// The attempt the last request was.
+    attempts: u64,
     in_flight: usize,
+    in_flight_animated: usize,
     /// The frames chosen as videos' thumbnails, as the effects keep them.
     choices: HashMap<String, ChosenFrame>,
 }
@@ -225,11 +274,39 @@ impl Thumbnails {
         ((known.revision, known.size, known.frame) == current).then_some(&known.state)
     }
 
-    fn file_of(&self, path: &str, edge: u32, animated: bool, meta: &DirEntryMetaData) -> String {
-        match self.state(path, edge, animated, meta) {
-            Some(State::Made(file)) => file.clone(),
-            _ => String::new(),
+    /// The file to draw: this version's, or while it is made, the earlier
+    /// version's.
+    fn shown_file(
+        &self,
+        path: &str,
+        edge: u32,
+        animated: bool,
+        meta: &DirEntryMetaData,
+    ) -> Option<&String> {
+        let known = self.known.get(&Key {
+            path: path.to_owned(),
+            edge,
+            animated,
+        })?;
+        let current = (
+            meta.source_revision,
+            meta.size,
+            self.frame_of(path, animated, meta.source_revision, meta.size),
+        );
+        if (known.revision, known.size, known.frame) != current {
+            return None;
         }
+        match &known.state {
+            State::Made(file) => Some(file),
+            State::Asked | State::Waiting | State::Due => known.previous.as_ref(),
+            State::Failed => None,
+        }
+    }
+
+    fn file_of(&self, path: &str, edge: u32, animated: bool, meta: &DirEntryMetaData) -> String {
+        self.shown_file(path, edge, animated, meta)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// The image file for a row, or "" while there is none.
@@ -246,29 +323,35 @@ impl Thumbnails {
         if !wants_thumbnail(path, meta) {
             return PreviewState::None;
         }
+        if let Some(file) = self.shown_file(path, PREVIEW_EDGE, false, meta) {
+            return PreviewState::Ready(file.clone());
+        }
         match self.state(path, PREVIEW_EDGE, false, meta) {
-            Some(State::Made(file)) => PreviewState::Ready(file.clone()),
             Some(State::Failed) => PreviewState::Unavailable,
-            Some(State::Asked | State::Waiting | State::Due) | None => PreviewState::Loading,
+            _ => PreviewState::Loading,
         }
     }
 
-    /// Forgets the oldest answered thumbnails beyond [`KEPT`].
+    /// Forgets the thumbnails wanted longest ago beyond [`KEPT`], a quarter
+    /// over it at a time so this runs rarely; those asked for stay.
     fn trim(&mut self) {
-        while self.known.len() > KEPT {
-            let Some(key) = self.order.pop_front() else {
-                return;
-            };
-            if self
-                .known
-                .get(&key)
-                .is_some_and(|known| known.state == State::Asked)
-            {
-                self.order.push_back(key);
-                continue;
-            }
-            self.known.remove(&key);
+        if self.known.len() <= KEPT + KEPT / 4 {
+            return;
         }
+        let mut used: Vec<u64> = self
+            .known
+            .values()
+            .filter(|known| known.state != State::Asked)
+            .map(|known| known.used)
+            .collect();
+        let excess = (self.known.len() - KEPT).min(used.len());
+        if excess == 0 {
+            return;
+        }
+        let (_, newest_dropped, _) = used.select_nth_unstable(excess - 1);
+        let newest_dropped = *newest_dropped;
+        self.known
+            .retain(|_, known| known.state == State::Asked || known.used > newest_dropped);
     }
 }
 
@@ -281,12 +364,22 @@ pub(super) fn plays(path: &str, meta: &DirEntryMetaData) -> bool {
         && media_kind(Path::new(path)).is_some_and(MediaKind::is_animated)
 }
 
-/// The edge a tab's rows are drawn at, in pixels.
-pub(super) const fn row_edge(tab: &Tab, model: &Model) -> u32 {
+/// The edge a tab's rows are made at, in pixels: a list's, or the smallest
+/// grid tier the icons fit in.
+pub(super) fn row_edge(tab: &Tab, model: &Model) -> u32 {
     match tab.view.display {
         DisplayType::List => LIST_EDGE,
-        DisplayType::Icons => model.settings.icon_size.points() * SCALE,
+        DisplayType::Icons => grid_edge_for(model.settings.icon_size),
     }
+}
+
+/// The edge grid thumbnails are made at for icons of `size`.
+pub(super) fn grid_edge_for(size: super::IconSize) -> u32 {
+    let drawn = size.points() * SCALE;
+    GRID_TIERS
+        .into_iter()
+        .find(|tier| *tier >= drawn)
+        .unwrap_or(PREVIEW_EDGE)
 }
 
 impl Tab {
@@ -364,12 +457,11 @@ impl Tab {
 
 impl DirFleet {
     /// Asks for the thumbnails the shown tabs and the inspector need and
-    /// don't have, up to [`IN_FLIGHT`] at once: what plays first, then the
-    /// inspector's preview, then the rows in view.
+    /// don't have, up to [`IN_FLIGHT`] stills and [`IN_FLIGHT_ANIMATED`]
+    /// animated at once: what plays first, then the inspector's preview,
+    /// then the rows in view. What was asked for and is no longer wanted is
+    /// forgotten, so the effects drop it instead of making it.
     pub(super) fn request_thumbnails(model: &mut Model) -> Command<Effect, Event> {
-        if model.thumbnails.in_flight >= IN_FLIGHT {
-            return Command::done();
-        }
         let selected = model.settings.animate_selected_previews;
         let mut wanted = Vec::new();
         for window in &model.windows {
@@ -392,53 +484,90 @@ impl DirFleet {
             }
         }
         let thumbnails = &mut model.thumbnails;
+        thumbnails.pass += 1;
+        let pass = thumbnails.pass;
         let mut commands = Vec::new();
+        let mut seen = HashSet::with_capacity(wanted.len());
         for request in wanted {
-            if thumbnails.in_flight >= IN_FLIGHT {
-                break;
-            }
             let key = Key {
                 path: request.path.clone(),
                 edge: request.edge,
                 animated: request.animated,
             };
+            if !seen.insert(key.clone()) {
+                continue;
+            }
             let frame = thumbnails.frame_of(
                 &request.path,
                 request.animated,
                 request.revision,
                 request.size,
             );
-            let asked = Known {
-                revision: request.revision,
-                size: request.size,
-                frame,
-                state: State::Asked,
-                retries: 0,
+            let room = if request.animated {
+                thumbnails.in_flight_animated < IN_FLIGHT_ANIMATED
+            } else {
+                thumbnails.in_flight < IN_FLIGHT
             };
+            let attempt = thumbnails.attempts + 1;
             match thumbnails.known.get_mut(&key) {
                 Some(known)
                     if (known.revision, known.size, known.frame)
                         == (request.revision, request.size, frame) =>
                 {
+                    known.used = pass;
                     // Asked, made or failed already; a retry once it is due.
-                    if known.state != State::Due {
+                    if known.state != State::Due || !room {
                         continue;
                     }
                     known.state = State::Asked;
+                    known.attempt = attempt;
                 }
-                Some(known) => *known = asked,
+                _ if !room => continue,
+                Some(known) => {
+                    // A new version: the earlier one's file shows until
+                    // this one's comes.
+                    let previous = match &known.state {
+                        State::Made(file) => Some(file.clone()),
+                        _ => known.previous.take(),
+                    };
+                    *known = Known {
+                        revision: request.revision,
+                        size: request.size,
+                        frame,
+                        state: State::Asked,
+                        retries: 0,
+                        attempt,
+                        previous,
+                        used: pass,
+                    };
+                }
                 None => {
-                    thumbnails.known.insert(key.clone(), asked);
-                    thumbnails.order.push_back(key);
+                    thumbnails.known.insert(
+                        key,
+                        Known {
+                            revision: request.revision,
+                            size: request.size,
+                            frame,
+                            state: State::Asked,
+                            retries: 0,
+                            attempt,
+                            previous: None,
+                            used: pass,
+                        },
+                    );
                 }
             }
-            thumbnails.in_flight += 1;
+            thumbnails.attempts = attempt;
+            if request.animated {
+                thumbnails.in_flight_animated += 1;
+            } else {
+                thumbnails.in_flight += 1;
+            }
             let Thumbnail {
                 path,
                 edge,
-                revision,
-                size,
                 animated,
+                ..
             } = request.clone();
             commands.push(
                 Command::request_from_shell(request).then_send(move |outcome| {
@@ -446,12 +575,30 @@ impl DirFleet {
                         path,
                         edge,
                         animated,
-                        revision,
-                        size,
-                        frame,
+                        attempt,
                         outcome,
                     }
                 }),
+            );
+        }
+        // Asked for and wanted no more: the effects drop or cancel them, and
+        // they are asked for afresh if they come back into view. Their slots
+        // free when the effects answer.
+        let forgotten: Vec<Key> = thumbnails
+            .known
+            .iter()
+            .filter(|(key, known)| known.state == State::Asked && !seen.contains(*key))
+            .map(|(key, _)| key.clone())
+            .collect();
+        if !forgotten.is_empty() {
+            for key in &forgotten {
+                thumbnails.known.remove(key);
+            }
+            commands.push(
+                Command::notify_shell(ForgetThumbnails {
+                    keys: forgotten.into_iter().map(ThumbnailKey::from).collect(),
+                })
+                .into(),
             );
         }
         thumbnails.trim();
@@ -469,14 +616,12 @@ impl DirFleet {
         known.state = State::Waiting;
         known.retries = known.retries.saturating_add(1);
         let millis = retry_millis(known.retries);
-        let (revision, size, frame) = (known.revision, known.size, known.frame);
+        let attempt = known.attempt;
         Command::request_from_shell(Delay { millis }).then_send(move |()| Event::ThumbnailDue {
             path: key.path,
             edge: key.edge,
             animated: key.animated,
-            revision,
-            size,
-            frame,
+            attempt,
         })
     }
 
@@ -488,12 +633,14 @@ impl DirFleet {
                 path,
                 edge,
                 animated,
-                revision,
-                size,
-                frame,
+                attempt,
                 outcome,
             } => {
-                thumbnails.in_flight = thumbnails.in_flight.saturating_sub(1);
+                if animated {
+                    thumbnails.in_flight_animated = thumbnails.in_flight_animated.saturating_sub(1);
+                } else {
+                    thumbnails.in_flight = thumbnails.in_flight.saturating_sub(1);
+                }
                 let Some(known) = thumbnails.known.get_mut(&Key {
                     path: path.clone(),
                     edge,
@@ -501,15 +648,17 @@ impl DirFleet {
                 }) else {
                     return Command::done();
                 };
-                // An answer for an older version of the file, or for the
-                // frame chosen before, is dropped.
-                if (known.revision, known.size, known.frame) != (revision, size, frame) {
+                // An answer to an earlier request (for an older version of
+                // the file, the frame chosen before, or one forgotten since)
+                // is dropped.
+                if known.attempt != attempt || known.state != State::Asked {
                     return Command::done();
                 }
                 match outcome {
                     ThumbnailOutcome::Made(file) => {
                         known.state = State::Made(file);
                         known.retries = 0;
+                        known.previous = None;
                         render()
                     }
                     ThumbnailOutcome::Failed => {
@@ -542,15 +691,13 @@ impl DirFleet {
                 path,
                 edge,
                 animated,
-                revision,
-                size,
-                frame,
+                attempt,
             } => {
                 if let Some(known) = thumbnails.known.get_mut(&Key {
                     path,
                     edge,
                     animated,
-                }) && (known.revision, known.size, known.frame) == (revision, size, frame)
+                }) && known.attempt == attempt
                     && known.state == State::Waiting
                 {
                     known.state = State::Due;
@@ -593,8 +740,6 @@ impl DirFleet {
                     thumbnails
                         .known
                         .retain(|_, known| known.state != State::Failed);
-                    let known = &thumbnails.known;
-                    thumbnails.order.retain(|key| known.contains_key(key));
                     model.media.retry_unread();
                 }
                 Self::toast(model, notice.kind, notice.text)

@@ -416,6 +416,7 @@ impl Handlers {
             }
             Effect::LoadState(request) => self.storage.load(request),
             Effect::Thumbnail(request) => self.thumbnails.make(request),
+            Effect::ForgetThumbnails(request) => self.thumbnails.forget(&request.operation.keys),
             Effect::MediaNotices(request) => (self.notices)(request),
             Effect::Clock(request) => (self.clock)(request),
             Effect::DiskAccessCheck(mut request) => (self.answer_access)(&mut request),

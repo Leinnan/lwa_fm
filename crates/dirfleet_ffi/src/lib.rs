@@ -89,6 +89,7 @@ impl Effect {
             | App::StopHash(_)
             | App::ReadSidecar(_)
             | App::Thumbnail(_)
+            | App::ForgetThumbnails(_)
             | App::ThumbnailChoice(_)
             | App::PickerTiming(_)
             | App::PickerFrame(_)

@@ -368,6 +368,10 @@ pub fn cached_poster(source: &SourceKey, edge: u32, cancel: &AtomicBool) -> Opti
             .get(&(source.clone(), tier))
             .cloned();
         let sample = memory.or_else(|| disk_poster(source, tier)).or_else(|| {
+            // Overviews are only made at the grid sizes.
+            if !OVERVIEW_TIERS.contains(&tier) {
+                return None;
+            }
             let spec = PreviewSpec::new(tier);
             let path = preview_cache_path(source, spec, AnimatedSourceKind::Video);
             let bytes = cache::read_overview_first(&path, MAX_ENTRY).ok()?;
@@ -621,6 +625,9 @@ fn frame_at(
     Ok(sample.frame)
 }
 
+/// The sizes overviews are made at ([`PreviewSpec::for_display`]).
+const OVERVIEW_TIERS: [u32; 4] = [160, 240, 360, MAX_EDGE];
+
 /// How long after its last write a file is left alone, as the hash cache
 /// does.
 pub const SETTLING: Duration = Duration::from_secs(3);
@@ -743,7 +750,7 @@ impl PreviewSpec {
     }
     pub fn for_display(edge: f32) -> Self {
         Self::new(
-            [160, 240, 360, MAX_EDGE]
+            OVERVIEW_TIERS
                 .into_iter()
                 .find(|tier| *tier as f32 >= edge)
                 .unwrap_or(MAX_EDGE),
@@ -1510,6 +1517,18 @@ pub fn poster_cached_to(
     if let Some(sample) = cached_poster(source, edge, cancel) {
         return Ok(sample.frame);
     }
+    generate_poster(source, edge, cancel, cache_path)
+}
+
+/// Like [`poster_cached_to`], for a caller that looked in the cache
+/// already: it is not read again, beyond what was made this session.
+pub fn generate_poster(
+    source: &SourceKey,
+    edge: u32,
+    cancel: &AtomicBool,
+    cache_path: Option<PathBuf>,
+) -> Result<DecodedImage, MediaError> {
+    process::check(cancel, Instant::now() + super::THUMBNAIL_DEADLINE)?;
     // Waiting behind other videos doesn't count against this one's budget,
     // and whoever had the turn before may have made this very poster.
     let _turn = process::OperationPermit::acquire(cancel)?;
@@ -2161,7 +2180,11 @@ pub fn decode_gif(
     Ok(animation)
 }
 
-const MAX_WRITE_BYTES: usize = 16 * 1024 * 1024;
+/// Decoded bytes waiting to be written. A 480 px overview is about 6 MB of
+/// pixels (shared with what is shown, so mostly not extra), so this keeps
+/// ten waiting instead of two, which dropped overviews to be sampled again
+/// next session.
+const MAX_WRITE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_WRITES: usize = 64;
 pub static WRITES_DROPPED: AtomicU64 = AtomicU64::new(0);
 pub static WRITES_COALESCED: AtomicU64 = AtomicU64::new(0);
