@@ -94,6 +94,17 @@ pub enum Location {
     },
 }
 
+/// A server's or an archive's path in its own `/` separators. On Windows a
+/// path made with `Path` (a joined name, a name changed in a rename) has
+/// `\` where the URL needs `/`; elsewhere `\` can be part of a name.
+fn in_slashes(path: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(windows) && path.contains('\\') {
+        std::borrow::Cow::Owned(path.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    }
+}
+
 impl Location {
     /// Reads a location from its text. Text that is not a server or archive
     /// location is a path on this machine, so this never fails.
@@ -108,6 +119,8 @@ impl Location {
             let rest = text.strip_prefix(scheme.as_str())?.strip_prefix("://")?;
             Some((scheme, rest))
         })?;
+        let rest = in_slashes(rest);
+        let rest = rest.as_ref();
         let (connection, path) = rest
             .find('/')
             .map_or((rest, ""), |index| rest.split_at(index));
@@ -129,7 +142,7 @@ impl Location {
         }
         Some(Self::Archive {
             outer: Box::new(Self::parse(&unescape(outer))),
-            inner: inner.trim_matches('/').to_owned(),
+            inner: in_slashes(inner).trim_matches('/').to_owned(),
         })
     }
 
@@ -387,6 +400,29 @@ mod tests {
             assert_eq!(location, local(path));
             assert_eq!(location.as_local(), Some(path));
             assert_eq!(location.to_string(), path);
+        }
+    }
+
+    /// A name joined or renamed with `Path` on Windows has a `\` before it;
+    /// elsewhere a `\` belongs to the name.
+    #[test]
+    fn a_path_made_with_windows_separators_still_names_the_server_file() {
+        let location = Location::parse("sftp://c1\\docs\\uploaded.txt");
+        let expected = if cfg!(windows) {
+            "/docs/uploaded.txt"
+        } else {
+            "/"
+        };
+        match location {
+            Location::Remote {
+                connection, path, ..
+            } if cfg!(windows) => {
+                assert_eq!((connection.as_str(), path.as_str()), ("c1", expected));
+            }
+            Location::Remote { connection, .. } => {
+                assert_eq!(connection, "c1\\docs\\uploaded.txt");
+            }
+            other => panic!("not a server location: {other:?}"),
         }
     }
 

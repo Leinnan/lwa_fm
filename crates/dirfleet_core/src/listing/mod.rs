@@ -308,7 +308,16 @@ impl EntryRef<'_> {
     pub fn full_path_string(&self) -> String {
         let mut s = String::with_capacity(self.dir.len() + 1 + self.file_name.len());
         s.push_str(self.dir);
-        s.push(std::path::MAIN_SEPARATOR);
+        // A server's folder is a URL, joined with `/` on every system; a
+        // root (`C:\`, `/`, `sftp://host/`) already ends in its separator.
+        let separator = if self.dir.contains("://") {
+            '/'
+        } else {
+            std::path::MAIN_SEPARATOR
+        };
+        if !self.dir.ends_with(['/', std::path::MAIN_SEPARATOR]) {
+            s.push(separator);
+        }
         s.push_str(self.file_name);
         s
     }
@@ -905,6 +914,33 @@ mod tests {
             .map(|name| DirEntry::test_new(&format!("/a/{name}")))
             .collect();
         Listing::from_entries(&entries)
+    }
+
+    #[test]
+    fn a_path_is_joined_with_its_folder_s_own_separator_once() {
+        let entry = |dir: &str| DirEntry {
+            meta: EntryType::File.into(),
+            dir: Arc::from(dir),
+            file_name: "a.txt".into(),
+        };
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(
+            entry("sftp://c1/").full_path_string(),
+            "sftp://c1/a.txt",
+            "a server's root"
+        );
+        assert_eq!(
+            entry("sftp://c1/docs").full_path_string(),
+            "sftp://c1/docs/a.txt",
+            "a server's folder, on every system"
+        );
+        let root = format!("C:{sep}");
+        assert_eq!(entry(&root).full_path_string(), format!("C:{sep}a.txt"));
+        let folder = format!("{sep}x");
+        assert_eq!(
+            entry(&folder).full_path_string(),
+            format!("{sep}x{sep}a.txt")
+        );
     }
 
     #[test]
