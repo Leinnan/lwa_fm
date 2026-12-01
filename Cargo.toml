@@ -38,7 +38,8 @@ homepage = "https://github.com/Leinnan/lwa_fm"
 [profile.release]
 opt-level = 3
 codegen-units = 1
-panic = 'abort'
+# Panics unwind (the default), so a decoder that panics on one corrupt file
+# fails that file's thumbnail instead of closing the app: workers catch it.
 lto = "fat"
 strip = true
 

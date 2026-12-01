@@ -92,9 +92,19 @@ pub(crate) fn note_write(path: &Path) {
 }
 
 pub fn atomic_save_bytes(bytes: &[u8], path: &Path) -> bool {
+    let published = publish_bytes(bytes, path);
+    if published {
+        note_write(path);
+    }
+    published
+}
+
+/// Writes `bytes` to `path` through a temporary file, so a reader never sees
+/// half of it, without [`note_write`]: for writers that publish while
+/// holding a lock and note the write once they let go.
+pub fn publish_bytes(bytes: &[u8], path: &Path) -> bool {
     let tmp = atomic_temp_path(path, "bin");
     if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, path).is_ok() {
-        note_write(path);
         true
     } else {
         let _ = fs::remove_file(tmp);
@@ -120,7 +130,15 @@ pub fn maybe_maintain() {
     let spawned = std::thread::Builder::new()
         .name("dirfleet_cache_maintenance".into())
         .spawn(|| {
-            maintain(&thumbnail_cache_dir(), 512 * 1024 * 1024, 384 * 1024 * 1024);
+            let swept = std::panic::catch_unwind(|| {
+                maintain(&thumbnail_cache_dir(), 512 * 1024 * 1024, 384 * 1024 * 1024);
+            });
+            if let Err(panic) = swept {
+                log::warn!(
+                    "thumbnail cache maintenance panicked: {}",
+                    super::process::panic_message(panic.as_ref())
+                );
+            }
             MAINTENANCE_RUNNING.store(false, Ordering::Release);
         });
     if spawned.is_err() {
@@ -442,15 +460,24 @@ pub fn encode_thumbnail(image: &image::DynamicImage) -> Option<(Vec<u8>, &'stati
 /// Writes bytes from [`encode_thumbnail`] next to `cache_path` (which names
 /// the `.jpg` variant), replacing the other variant if there was one.
 pub fn atomic_write_thumbnail(cache_path: &Path, bytes: &[u8], ext: &str) {
+    if let Some(target) = publish_thumbnail(cache_path, bytes, ext) {
+        note_write(&target);
+    }
+}
+
+/// [`atomic_write_thumbnail`] without [`note_write`] (see [`publish_bytes`]):
+/// the file written, if it was.
+pub fn publish_thumbnail(cache_path: &Path, bytes: &[u8], ext: &str) -> Option<PathBuf> {
     let target = cache_path.with_extension(ext);
     let tmp = atomic_temp_path(&target, ext);
     if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, &target).is_ok() {
-        note_write(&target);
         let other = if ext == "png" { "jpg" } else { "png" };
         let _ = fs::remove_file(cache_path.with_extension(other));
+        Some(target)
     } else {
         log::debug!("could not write thumbnail cache {}", target.display());
         let _ = fs::remove_file(&tmp);
+        None
     }
 }
 

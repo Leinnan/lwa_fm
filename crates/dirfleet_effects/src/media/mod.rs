@@ -288,14 +288,23 @@ pub fn thumbnail_for_source(
                 }
                 Err(error) => return Err(error),
             };
-            if cacheable && source.unchanged() {
-                // Encode before taking the publication lock; hold it only to
-                // check the source is still current and to rename the file.
-                if let Some((bytes, ext)) = cache::encode_thumbnail(&image) {
-                    let _publication = video::PUBLICATION.lock().expect("asset publication");
-                    if source.unchanged() {
-                        cache::atomic_write_thumbnail(&path, &bytes, ext);
-                    }
+            // Encoded, and the disk asked, before the publication lock, which
+            // the interface takes too; under it only an invalidation since
+            // (in memory) is checked.
+            if cacheable
+                && let Some((bytes, ext)) = cache::encode_thumbnail(&image)
+                && source.unchanged()
+            {
+                let publication = video::PUBLICATION
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let written = source
+                    .current()
+                    .then(|| cache::publish_thumbnail(&path, &bytes, ext))
+                    .flatten();
+                drop(publication);
+                if let Some(written) = written {
+                    cache::note_write(&written);
                 }
             }
             decode::decoded_from_dynamic(&image, name)
@@ -416,15 +425,22 @@ fn generate_shell_poster(
     cacheable: bool,
 ) -> Option<DecodedImage> {
     static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
-    if IN_FLIGHT.load(AtomicOrdering::Acquire) > MAX_STUCK_SHELL_CALLS {
+    // Counted in only while there is room, in one step: two workers can't
+    // both take the last place.
+    let room = IN_FLIGHT.fetch_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |calls| {
+        (calls <= MAX_STUCK_SHELL_CALLS).then_some(calls + 1)
+    });
+    if room.is_err() {
         return None;
     }
-    IN_FLIGHT.fetch_add(1, AtomicOrdering::AcqRel);
     let (sender, receiver) = mpsc::channel();
     let source = source_path.to_path_buf();
     thread::spawn(move || {
-        let _ = sender.send(shell_thumbnail_image(&source, edge, false));
+        // Counted out even when a thumbnail handler panics, or the Shell
+        // would be given up on for good.
+        let made = std::panic::catch_unwind(|| shell_thumbnail_image(&source, edge, false));
         IN_FLIGHT.fetch_sub(1, AtomicOrdering::AcqRel);
+        let _ = sender.send(made.ok().flatten());
     });
     let image = receiver
         .recv_timeout(SHELL_GENERATION_TIMEOUT)

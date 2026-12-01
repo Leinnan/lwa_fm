@@ -103,7 +103,9 @@ static SOURCE_GENERATIONS: LazyLock<Mutex<SourceGenerations>> = LazyLock::new(||
     })
 });
 fn source_generation(path: &Path) -> u64 {
-    let mut state = SOURCE_GENERATIONS.lock().expect("source generations");
+    let mut state = SOURCE_GENERATIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let mut generation = state.floor.max(state.files.get(path).copied().unwrap_or(0));
     for ancestor in path.ancestors() {
         generation = generation.max(state.directories.get(ancestor).copied().unwrap_or(0));
@@ -111,7 +113,9 @@ fn source_generation(path: &Path) -> u64 {
     generation
 }
 fn retire_generations(paths: &[PathBuf], directories: bool) {
-    let mut state = SOURCE_GENERATIONS.lock().expect("source generations");
+    let mut state = SOURCE_GENERATIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     for path in paths {
         state.next += 1;
         let next = state.next;
@@ -136,10 +140,13 @@ fn retire_generations(paths: &[PathBuf], directories: bool) {
 // Serialize invalidation with publication, so a cancelled writer cannot recreate stale entries.
 pub static PUBLICATION: Mutex<()> = Mutex::new(());
 pub fn backend_revision() -> u64 {
-    BACKEND.lock().expect("backend identity").revision
+    BACKEND
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .revision
 }
 fn backend_command(probe: bool) -> Command {
-    let backend = BACKEND.lock().expect("backend identity");
+    let backend = BACKEND.lock().unwrap_or_else(PoisonError::into_inner);
     Command::new(if probe {
         &backend.ffprobe
     } else {
@@ -150,22 +157,35 @@ fn backend_command(probe: bool) -> Command {
 /// missing, looks again (a download may have finished) and otherwise starts
 /// the one-per-session download.
 pub fn tool_paths() -> (PathBuf, PathBuf) {
-    let missing = !BACKEND.lock().expect("backend identity").ffmpeg.is_file();
+    let missing = !BACKEND
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .ffmpeg
+        .is_file();
     if missing {
         refresh_backend();
         #[cfg(not(any(test, feature = "test-support")))]
-        if !BACKEND.lock().expect("backend identity").ffmpeg.is_file() {
+        if !BACKEND
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ffmpeg
+            .is_file()
+        {
             prepare_backend_async();
         }
     }
-    let backend = BACKEND.lock().expect("backend identity");
+    let backend = BACKEND.lock().unwrap_or_else(PoisonError::into_inner);
     (backend.ffmpeg.clone(), backend.ffprobe.clone())
 }
 /// Where `FFmpeg` is, without downloading it when it isn't there.
 #[must_use]
 pub fn installed_ffmpeg() -> Option<PathBuf> {
     refresh_backend();
-    let ffmpeg = BACKEND.lock().expect("backend identity").ffmpeg.clone();
+    let ffmpeg = BACKEND
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .ffmpeg
+        .clone();
     ffmpeg.is_file().then_some(ffmpeg)
 }
 fn refresh_backend() {
@@ -173,21 +193,32 @@ fn refresh_backend() {
 }
 
 fn apply_backend(resolved: BackendIdentity) {
-    let mut backend = BACKEND.lock().expect("backend identity");
+    let mut backend = BACKEND.lock().unwrap_or_else(PoisonError::into_inner);
     if backend.revision != resolved.revision {
         *backend = resolved;
         drop(backend);
-        PROBES.lock().expect("probe cache").clear();
-        POSTERS.lock().expect("poster cache").clear();
-        CHOSEN.lock().expect("chosen poster cache").clear();
-        *HDR_CAPABILITIES.lock().expect("HDR capabilities") = None;
+        PROBES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        POSTERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        CHOSEN
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        *HDR_CAPABILITIES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         BACKEND_EPOCH.fetch_add(1, Ordering::Release);
     }
 }
 #[cfg(not(any(test, feature = "test-support")))]
 pub fn check_backend_async() {
     static CHECKED: Mutex<Option<Instant>> = Mutex::new(None);
-    let mut checked = CHECKED.lock().expect("backend refresh interval");
+    let mut checked = CHECKED.lock().unwrap_or_else(PoisonError::into_inner);
     if checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(30)) {
         *checked = Some(Instant::now());
         drop(checked);
@@ -196,7 +227,7 @@ pub fn check_backend_async() {
 }
 
 pub fn invalidate_sources(paths: &[PathBuf], directories: bool) {
-    let _publication = PUBLICATION.lock().expect("asset publication");
+    let _publication = PUBLICATION.lock().unwrap_or_else(PoisonError::into_inner);
     retire_generations(paths, directories);
     let matches = |source: &SourceKey| {
         paths.iter().any(|path| {
@@ -207,7 +238,7 @@ pub fn invalidate_sources(paths: &[PathBuf], directories: bool) {
             }
         })
     };
-    let mut probes = PROBES.lock().expect("probe cache");
+    let mut probes = PROBES.lock().unwrap_or_else(PoisonError::into_inner);
     let keys: Vec<_> = probes
         .iter()
         .filter(|(source, _)| matches(source))
@@ -217,7 +248,7 @@ pub fn invalidate_sources(paths: &[PathBuf], directories: bool) {
         probes.pop(&source);
     }
     drop(probes);
-    let mut posters = POSTERS.lock().expect("poster cache");
+    let mut posters = POSTERS.lock().unwrap_or_else(PoisonError::into_inner);
     let keys: Vec<_> = posters
         .iter()
         .filter(|((source, _), _)| matches(source))
@@ -227,7 +258,7 @@ pub fn invalidate_sources(paths: &[PathBuf], directories: bool) {
         posters.pop(&key);
     }
     drop(posters);
-    let mut chosen = CHOSEN.lock().expect("chosen poster cache");
+    let mut chosen = CHOSEN.lock().unwrap_or_else(PoisonError::into_inner);
     let keys: Vec<_> = chosen
         .iter()
         .filter(|((source, _, _), _)| matches(source))
@@ -261,7 +292,7 @@ pub static POSTERS: LazyLock<Mutex<LruCache<(SourceKey, u32), Sample>>> = LazyLo
 });
 
 fn remember_poster(source: &SourceKey, edge: u32, sample: &Sample) {
-    let mut posters = POSTERS.lock().expect("poster cache mutex");
+    let mut posters = POSTERS.lock().unwrap_or_else(PoisonError::into_inner);
     posters.push((source.clone(), edge), sample.clone());
     while posters
         .iter()
@@ -319,7 +350,7 @@ pub fn cached_poster(source: &SourceKey, edge: u32, cancel: &AtomicBool) -> Opti
     tiers.extend(
         POSTERS
             .lock()
-            .expect("poster cache")
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter(|((key, tier), _)| key == source && *tier >= edge)
             .map(|((_, tier), _)| *tier),
@@ -333,7 +364,7 @@ pub fn cached_poster(source: &SourceKey, edge: u32, cancel: &AtomicBool) -> Opti
         }
         let memory = POSTERS
             .lock()
-            .expect("poster cache")
+            .unwrap_or_else(PoisonError::into_inner)
             .get(&(source.clone(), tier))
             .cloned();
         let sample = memory.or_else(|| disk_poster(source, tier)).or_else(|| {
@@ -415,7 +446,7 @@ fn remembered_chosen(source: &SourceKey, edge: u32, at: Duration) -> Option<Deco
 pub fn remember_chosen(source: &SourceKey, edge: u32, at: Duration, frame: &DecodedImage) {
     CHOSEN
         .lock()
-        .expect("chosen poster cache")
+        .unwrap_or_else(PoisonError::into_inner)
         .push((source.clone(), edge, millis(at)), frame.clone());
 }
 
@@ -481,7 +512,7 @@ fn cached_chosen_frame(
     // The smallest remembered frame that is at least as large.
     let memory = CHOSEN
         .lock()
-        .expect("chosen poster cache")
+        .unwrap_or_else(PoisonError::into_inner)
         .iter()
         .filter(|((key, tier, ms), _)| key == source && *tier >= edge && *ms == millis(at))
         .min_by_key(|((_, tier, _), _)| *tier)
@@ -767,7 +798,11 @@ pub static PROBES: LazyLock<Mutex<LruCache<SourceKey, ProbeResult>>> = LazyLock:
 /// until the app restarts.
 pub fn prepare_backend_async() {
     static ATTEMPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if BACKEND.lock().expect("media backend").ffmpeg.is_file()
+    if BACKEND
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .ffmpeg
+        .is_file()
         || ATTEMPTED.swap(true, Ordering::AcqRel)
     {
         return;
@@ -780,7 +815,7 @@ pub fn prepare_backend_async() {
         match super::ffmpeg_install::install() {
             Ok(()) => {
                 refresh_backend();
-                let mut probes = PROBES.lock().expect("probe cache mutex");
+                let mut probes = PROBES.lock().unwrap_or_else(PoisonError::into_inner);
                 let obsolete: Vec<_> = probes
                     .iter()
                     .filter(|(_, (_, result))| {
@@ -836,7 +871,10 @@ pub fn probe(
     #[cfg(feature = "profiling")]
     puffin::profile_scope!("lwa_fm::assets::probe");
     process::check(cancel, deadline)?;
-    if let Some((at, value)) = PROBES.lock().expect("probe cache mutex").get(source)
+    if let Some((at, value)) = PROBES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(source)
         && (value.is_ok() || at.elapsed() < Duration::from_secs(30))
     {
         return value.clone();
@@ -882,7 +920,7 @@ pub fn probe(
     ) {
         PROBES
             .lock()
-            .expect("probe cache mutex")
+            .unwrap_or_else(PoisonError::into_inner)
             .put(source.clone(), (Instant::now(), result.clone()));
     }
     result
@@ -1125,7 +1163,7 @@ fn hdr_filters_available(cancel: &AtomicBool, deadline: Instant) -> Result<bool,
     let revision = backend_revision();
     let cached = *HDR_CAPABILITIES
         .lock()
-        .expect("color filter capability mutex");
+        .unwrap_or_else(PoisonError::into_inner);
     if let Some((cached_revision, available)) = cached
         && cached_revision == revision
     {
@@ -1148,7 +1186,7 @@ fn hdr_filters_available(cancel: &AtomicBool, deadline: Instant) -> Result<bool,
             .any(|line| line.split_whitespace().nth(1) == Some("tonemap"));
     *HDR_CAPABILITIES
         .lock()
-        .expect("color filter capability mutex") = Some((revision, available));
+        .unwrap_or_else(PoisonError::into_inner) = Some((revision, available));
     Ok(available)
 }
 
@@ -2162,7 +2200,7 @@ struct CacheWriter {
 impl CacheWriter {
     fn enqueue(&self, write: CacheWrite) {
         let size = write.byte_len();
-        let mut state = self.state.lock().expect("cache writer queue");
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(index) = state.queue.iter().position(|old| old.path == write.path) {
             let old = state.queue.remove(index).expect("coalesced write");
             state.bytes -= old.byte_len();
@@ -2196,26 +2234,41 @@ impl CacheWriter {
 static WRITER: LazyLock<Arc<CacheWriter>> = LazyLock::new(|| {
     let writer = Arc::new(CacheWriter::default());
     let worker = Arc::clone(&writer);
-    std::thread::spawn(move || {
-        loop {
-            let write = {
-                let mut state = worker.state.lock().expect("cache writer queue");
-                while state.queue.is_empty() {
-                    state = worker.ready.wait(state).expect("cache writer wait");
+    let spawned = std::thread::Builder::new()
+        .name("dirfleet_cache_writer".into())
+        .spawn(move || {
+            loop {
+                let write = {
+                    let mut state = worker.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    while state.queue.is_empty() {
+                        state = worker
+                            .ready
+                            .wait(state)
+                            .unwrap_or_else(PoisonError::into_inner);
+                    }
+                    let write = state.queue.pop_front().expect("pending write");
+                    state.bytes -= write.byte_len();
+                    state.active = true;
+                    write
+                };
+                // The only writer: a panic while encoding one entry loses that
+                // entry, not every write after it.
+                let path = write.path.to_string_lossy().into_owned();
+                if let Err(error) = process::isolated(&path, || write_cache(write)) {
+                    WRITES_FAILED.fetch_add(1, Ordering::Relaxed);
+                    log::warn!("Media cache write failed: {error}");
                 }
-                let write = state.queue.pop_front().expect("pending write");
-                state.bytes -= write.byte_len();
-                state.active = true;
-                write
-            };
-            if let Err(error) = write_cache(write) {
-                WRITES_FAILED.fetch_add(1, Ordering::Relaxed);
-                log::warn!("Media cache write failed: {error}");
+                worker
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .active = false;
+                worker.ready.notify_all();
             }
-            worker.state.lock().expect("cache writer queue").active = false;
-            worker.ready.notify_all();
-        }
-    });
+        });
+    if let Err(error) = spawned {
+        log::warn!("could not start the media cache writer: {error}");
+    }
     writer
 });
 fn write_cache(write: CacheWrite) -> Result<(), MediaError> {
@@ -2253,8 +2306,14 @@ fn write_cache(write: CacheWrite) -> Result<(), MediaError> {
             (bytes, Some(metadata))
         }
     };
-    let _publication = PUBLICATION.lock().expect("asset publication");
+    // The disk is asked before taking the lock, which the interface takes
+    // too; under it only what is in memory is checked: an invalidation
+    // since, which a publication must not outrun.
     if !write.source.unchanged() {
+        return Ok(());
+    }
+    let publication = PUBLICATION.lock().unwrap_or_else(PoisonError::into_inner);
+    if !write.source.current() {
         return Ok(());
     }
     // A poster's description goes first and its picture last: the picture
@@ -2262,8 +2321,8 @@ fn write_cache(write: CacheWrite) -> Result<(), MediaError> {
     let sidecar = write.path.with_extension("poster");
     let described = metadata
         .as_ref()
-        .is_none_or(|metadata| cache::atomic_save_bytes(metadata, &sidecar));
-    if !described || !cache::atomic_save_bytes(&bytes, &write.path) {
+        .is_none_or(|metadata| cache::publish_bytes(metadata, &sidecar));
+    if !described || !cache::publish_bytes(&bytes, &write.path) {
         if metadata.is_some() {
             let _ = fs::remove_file(&sidecar);
         }
@@ -2272,6 +2331,11 @@ fn write_cache(write: CacheWrite) -> Result<(), MediaError> {
             "Could not publish cache entry",
         ));
     }
+    drop(publication);
+    if metadata.is_some() {
+        cache::note_write(&sidecar);
+    }
+    cache::note_write(&write.path);
     Ok(())
 }
 fn schedule_cache(
@@ -2290,7 +2354,7 @@ fn schedule_cache(
 pub fn schedule_poster_cache(source: SourceKey, path: PathBuf, edge: u32, frame: DecodedImage) {
     let Some(timestamp) = POSTERS
         .lock()
-        .expect("poster cache")
+        .unwrap_or_else(PoisonError::into_inner)
         .get(&(source.clone(), edge))
         .map(|sample| sample.timestamp)
     else {
@@ -2304,7 +2368,7 @@ pub fn schedule_poster_cache(source: SourceKey, path: PathBuf, edge: u32, frame:
 }
 #[cfg(any(test, feature = "test-support"))]
 pub fn flush_cache() {
-    let state = WRITER.state.lock().expect("cache writer queue");
+    let state = WRITER.state.lock().unwrap_or_else(PoisonError::into_inner);
     let _ = WRITER
         .ready
         .wait_timeout_while(state, Duration::from_secs(5), |state| {
@@ -2430,14 +2494,14 @@ mod tests {
         assert!(
             CHOSEN
                 .lock()
-                .expect("chosen poster cache")
+                .unwrap_or_else(PoisonError::into_inner)
                 .contains(&(source.clone(), 4, 4_500))
         );
         invalidate_sources(std::slice::from_ref(&source.path), false);
         assert!(
             CHOSEN
                 .lock()
-                .expect("chosen poster cache")
+                .unwrap_or_else(PoisonError::into_inner)
                 .iter()
                 .all(|((key, ..), _)| key.path != source.path)
         );
@@ -2488,7 +2552,7 @@ mod tests {
                 },
             ),
         });
-        let state = writer.state.lock().expect("asset fixture operation");
+        let state = writer.state.lock().unwrap_or_else(PoisonError::into_inner);
         assert_eq!(state.queue.len(), MAX_WRITES);
         assert!(state.bytes <= MAX_WRITE_BYTES);
         assert!(state.queue.iter().all(CacheWrite::poster));
@@ -2533,17 +2597,21 @@ mod tests {
             .expect("asset fixture operation");
             return;
         }
-        let original = BACKEND.lock().expect("asset fixture operation").clone();
+        let original = BACKEND
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let epoch = BACKEND_EPOCH.load(Ordering::Acquire);
-        *HDR_CAPABILITIES.lock().expect("asset fixture operation") =
-            Some((original.revision, true));
+        *HDR_CAPABILITIES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((original.revision, true));
         let mut changed = original.clone();
         changed.revision = original.revision.wrapping_add(1);
         apply_backend(changed);
         assert!(
             HDR_CAPABILITIES
                 .lock()
-                .expect("asset fixture operation")
+                .unwrap_or_else(PoisonError::into_inner)
                 .is_none()
         );
         assert!(BACKEND_EPOCH.load(Ordering::Acquire) > epoch);

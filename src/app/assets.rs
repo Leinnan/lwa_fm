@@ -10,7 +10,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -444,7 +444,7 @@ impl JobScheduler {
         puffin::profile_scope!("lwa_fm::assets::scheduler::enqueue");
         let mut result = EnqueueResult::default();
         {
-            let mut state = self.state.lock().expect("job scheduler mutex poisoned");
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if state.closed {
                 result.evicted.push(job.request_key().to_owned());
                 return result;
@@ -506,7 +506,7 @@ impl JobScheduler {
     fn set_active_directory(&self, directory: Option<String>) {
         let mut changed = false;
         {
-            let mut state = self.state.lock().expect("job scheduler mutex poisoned");
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if state.active_directory != directory {
                 state.active_directory = directory;
                 let active = state.active_directory.clone();
@@ -526,7 +526,7 @@ impl JobScheduler {
     }
 
     fn reprioritize(&self, request_key: &str, class: AssetJobClass) {
-        let mut state = self.state.lock().expect("job scheduler mutex poisoned");
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let Some((_, previous)) = state.classes.get_mut(request_key) else {
             return;
         };
@@ -555,7 +555,7 @@ impl JobScheduler {
         if request_keys.is_empty() {
             return Vec::new();
         }
-        let mut state = self.state.lock().expect("job scheduler mutex poisoned");
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut removed = Vec::new();
         for key in request_keys {
             state.classes.remove(key);
@@ -575,7 +575,7 @@ impl JobScheduler {
     fn recv_entry(&self) -> Option<HeapEntry> {
         #[cfg(feature = "profiling")]
         puffin::profile_scope!("lwa_fm::assets::scheduler::recv");
-        let mut state = self.state.lock().expect("job scheduler mutex poisoned");
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = loop {
             if state.closed {
                 return None;
@@ -586,7 +586,7 @@ impl JobScheduler {
             state = self
                 .has_jobs
                 .wait(state)
-                .expect("job scheduler mutex poisoned while waiting");
+                .unwrap_or_else(PoisonError::into_inner);
         };
         state.running.insert(
             (entry.job.request_key().to_owned(), entry.job.request_id()),
@@ -605,7 +605,7 @@ impl JobScheduler {
         Some(entry)
     }
     fn finish(&self, identity: &(String, u64)) -> Option<AssetJobClass> {
-        let mut state = self.state.lock().expect("scheduler state");
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state
             .classes
             .get(&identity.0)
@@ -616,7 +616,7 @@ impl JobScheduler {
         state.running.remove(identity)
     }
     fn transfer(&self, mut entry: HeapEntry) -> bool {
-        let mut state = self.state.lock().expect("scheduler transfer");
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed || state.queue.len() + state.running.len() >= MAX_ASSET_JOBS {
             return false;
         }
@@ -641,7 +641,7 @@ impl JobScheduler {
     }
     fn resume(&self, mut entry: HeapEntry) {
         let identity = (entry.job.request_key().to_owned(), entry.job.request_id());
-        let mut state = self.state.lock().expect("scheduler state");
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         entry.class = state.running.remove(&identity).unwrap_or(entry.class);
         if state.closed {
             return;
@@ -669,7 +669,7 @@ impl JobScheduler {
         self.recv_entry().expect("open scheduler").job
     }
     fn shutdown(&self) {
-        let mut state = self.state.lock().expect("scheduler state");
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.closed = true;
         state.queue.clear();
         state.classes.clear();
@@ -2230,7 +2230,23 @@ fn asset_worker(
             return;
         }
         let identity = (entry.job.request_key().to_owned(), entry.job.request_id());
-        match process_asset_job(entry.job, backend) {
+        // A decoder that panics on one file fails that file: its slot is
+        // given back and the worker goes on.
+        let job = entry.job;
+        let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            process_asset_job(job, backend)
+        }))
+        .unwrap_or_else(|panic| {
+            let reason = dirfleet_effects::media::process::panic_message(panic.as_ref());
+            log::warn!("making {} panicked: {reason}", identity.0);
+            JobStep::Complete(AssetJobResult::Failed {
+                request_key: identity.0.clone(),
+                reason,
+                kind: ErrorKind::InvalidMedia,
+                request_id: identity.1,
+            })
+        });
+        match step {
             JobStep::Transfer(job) => {
                 scheduler.finish(&identity);
                 entry.job = job;
@@ -2658,7 +2674,7 @@ fn load_system_icon_image(lookup_arg: &str, icon_size: IconSize) -> Option<Decod
             std::sync::LazyLock::new(|| Mutex::new(()));
         let _guard = SYSTEM_ICON_EXTRACTION
             .lock()
-            .expect("system icon extraction mutex poisoned");
+            .unwrap_or_else(PoisonError::into_inner);
         let px = icon_size.system_icon_px();
         // `systemicons` cannot look up a macOS path that is not ASCII, and it
         // goes through a temporary file.
@@ -2943,7 +2959,7 @@ mod tests {
             scheduler
                 .state
                 .lock()
-                .expect("asset fixture operation")
+                .unwrap_or_else(PoisonError::into_inner)
                 .priority_rebuilds,
             0
         );
@@ -2955,7 +2971,7 @@ mod tests {
             scheduler
                 .state
                 .lock()
-                .expect("asset fixture operation")
+                .unwrap_or_else(PoisonError::into_inner)
                 .priority_rebuilds,
             1
         );
@@ -3019,7 +3035,12 @@ mod tests {
         scheduler.reprioritize("running", AssetJobClass::HoveredPreview);
         scheduler.resume(running);
         assert_eq!(
-            scheduler.state.lock().expect("state").queue.len(),
+            scheduler
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .queue
+                .len(),
             MAX_ASSET_JOBS
         );
         assert_eq!(scheduler.recv().request_key(), "running");
@@ -3507,7 +3528,10 @@ mod tests {
             _source_kind: AnimatedSourceKind,
             _cancel: &AtomicBool,
         ) -> Result<DecodedAnimation, String> {
-            self.result.lock().expect("mock backend mutex").clone()
+            self.result
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
         }
     }
 
@@ -3627,7 +3651,12 @@ mod tests {
             );
         }
         assert_eq!(
-            scheduler.state.lock().expect("scheduler state").queue.len(),
+            scheduler
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .queue
+                .len(),
             MAX_ASSET_JOBS
         );
     }
@@ -3678,7 +3707,12 @@ mod tests {
         };
         assert_eq!(request_key, "hovered");
         assert_eq!(
-            scheduler.state.lock().expect("scheduler state").queue.len(),
+            scheduler
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .queue
+                .len(),
             4
         );
     }
@@ -3715,7 +3749,12 @@ mod tests {
         );
         scheduler.set_active_directory(Some("new".to_owned()));
         assert_eq!(
-            scheduler.state.lock().expect("scheduler state").queue.len(),
+            scheduler
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .queue
+                .len(),
             1
         );
     }

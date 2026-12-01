@@ -69,6 +69,32 @@ impl std::fmt::Display for MediaError {
     }
 }
 
+/// Runs `work` for one file, turning a panic into that file's error: a
+/// decoder that panics on a corrupt file must not take its worker, or the
+/// app, with it. `what` names the file in the log.
+pub fn isolated<T>(
+    what: &str,
+    work: impl FnOnce() -> Result<T, MediaError>,
+) -> Result<T, MediaError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|panic| {
+        let message = panic_message(panic.as_ref());
+        log::warn!("making the preview of {what} panicked: {message}");
+        Err(MediaError::new(
+            ErrorKind::InvalidMedia,
+            format!("The decoder failed: {message}"),
+        ))
+    })
+}
+
+/// What a caught panic said.
+pub fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_default()
+}
+
 pub fn check(cancel: &AtomicBool, deadline: Instant) -> Result<(), MediaError> {
     if cancel.load(Ordering::Acquire) {
         return Err(MediaError::new(ErrorKind::Cancelled, "Preview cancelled"));
@@ -397,6 +423,16 @@ mod tests {
             ErrorKind::Cancelled
         );
         trigger.join().expect("asset fixture operation");
+    }
+    #[test]
+    fn a_panic_fails_one_file_and_not_its_worker() {
+        let failed = isolated("broken.png", || -> Result<(), MediaError> {
+            panic!("corrupt header")
+        })
+        .expect_err("the panic is the file's error");
+        assert_eq!(failed.kind, ErrorKind::InvalidMedia);
+        assert!(failed.message.contains("corrupt header"));
+        assert_eq!(isolated("fine.png", || Ok(7)).expect("no panic"), 7);
     }
     #[test]
     fn a_file_that_could_not_be_read_now_is_tried_again() {

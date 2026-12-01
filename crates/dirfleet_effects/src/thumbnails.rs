@@ -65,7 +65,9 @@ impl ThumbnailHandler {
                         } else {
                             media::thumbnail_file_result
                         };
-                        let result = make(Path::new(path), *edge, *revision, *size, &cancel);
+                        let result = media::process::isolated(path, || {
+                            make(Path::new(path), *edge, *revision, *size, &cancel)
+                        });
                         if let Err(error) = &result {
                             media::video::recover_backend(error.kind);
                         }

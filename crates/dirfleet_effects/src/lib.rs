@@ -578,7 +578,19 @@ where
     Arc::new(move |mut request| {
         let sink = sink.clone();
         std::thread::spawn(move || {
-            let output = answer(&request.operation);
+            // A panic loses this one answer, not the app.
+            let output = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                answer(&request.operation)
+            })) {
+                Ok(output) => output,
+                Err(panic) => {
+                    log::warn!(
+                        "an effect panicked: {}",
+                        media::process::panic_message(panic.as_ref())
+                    );
+                    return;
+                }
+            };
             if let Some(sink) = sink.upgrade() {
                 let _ = sink.resolve_request(&mut request, output);
             }
