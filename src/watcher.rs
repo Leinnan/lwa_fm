@@ -47,6 +47,8 @@ pub fn request_repaint() {
 pub struct DirectoryWatchers {
     roots: HashMap<PathBuf, usize>,
     shared: Option<SharedWatcher>,
+    /// The last check found the watcher overflowed: what changed is unknown.
+    overflowed: AtomicBool,
 }
 
 impl std::fmt::Debug for DirectoryWatchers {
@@ -181,6 +183,12 @@ fn process_events(
 }
 
 impl DirectoryWatchers {
+    /// Whether the last check found the watcher overflowed, so that any file
+    /// below the watched roots may have changed in a way nobody reported.
+    pub fn overflowed(&self) -> bool {
+        self.overflowed.load(Ordering::Relaxed)
+    }
+
     fn shared(&mut self) -> Option<&SharedWatcher> {
         if self.shared.is_none() {
             match SharedWatcher::new() {
@@ -292,7 +300,9 @@ impl DirectoryWatchers {
         let Some(shared) = &self.shared else {
             return changes;
         };
-        if shared.rescan_detected.swap(false, Ordering::SeqCst) {
+        let overflowed = shared.rescan_detected.swap(false, Ordering::SeqCst);
+        self.overflowed.store(overflowed, Ordering::Relaxed);
+        if overflowed {
             // Overflow: the specific paths are unknown, so refresh every root.
             log::info!("Rescan triggered full refresh of watched roots");
             changes.structural_dirs.extend(self.roots.keys().cloned());

@@ -338,6 +338,12 @@ impl App {
         self.watchers.check_for_new_watchers();
 
         let changes = self.watchers.check_for_file_system_events();
+        if self.watchers.overflowed() {
+            // Any file below the roots may have changed unreported: nothing
+            // kept for them in memory can be trusted.
+            self.assets
+                .invalidate_directories(changes.structural_dirs.iter().cloned());
+        }
         let now = Instant::now();
         let mut degraded_structural: BTreeSet<PathBuf> = BTreeSet::new();
         self.route_file_changes(changes.changes, ctx, &mut degraded_structural);
@@ -372,8 +378,10 @@ impl App {
             return;
         }
 
-        self.assets
-            .invalidate_directories(ready_structural.iter().cloned());
+        // Thumbnails stay: they are keyed by each file's version, so the
+        // folder read again asks for what changed, and the rest is kept
+        // instead of dropping back to icons and being decoded again on
+        // every tick of a copy into the folder.
         let refreshed: Vec<PathBuf> = ready_structural.iter().cloned().collect();
         self.plugins.folders_changed(&refreshed);
         if self.plugins.wants("fs_changed") {

@@ -64,6 +64,9 @@ const NO_EXT_ICON_KEY: &str = "icon_no_ext";
 const TEXTURE_CAPACITY: usize = 512;
 const ANIMATION_CAPACITY: usize = 64;
 const MAX_STATIC_TEXTURE_BYTES: usize = 128 * 1024 * 1024;
+/// The most static textures held when what is on screen needs more than
+/// [`TEXTURE_CAPACITY`] (small icons on a large display, several panes).
+const MAX_TEXTURES_HELD: usize = TEXTURE_CAPACITY * 8;
 const MAX_ANIMATION_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ANIMATION_GPU_BYTES: usize = 16 * 1024 * 1024;
 const PREVIEW_DWELL: Duration = Duration::from_millis(250);
@@ -801,6 +804,9 @@ pub struct AssetManager {
     request_id: u64,
     requests: HashMap<String, RequestControl>,
     desired_assets: HashSet<String>,
+    /// What the frame before wanted: results arrive before this frame's
+    /// tiles have asked, and what they still show must not be evicted.
+    previous_desired: HashSet<String>,
     dwell: HashMap<String, Instant>,
     selected_previews_enabled: bool,
     selected_preview_key: Option<String>,
@@ -941,6 +947,7 @@ impl AssetManager {
             upload_time: Duration::ZERO,
             requests: HashMap::new(),
             desired_assets: HashSet::new(),
+            previous_desired: HashSet::new(),
             dwell: HashMap::new(),
             selected_previews_enabled: false,
             selected_preview_key: None,
@@ -969,6 +976,7 @@ impl AssetManager {
         self.desired_previews.clear();
         self.frame_uploads = 0;
         self.upload_time = Duration::ZERO;
+        std::mem::swap(&mut self.desired_assets, &mut self.previous_desired);
         self.desired_assets.clear();
         self.selected_preview_key = None;
     }
@@ -1185,15 +1193,45 @@ impl AssetManager {
     }
 
     fn put_texture(&mut self, key: String, texture: TextureHandle) {
+        let (desired, previous) = (&self.desired_assets, &self.previous_desired);
+        let wanted = |key: &str| desired.contains(key) || previous.contains(key);
+        // Full: the oldest texture not on screen makes room. Dropping one
+        // that is would only decode it again next frame, so when everything
+        // held is on screen the cache holds more instead.
+        if self.textures.len() == self.textures.cap().get() && !self.textures.contains(&key) {
+            let unwanted = self
+                .textures
+                .iter()
+                .rev()
+                .find(|(held, _)| !wanted(held))
+                .map(|(held, _)| held.clone());
+            if let Some(unwanted) = unwanted {
+                if let Some(evicted) = self.textures.pop(&unwanted) {
+                    self.texture_bytes = self.texture_bytes.saturating_sub(texture_bytes(&evicted));
+                }
+            } else if let Some(grown) =
+                std::num::NonZero::new((self.textures.cap().get() + 64).min(MAX_TEXTURES_HELD))
+            {
+                self.textures.resize(grown);
+            }
+        }
         let bytes = texture_bytes(&texture);
         if let Some((_, previous)) = self.textures.push(key, texture) {
             self.texture_bytes = self.texture_bytes.saturating_sub(texture_bytes(&previous));
         }
         self.texture_bytes = self.texture_bytes.saturating_add(bytes);
-        while self.texture_bytes > MAX_STATIC_TEXTURE_BYTES {
-            let Some((_key, evicted)) = self.textures.pop_lru() else {
+        // Over the byte budget the oldest go, but not what is on screen; when
+        // nothing else is left the budget is exceeded until it scrolls away.
+        let mut spared = 0;
+        while self.texture_bytes > MAX_STATIC_TEXTURE_BYTES && spared < self.textures.len() {
+            let Some((oldest, evicted)) = self.textures.pop_lru() else {
                 break;
             };
+            if wanted(&oldest) {
+                self.textures.put(oldest, evicted);
+                spared += 1;
+                continue;
+            }
             self.texture_bytes = self.texture_bytes.saturating_sub(texture_bytes(&evicted));
         }
         #[cfg(feature = "profiling")]
@@ -2233,7 +2271,7 @@ fn asset_worker(
         // A decoder that panics on one file fails that file: its slot is
         // given back and the worker goes on.
         let job = entry.job;
-        let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             process_asset_job(job, backend)
         }))
         .unwrap_or_else(|panic| {
@@ -2246,7 +2284,7 @@ fn asset_worker(
                 request_id: identity.1,
             })
         });
-        match step {
+        match next {
             JobStep::Transfer(job) => {
                 scheduler.finish(&identity);
                 entry.job = job;
@@ -2569,8 +2607,10 @@ fn step_animated_preview(job: AssetJob, media_backend: &dyn MediaBackend) -> Job
     }
 }
 
+/// Whether `key` is an asset of `file`. Compared as paths: a key made for a
+/// drive's top folder holds `C:\a.jpg`, its file `C:.jpg`.
 fn asset_key_matches_file(key: &str, file: &str) -> bool {
-    source_path_from_asset_key(key).unwrap_or(key) == file
+    Path::new(source_path_from_asset_key(key).unwrap_or(key)) == Path::new(file)
 }
 
 fn source_path_from_asset_key(key: &str) -> Option<&str> {
@@ -3132,6 +3172,57 @@ mod tests {
         let started = Instant::now();
         drop(assets);
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_key_with_a_doubled_separator_still_names_its_file() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        let key = format!("{root}x{sep}{sep}a.jpg#1:2#thumb_px160");
+        assert!(asset_key_matches_file(&key, &format!("{root}x{sep}a.jpg")));
+        assert!(!asset_key_matches_file(&key, &format!("{root}x{sep}b.jpg")));
+    }
+
+    #[test]
+    fn textures_on_screen_are_kept_when_the_cache_is_full() {
+        let ctx = Context::default();
+        let mut assets = AssetManager::new();
+        let texture = |name: &str| {
+            ctx.load_texture(
+                name,
+                ColorImage::new([2, 2], vec![egui::Color32::WHITE; 4]),
+                TextureOptions::LINEAR,
+            )
+        };
+        // The oldest few are what the last frame drew.
+        for index in 0..TEXTURE_CAPACITY {
+            assets.put_texture(index.to_string(), texture(&index.to_string()));
+        }
+        for index in 0..8 {
+            assets.desired_assets.insert(index.to_string());
+        }
+        assets.begin_frame();
+        for index in TEXTURE_CAPACITY..TEXTURE_CAPACITY + 16 {
+            assets.put_texture(index.to_string(), texture(&index.to_string()));
+        }
+        for index in 0..8 {
+            assert!(
+                assets.textures.contains(&index.to_string()),
+                "texture {index} is on screen"
+            );
+        }
+        assert!(
+            !assets.textures.contains(&"8".to_owned()),
+            "what is not on screen still goes"
+        );
+        assert_eq!(
+            assets.texture_bytes,
+            assets
+                .textures
+                .iter()
+                .map(|(_, texture)| texture.byte_size())
+                .sum::<usize>()
+        );
     }
 
     #[test]
