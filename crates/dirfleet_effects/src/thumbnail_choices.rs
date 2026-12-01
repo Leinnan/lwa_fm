@@ -59,6 +59,64 @@ impl ThumbnailChoices {
             .map(|chosen| Duration::from_millis(chosen.at_ms))
     }
 
+    fn save(&self, by_path: &BTreeMap<String, ChosenFrame>) {
+        let Some(file) = &self.file else {
+            return;
+        };
+        match serde_json::to_vec(by_path) {
+            Ok(bytes) => {
+                if let Err(error) = crate::storage::write_atomically(file, &bytes) {
+                    log::warn!("thumbnail choices not saved: {error}");
+                }
+            }
+            Err(error) => log::warn!("thumbnail choices not saved: {error}"),
+        }
+    }
+
+    /// Forgets choices that can never hold again, on a thread of its own
+    /// (a folder on a slow share can take long to answer): those for a file
+    /// that changed since, or that is gone from a folder that is still there.
+    /// A file whose folder can't be reached (an unplugged drive) keeps its
+    /// choice.
+    pub fn prune_in_background(self: &Arc<Self>) {
+        let choices = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("dirfleet_choice_prune".into())
+            .spawn(move || choices.prune());
+        if let Err(error) = spawned {
+            log::debug!("thumbnail choices not pruned: {error}");
+        }
+    }
+
+    fn prune(&self) {
+        let listed: Vec<(String, ChosenFrame)> = self
+            .by_path
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(path, chosen)| (path.clone(), *chosen))
+            .collect();
+        let stale: Vec<(String, ChosenFrame)> = listed
+            .into_iter()
+            .filter(|(path, chosen)| !choice_holds(Path::new(path), chosen.revision, chosen.size))
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        let mut by_path = self.by_path.write().unwrap_or_else(PoisonError::into_inner);
+        let mut removed = false;
+        for (path, chosen) in stale {
+            // Only if nobody chose again meanwhile.
+            if by_path.get(&path) == Some(&chosen) {
+                by_path.remove(&path);
+                removed = true;
+            }
+        }
+        if removed {
+            self.save(&by_path);
+        }
+    }
+
     /// Does `op`, and says what the choices are now.
     pub fn apply(&self, op: &ThumbnailChoiceOp) -> Listed {
         let mut by_path = self.by_path.write().unwrap_or_else(PoisonError::into_inner);
@@ -101,15 +159,8 @@ impl ThumbnailChoices {
                 had
             }
         };
-        if changed && let Some(file) = &self.file {
-            match serde_json::to_vec(&*by_path) {
-                Ok(bytes) => {
-                    if let Err(error) = crate::storage::write_atomically(file, &bytes) {
-                        log::warn!("thumbnail choices not saved: {error}");
-                    }
-                }
-                Err(error) => log::warn!("thumbnail choices not saved: {error}"),
-            }
+        if changed {
+            self.save(&by_path);
         }
         Listed(
             by_path
@@ -117,6 +168,24 @@ impl ThumbnailChoices {
                 .map(|(path, chosen)| (path.clone(), *chosen))
                 .collect(),
         )
+    }
+}
+
+/// Whether a choice made for the version (`revision`, `size`) of the file at
+/// `path` may still hold: the file is that version, or it can't be reached
+/// (its folder is gone too, as on an unplugged drive). It reads the disk.
+pub fn choice_holds(path: &Path, revision: u128, size: u64) -> bool {
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            let current = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |age| age.as_nanos());
+            (current, metadata.len()) == (revision, size)
+        }
+        // Gone, unless its folder can't be reached either.
+        Err(_) => !path.parent().is_some_and(Path::is_dir),
     }
 }
 
@@ -172,5 +241,44 @@ mod tests {
         let again = ThumbnailChoices::load(Some(file));
         assert_eq!(again.apply(&ThumbnailChoiceOp::Load).0.len(), 1);
         assert_eq!(again.apply(&ThumbnailChoiceOp::Clear).0, Vec::new());
+    }
+
+    #[test]
+    fn choices_that_can_never_hold_again_are_forgotten() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("thumbnail_choices.json");
+        let current = dir.path().join("current.mp4");
+        std::fs::write(&current, [0; 100]).expect("video");
+        let metadata = std::fs::metadata(&current).expect("metadata");
+        let revision = metadata
+            .modified()
+            .expect("modified")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970")
+            .as_nanos();
+        let choices = ThumbnailChoices::load(Some(file.clone()));
+        let set = |path: &Path, revision| ThumbnailChoiceOp::Set {
+            path: path.to_string_lossy().into_owned(),
+            frame: Some(ChosenFrame {
+                at_ms: 1,
+                revision,
+                size: 100,
+            }),
+        };
+        let _ = choices.apply(&set(&current, revision));
+        let _ = choices.apply(&set(&current.with_file_name("changed.mp4"), 1));
+        std::fs::write(current.with_file_name("changed.mp4"), [0; 100]).expect("changed");
+        let _ = choices.apply(&set(&dir.path().join("gone.mp4"), revision));
+        let unplugged = dir.path().join("no such drive").join("away.mp4");
+        let _ = choices.apply(&set(&unplugged, revision));
+        choices.prune();
+        let kept: Vec<String> = ThumbnailChoices::load(Some(file))
+            .apply(&ThumbnailChoiceOp::Load)
+            .0
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        let name = |path: &Path| path.to_string_lossy().into_owned();
+        assert_eq!(kept, [name(&current), name(&unplugged)]);
     }
 }

@@ -6475,15 +6475,27 @@ impl Asked {
         path: &str,
         file: Option<&str>,
     ) -> Self {
+        let outcome = file.map_or(ThumbnailOutcome::Failed, |file| {
+            ThumbnailOutcome::Made(file.into())
+        });
+        self.answer_with(app, model, path, outcome)
+    }
+
+    /// Answers the request for `path` with `outcome`.
+    fn answer_with(
+        &mut self,
+        app: &DirFleet,
+        model: &mut Model,
+        path: &str,
+        outcome: ThumbnailOutcome,
+    ) -> Self {
         let at = self
             .requests
             .iter()
             .position(|request| request.operation.path == path)
             .expect("the thumbnail was asked for");
         let mut request = self.requests.remove(at);
-        request
-            .resolve(file.map(Into::into))
-            .expect("the thumbnail resolves");
+        request.resolve(outcome).expect("the thumbnail resolves");
         let event = self.cmd.events().next().expect("the thumbnail comes back");
         Self::new(app.update(event, model))
     }
@@ -6607,6 +6619,75 @@ fn a_late_thumbnail_for_an_older_file_is_dropped() {
     assert_eq!(thumbnail_of(&app, &model, "photo.jpg"), "");
     let _ = new.answer(&app, &mut model, "/x/photo.jpg", Some("/cache/new.jpg"));
     assert_eq!(thumbnail_of(&app, &model, "photo.jpg"), "/cache/new.jpg");
+}
+
+/// Answers `request` and runs the event it comes back as.
+fn resolve_thumbnail(
+    app: &DirFleet,
+    model: &mut Model,
+    asked: &mut Asked,
+    outcome: ThumbnailOutcome,
+) -> Command<Effect, Event> {
+    let mut request = asked.requests.remove(0);
+    request.resolve(outcome).expect("the thumbnail resolves");
+    let event = asked.cmd.events().next().expect("the answer comes back");
+    app.update(event, model)
+}
+
+/// The waits `cmd` asks for.
+fn waits(cmd: &mut Command<Effect, Event>) -> Vec<Request<Delay>> {
+    cmd.effects()
+        .filter_map(|effect| match effect {
+            Effect::Delay(request) => Some(request),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_thumbnail_not_made_for_now_is_asked_again_after_a_wait() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    let mut asked = open_media(&app, &mut model, tab, "/x", &[media("photo.jpg", 1)]);
+
+    let mut cmd = resolve_thumbnail(&app, &mut model, &mut asked, ThumbnailOutcome::Retry);
+    let mut wait = waits(&mut cmd);
+    assert_eq!(wait.len(), 1);
+    assert_eq!(wait[0].operation.millis, 2_000);
+    assert!(
+        Asked::new(app.update(Event::Refresh { tab }, &mut model))
+            .requests
+            .is_empty(),
+        "not asked again while it waits"
+    );
+    assert_eq!(thumbnail_of(&app, &model, "photo.jpg"), "");
+
+    // The wait is over: asked again, and a second miss waits twice as long.
+    wait[0].resolve(()).expect("the wait ends");
+    let due = cmd.events().next().expect("it is due");
+    let mut again = Asked::new(app.update(due, &mut model));
+    assert_eq!(
+        again.paths(),
+        [("/x/photo.jpg".to_owned(), thumbnails::LIST_EDGE)]
+    );
+    let mut cmd = resolve_thumbnail(&app, &mut model, &mut again, ThumbnailOutcome::Retry);
+    assert_eq!(waits(&mut cmd)[0].operation.millis, 4_000);
+}
+
+#[test]
+fn a_file_without_a_thumbnail_is_not_asked_again() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    let mut asked = open_media(&app, &mut model, tab, "/x", &[media("broken.png", 1)]);
+    let mut cmd = resolve_thumbnail(&app, &mut model, &mut asked, ThumbnailOutcome::Failed);
+    assert!(waits(&mut cmd).is_empty(), "no retry for a broken file");
+    assert!(
+        Asked::new(app.update(Event::Refresh { tab }, &mut model))
+            .requests
+            .is_empty()
+    );
 }
 
 #[test]
@@ -6877,7 +6958,7 @@ fn the_inspector_plays_a_selected_video() {
         .expect("the frames are asked for");
     let mut frames = asked.requests.remove(at);
     frames
-        .resolve(Some("/cache/clip.gif".into()))
+        .resolve(ThumbnailOutcome::Made("/cache/clip.gif".into()))
         .expect("resolves");
     let event = asked.cmd.events().next().expect("the frames come back");
     let _ = app.update(event, &mut model);

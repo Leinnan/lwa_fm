@@ -39,6 +39,8 @@ use dirfleet_effects::media::decode::decoded_from_dynamic;
 use dirfleet_effects::media::failures;
 use dirfleet_effects::media::failures::{FailureRecord, Retry};
 pub use dirfleet_effects::media::kinds;
+#[cfg(test)]
+use dirfleet_effects::media::load_or_generate_thumbnail;
 #[cfg(feature = "profiling")]
 use dirfleet_effects::media::process;
 use dirfleet_effects::media::process::{ErrorKind, MediaError};
@@ -51,8 +53,6 @@ use dirfleet_effects::media::{
     VIDEO_PREVIEW_FRAME_DELAY, cached_shell_poster, chosen_frame, shell_thumbnail_image,
     thumbnail_for_source, thumbnail_kind,
 };
-#[cfg(test)]
-use dirfleet_effects::media::load_or_generate_thumbnail;
 #[cfg(test)]
 use dirfleet_effects::media::{VIDEO_PREVIEW_FRAMES, encode_animation_gif};
 
@@ -1142,6 +1142,7 @@ impl AssetManager {
                             reason,
                             kind,
                         });
+                    trim_failures(&mut self.failed);
                 }
                 AssetJobResult::AnimationReady {
                     request_key,
@@ -2072,6 +2073,8 @@ fn connect_media_service() {
         crate::app::queue_toast(kind, text.to_owned());
     });
     dirfleet_effects::media::set_chosen_frames(thumbnail_choice::get);
+    #[cfg(not(test))]
+    thumbnail_choice::prune_in_background();
 }
 
 impl Default for AssetManager {
@@ -2278,6 +2281,23 @@ fn asset_worker(
     }
 }
 
+/// Failures remembered at most. Old versions of files and files never seen
+/// again would otherwise be kept for the whole session.
+const FAILURES_KEPT: usize = 4096;
+
+/// Forgets the failures longest ago beyond [`FAILURES_KEPT`] (a quarter at
+/// a time, so this runs rarely). A forgotten file is just tried again.
+fn trim_failures(failed: &mut HashMap<String, FailureRecord>) {
+    if failed.len() <= FAILURES_KEPT {
+        return;
+    }
+    let mut attempts: Vec<Instant> = failed.values().map(|record| record.last_attempt).collect();
+    let cut = failed.len() - FAILURES_KEPT * 3 / 4;
+    let (_, oldest_kept, _) = attempts.select_nth_unstable(cut);
+    let oldest_kept = *oldest_kept;
+    failed.retain(|_, record| record.last_attempt >= oldest_kept);
+}
+
 /// The step that ends a job whose result is no longer wanted.
 const fn cancelled(request_key: String, request_id: u64) -> JobStep {
     JobStep::Complete(AssetJobResult::Cancelled {
@@ -2392,8 +2412,7 @@ fn process_asset_job(job: AssetJob, media_backend: &dyn MediaBackend) -> JobStep
                 thumbnail_for_source(&source, &source_path, kind, target_edge, chosen, &cancel);
             // The file changed while it was read: the next request reads it
             // again. A source without a revision can't be compared.
-            if cancel.load(AtomicOrdering::Acquire)
-                || (source.revision != 0 && !source.unchanged())
+            if cancel.load(AtomicOrdering::Acquire) || (source.revision != 0 && !source.unchanged())
             {
                 return cancelled(request_key, request_id);
             }

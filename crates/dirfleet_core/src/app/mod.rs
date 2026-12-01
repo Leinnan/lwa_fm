@@ -151,7 +151,7 @@ pub use system::{
 pub use tags::{
     ListTagged, TagColor, TagDef, TagDraftView, TagOp, TagPlaceView, TagView, Tagged, TaggedListing,
 };
-pub use thumbnails::{MediaNotice, MediaNotices, PreviewState, Thumbnail};
+pub use thumbnails::{MediaNotice, MediaNotices, PreviewState, Thumbnail, ThumbnailOutcome};
 pub use toasts::{ToastKind, ToastView};
 pub use trash::{ListTrash, TrashDone, TrashInfo, TrashOp};
 pub use view_model::{
@@ -1045,6 +1045,7 @@ impl DirFleet {
             | Event::Relaunching { .. }
             | Event::TerminalChecked { .. } => Self::access_event(model, event),
             Event::ThumbnailMade { .. }
+            | Event::ThumbnailDue { .. }
             | Event::RetryPreview { .. }
             | Event::HoverRow { .. }
             | Event::HoverRested { .. }

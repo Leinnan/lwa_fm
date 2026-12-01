@@ -2,7 +2,7 @@
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -82,32 +82,103 @@ pub fn check(cancel: &AtomicBool, deadline: Instant) -> Result<(), MediaError> {
     Ok(())
 }
 
-struct VideoPermit;
+/// The longest an operation waits its turn for a media process before it
+/// gives up as [`ErrorKind::Busy`] (to be asked for again later).
+pub const QUEUE_CEILING: Duration = Duration::from_secs(60);
+
+thread_local! {
+    /// Permits this thread holds; processes it starts meanwhile don't wait.
+    static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Takes a process slot, waiting until `until`. A wait cut short by `until`
+/// is reported by `expired`.
+fn take_slot(
+    cancel: &AtomicBool,
+    until: Instant,
+    expired: impl Fn() -> MediaError,
+) -> Result<(), MediaError> {
+    let mut busy = VIDEO_SLOT.lock().unwrap_or_else(PoisonError::into_inner);
+    while *busy >= process_limit() {
+        if cancel.load(Ordering::Acquire) {
+            return Err(MediaError::new(ErrorKind::Cancelled, "Preview cancelled"));
+        }
+        if Instant::now() >= until {
+            return Err(expired());
+        }
+        // Woken when a permit is released; the timeout only bounds how
+        // late a cancel or the end of the wait is noticed.
+        let wait = until
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(100));
+        busy = VIDEO_AVAILABLE
+            .wait_timeout(busy, wait)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+    }
+    *busy += 1;
+    Ok(())
+}
+
+fn release_slot() {
+    *VIDEO_SLOT.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+    VIDEO_AVAILABLE.notify_one();
+}
+
+/// A turn at the media processes for a whole operation (a poster's probe
+/// and sample, one overview step). Its time budget should start once this
+/// is granted: waiting behind other files is not this file's fault.
+pub struct OperationPermit {
+    /// How long the turn took to come.
+    pub waited: Duration,
+}
+
+impl OperationPermit {
+    /// Waits for a turn, for at most [`QUEUE_CEILING`]; a cancel ends the
+    /// wait at once. Re-entrant: a thread that holds one gets another free.
+    pub fn acquire(cancel: &AtomicBool) -> Result<Self, MediaError> {
+        let started = Instant::now();
+        if HELD.get() == 0 {
+            take_slot(cancel, started + QUEUE_CEILING, || {
+                MediaError::new(ErrorKind::Busy, "Waited too long for a media process")
+            })?;
+            PERMIT_WAIT_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        HELD.set(HELD.get() + 1);
+        Ok(Self {
+            waited: started.elapsed(),
+        })
+    }
+}
+
+impl Drop for OperationPermit {
+    fn drop(&mut self) {
+        HELD.set(HELD.get() - 1);
+        if HELD.get() == 0 {
+            release_slot();
+        }
+    }
+}
+
+/// One process's slot, unless this thread already holds an
+/// [`OperationPermit`].
+struct VideoPermit(bool);
 impl VideoPermit {
     fn acquire(cancel: &AtomicBool, deadline: Instant) -> Result<Self, MediaError> {
-        let mut busy = VIDEO_SLOT.lock().expect("video slot mutex");
-        while *busy >= process_limit() {
-            check(cancel, deadline)?;
-            // Woken when a permit is released; the timeout only bounds how
-            // late a cancel or the deadline is noticed.
-            let wait = deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(100));
-            busy = VIDEO_AVAILABLE
-                .wait_timeout(busy, wait)
-                .expect("video slot wait")
-                .0;
+        if HELD.get() > 0 {
+            return Ok(Self(false));
         }
-        check(cancel, deadline)?;
-        *busy += 1;
-        drop(busy);
-        Ok(Self)
+        take_slot(cancel, deadline, || {
+            MediaError::new(ErrorKind::Timeout, "Preview deadline exceeded")
+        })?;
+        Ok(Self(true))
     }
 }
 impl Drop for VideoPermit {
     fn drop(&mut self) {
-        *VIDEO_SLOT.lock().expect("video slot mutex") -= 1;
-        VIDEO_AVAILABLE.notify_one();
+        if self.0 {
+            release_slot();
+        }
     }
 }
 
@@ -148,11 +219,13 @@ pub fn run_capture(
     }
     let mut child = command.spawn().map_err(|err| {
         // Only a missing tool means FFmpeg is unavailable (and may be
-        // downloaded); other failures, like an antivirus block, don't.
-        let kind = if err.kind() == std::io::ErrorKind::NotFound {
-            ErrorKind::Unavailable
-        } else {
-            ErrorKind::Unsupported
+        // downloaded). A tool the system won't run (an antivirus block) is
+        // given up on; anything else (no memory or process slots left right
+        // now) is worth another try soon.
+        let kind = match err.kind() {
+            std::io::ErrorKind::NotFound => ErrorKind::Unavailable,
+            std::io::ErrorKind::PermissionDenied => ErrorKind::Unsupported,
+            _ => ErrorKind::Busy,
         };
         MediaError::new(kind, format!("Could not start media tool: {err}"))
     })?;
@@ -219,7 +292,7 @@ pub fn run_capture(
     check(cancel, deadline)?;
     if !status.success() {
         return Err(MediaError::new(
-            ErrorKind::InvalidMedia,
+            failure_kind(&stderr),
             if stderr.trim().is_empty() {
                 "Media tool could not decode this source".into()
             } else {
@@ -228,6 +301,28 @@ pub fn run_capture(
         ));
     }
     Ok(Output { bytes, stderr })
+}
+
+/// What a tool that failed says about why: the file couldn't be read just
+/// now (locked, a dropped share, short of memory), which is worth another
+/// try, or else it couldn't be decoded, which is given up on.
+fn failure_kind(stderr: &str) -> ErrorKind {
+    const PASSING: [&str; 8] = [
+        "permission denied",
+        "being used by another process",
+        "resource temporarily unavailable",
+        "device or resource busy",
+        "input/output error",
+        "i/o error",
+        "cannot allocate memory",
+        "network",
+    ];
+    let stderr = stderr.to_ascii_lowercase();
+    if PASSING.iter().any(|reason| stderr.contains(reason)) {
+        ErrorKind::Timeout
+    } else {
+        ErrorKind::InvalidMedia
+    }
 }
 
 #[cfg(test)]
@@ -302,6 +397,48 @@ mod tests {
             ErrorKind::Cancelled
         );
         trigger.join().expect("asset fixture operation");
+    }
+    #[test]
+    fn a_file_that_could_not_be_read_now_is_tried_again() {
+        assert_eq!(
+            failure_kind("clip.mp4: Permission denied"),
+            ErrorKind::Timeout
+        );
+        assert_eq!(
+            failure_kind("Error opening input: Input/output error"),
+            ErrorKind::Timeout
+        );
+        assert_eq!(
+            failure_kind("moov atom not found\nInvalid data found when processing input"),
+            ErrorKind::InvalidMedia
+        );
+        assert_eq!(failure_kind(""), ErrorKind::InvalidMedia);
+    }
+    #[test]
+    fn an_operation_waits_its_turn_without_spending_its_budget() {
+        let first = OperationPermit::acquire(&AtomicBool::new(false)).expect("a turn");
+        // The same thread starts its processes without waiting again.
+        let nested = OperationPermit::acquire(&AtomicBool::new(false)).expect("re-entrant");
+        assert!(VideoPermit::acquire(&AtomicBool::new(false), Instant::now()).is_ok());
+        drop(nested);
+        let waiter = thread::spawn(|| {
+            let turn = OperationPermit::acquire(&AtomicBool::new(false)).expect("a later turn");
+            turn.waited
+        });
+        thread::sleep(Duration::from_millis(150));
+        drop(first);
+        let waited = waiter.join().expect("waiter");
+        assert!(waited >= Duration::from_millis(100), "{waited:?}");
+        let cancelled = AtomicBool::new(true);
+        let held = OperationPermit::acquire(&AtomicBool::new(false)).expect("a turn");
+        let other = thread::spawn(move || {
+            OperationPermit::acquire(&cancelled)
+                .map(|_| ())
+                .expect_err("cancelled while waiting")
+                .kind
+        });
+        assert_eq!(other.join().expect("other"), ErrorKind::Cancelled);
+        drop(held);
     }
     #[test]
     fn portable_output_limit_is_enforced() {

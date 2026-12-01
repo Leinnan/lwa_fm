@@ -7,7 +7,7 @@ use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::cache;
@@ -274,6 +274,21 @@ fn remember_poster(source: &SourceKey, edge: u32, sample: &Sample) {
     drop(posters);
 }
 
+/// Whether reading a cache entry failed because the entry is broken (and
+/// should go), rather than because the read was cancelled or ran late.
+fn is_corrupt(error: &MediaError) -> bool {
+    matches!(error.kind, ErrorKind::InvalidMedia | ErrorKind::Limit)
+}
+
+/// A poster made at exactly `edge` this session, from memory only.
+fn remembered_poster(source: &SourceKey, edge: u32) -> Option<Sample> {
+    POSTERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(source.clone(), edge))
+        .cloned()
+}
+
 fn disk_poster(source: &SourceKey, edge: u32) -> Option<Sample> {
     let path = cache::thumbnail_cache_path(&source.path, edge, source.revision, source.size);
     disk_poster_at(&path, source, edge)
@@ -328,7 +343,9 @@ pub fn cached_poster(source: &SourceKey, edge: u32, cancel: &AtomicBool) -> Opti
             let animation = match decode_bundle_prefix(&bytes, source, spec, cancel, true) {
                 Ok(animation) => animation,
                 Err(error) => {
-                    if error.kind != ErrorKind::Cancelled {
+                    // Only an entry that failed its checks is broken; one
+                    // that ran out of time on a busy machine is kept.
+                    if is_corrupt(&error) {
                         let _ = fs::remove_file(path);
                     }
                     return None;
@@ -384,6 +401,15 @@ pub static CHOSEN: LazyLock<Mutex<LruCache<ChosenKey, DecodedImage>>> =
 /// that precision.
 const fn millis(at: Duration) -> u64 {
     at.as_millis() as u64
+}
+
+/// A poster at the chosen frame made at exactly `edge` this session.
+fn remembered_chosen(source: &SourceKey, edge: u32, at: Duration) -> Option<DecodedImage> {
+    CHOSEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(source.clone(), edge, millis(at)))
+        .cloned()
 }
 
 pub fn remember_chosen(source: &SourceKey, edge: u32, at: Duration, frame: &DecodedImage) {
@@ -473,8 +499,7 @@ pub fn chosen_poster(
     cache_path: Option<PathBuf>,
     cancel: &AtomicBool,
 ) -> Result<DecodedImage, MediaError> {
-    let deadline = Instant::now() + super::THUMBNAIL_DEADLINE;
-    process::check(cancel, deadline)?;
+    process::check(cancel, Instant::now() + super::THUMBNAIL_DEADLINE)?;
     // Recorded at the chosen position, so a disk hit matches the choice.
     let save = |path: PathBuf, frame: &DecodedImage| {
         WRITER.enqueue(CacheWrite {
@@ -498,6 +523,12 @@ pub fn chosen_poster(
         }
         return Ok(frame);
     }
+    // As for default posters: the budget starts with this file's turn.
+    let _turn = process::OperationPermit::acquire(cancel)?;
+    if let Some(frame) = remembered_chosen(source, edge, at) {
+        return Ok(frame);
+    }
+    let deadline = Instant::now() + super::THUMBNAIL_DEADLINE;
     let info = probe(source, cancel, deadline)?;
     let timestamp = info.duration.map_or(at, |duration| {
         at.min(Duration::from_secs_f64((duration - 0.001).max(0.0)))
@@ -1354,11 +1385,17 @@ pub fn poster_cached_to(
     cancel: &AtomicBool,
     cache_path: Option<PathBuf>,
 ) -> Result<DecodedImage, MediaError> {
-    let deadline = Instant::now() + super::THUMBNAIL_DEADLINE;
-    process::check(cancel, deadline)?;
+    process::check(cancel, Instant::now() + super::THUMBNAIL_DEADLINE)?;
     if let Some(sample) = cached_poster(source, edge, cancel) {
         return Ok(sample.frame);
     }
+    // Waiting behind other videos doesn't count against this one's budget,
+    // and whoever had the turn before may have made this very poster.
+    let _turn = process::OperationPermit::acquire(cancel)?;
+    if let Some(sample) = remembered_poster(source, edge) {
+        return Ok(sample.frame);
+    }
+    let deadline = Instant::now() + super::THUMBNAIL_DEADLINE;
     let info = probe(source, cancel, deadline)?;
     let timestamp = info
         .duration
@@ -1458,6 +1495,20 @@ impl VideoTask {
         schedule_cache(self.source.clone(), self.spec, self.kind, animation.clone());
         Ok(PreviewStep::Complete(animation))
     }
+    /// This task's turn at the media processes. Time spent waiting for it
+    /// is added to the task's budget.
+    fn take_turn(&mut self, cancel: &AtomicBool) -> Result<process::OperationPermit, MediaError> {
+        let turn = process::OperationPermit::acquire(cancel)?;
+        self.deadline = self
+            .deadline
+            .checked_add(turn.waited)
+            .unwrap_or(self.deadline);
+        self.expires = self
+            .expires
+            .checked_add(turn.waited)
+            .unwrap_or(self.expires);
+        Ok(turn)
+    }
     pub const fn is_refinement(&self) -> bool {
         self.next_sample >= 4 && !self.samples.is_empty()
     }
@@ -1545,7 +1596,7 @@ impl VideoTask {
                     }
                     return Ok(PreviewStep::Complete(animation));
                 }
-                Err(error) if error.kind == ErrorKind::Cancelled => return Err(error),
+                Err(error) if !is_corrupt(&error) => return Err(error),
                 Err(_) => {
                     let _ = fs::remove_file(path);
                 }
@@ -1558,6 +1609,7 @@ impl VideoTask {
             schedule_cache(self.source.clone(), self.spec, self.kind, animation.clone());
             return Ok(PreviewStep::Complete(animation));
         }
+        let _turn = self.take_turn(cancel)?;
         let info = probe(&self.source, cancel, self.deadline)?;
         self.times = info
             .duration
@@ -1591,6 +1643,7 @@ impl VideoTask {
         if self.info.is_none() {
             return self.initialize(cancel);
         }
+        let _turn = self.take_turn(cancel)?;
         let info = self.info.as_ref().expect("probed task");
         if self.next_sample <= 1
             && let Some(duration) = info.sequential_duration()

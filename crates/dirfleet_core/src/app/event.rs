@@ -9,8 +9,8 @@ use super::{
     EjectDone, FileOpUpdate, FlatLayout, FolderView, GroupBy, HashUpdate, Keep, ListDirOutput,
     LoadedState, Materialized, MediaNotice, Ordered, PickFolderOutput, PluginNotice, PluginsFound,
     Secret, Settings, SharedSearch, ShellOperation, Side, SidebarSection, Sort, SystemDone,
-    TabTarget, TagColor, Tagged, TaggedListing, ThumbnailChoices, TrashDone, VideoTiming,
-    WalkUpdate, WatchEvent, WindowFrame,
+    TabTarget, TagColor, Tagged, TaggedListing, ThumbnailChoices, ThumbnailOutcome, TrashDone,
+    VideoTiming, WalkUpdate, WatchEvent, WindowFrame,
 };
 use facet::Facet;
 use serde::{Deserialize, Serialize};
@@ -1071,7 +1071,7 @@ pub enum Event {
         size: u64,
         /// The frame chosen for a video's poster when it was asked for.
         frame: Option<u64>,
-        file: Option<String>,
+        outcome: ThumbnailOutcome,
     },
     #[serde(skip)]
     #[facet(skip)]
@@ -1363,6 +1363,17 @@ pub enum Event {
         script: super::BashScript,
         runtime: super::BashRuntime,
     },
+    /// A thumbnail that was not made may be asked for again.
+    #[serde(skip)]
+    #[facet(skip)]
+    ThumbnailDue {
+        path: String,
+        edge: u32,
+        animated: bool,
+        revision: u128,
+        size: u64,
+        frame: Option<u64>,
+    },
 }
 
 impl Event {
@@ -1429,6 +1440,7 @@ impl Event {
                 | Self::SizeCalculated { .. }
                 | Self::MediaProbed { .. }
                 | Self::ThumbnailMade { .. }
+                | Self::ThumbnailDue { .. }
                 | Self::OpenDiskAccessSettings
                 | Self::DismissDiskAccess { .. }
                 | Self::RestartApp

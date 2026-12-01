@@ -185,6 +185,7 @@ impl Handlers {
                 .map(|file| file.with_file_name("thumbnail_choices.json")),
         ));
         choices.install();
+        choices.prune_in_background();
         let tags = Arc::new(tags::TagStore::load(
             state_file
                 .as_ref()

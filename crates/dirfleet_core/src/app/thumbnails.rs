@@ -57,8 +57,33 @@ pub struct Thumbnail {
 }
 
 impl Operation for Thumbnail {
-    /// The image file to draw, or `None` when the file has no thumbnail.
-    type Output = Option<String>;
+    type Output = ThumbnailOutcome;
+}
+
+/// What became of a thumbnail asked for. Opaque to facet: it never leaves
+/// the core.
+#[derive(Clone, Debug, PartialEq, Eq, Facet)]
+#[facet(opaque)]
+#[repr(C)]
+pub enum ThumbnailOutcome {
+    /// The image file to draw.
+    Made(String),
+    /// None now, through no fault of the file (other work came first, it
+    /// took too long, a tool is still missing): asked for again later.
+    Retry,
+    /// The file has no thumbnail.
+    Failed,
+}
+
+/// The first wait before a thumbnail is asked for again, in milliseconds;
+/// it doubles with each further try, up to [`RETRY_MAX_MILLIS`].
+const RETRY_MILLIS: u64 = 2_000;
+const RETRY_MAX_MILLIS: u64 = 64_000;
+
+/// How long to wait after the `tries`-th attempt in a row came to nothing.
+fn retry_millis(tries: u32) -> u64 {
+    let shift = tries.saturating_sub(1).min(5);
+    (RETRY_MILLIS << shift).min(RETRY_MAX_MILLIS)
 }
 
 /// Notices from the media service, such as `FFmpeg` being downloaded, for
@@ -104,6 +129,10 @@ enum State {
     Asked,
     Made(String),
     Failed,
+    /// Not made this time; asked for again once the wait is over.
+    Waiting,
+    /// The wait is over: the next pass asks again if it is still in view.
+    Due,
 }
 
 /// A thumbnail and the version of the file it is for: its revision, size
@@ -114,6 +143,8 @@ struct Known {
     size: u64,
     frame: Option<u64>,
     state: State,
+    /// Attempts in a row that ended in [`ThumbnailOutcome::Retry`].
+    retries: u32,
 }
 
 #[derive(Default)]
@@ -218,7 +249,7 @@ impl Thumbnails {
         match self.state(path, PREVIEW_EDGE, false, meta) {
             Some(State::Made(file)) => PreviewState::Ready(file.clone()),
             Some(State::Failed) => PreviewState::Unavailable,
-            Some(State::Asked) | None => PreviewState::Loading,
+            Some(State::Asked | State::Waiting | State::Due) | None => PreviewState::Loading,
         }
     }
 
@@ -377,25 +408,29 @@ impl DirFleet {
                 request.revision,
                 request.size,
             );
-            if thumbnails.known.get(&key).is_some_and(|known| {
-                (known.revision, known.size, known.frame) == (request.revision, request.size, frame)
-            }) {
-                continue;
-            }
-            if thumbnails
-                .known
-                .insert(
-                    key.clone(),
-                    Known {
-                        revision: request.revision,
-                        size: request.size,
-                        frame,
-                        state: State::Asked,
-                    },
-                )
-                .is_none()
-            {
-                thumbnails.order.push_back(key);
+            let asked = Known {
+                revision: request.revision,
+                size: request.size,
+                frame,
+                state: State::Asked,
+                retries: 0,
+            };
+            match thumbnails.known.get_mut(&key) {
+                Some(known)
+                    if (known.revision, known.size, known.frame)
+                        == (request.revision, request.size, frame) =>
+                {
+                    // Asked, made or failed already; a retry once it is due.
+                    if known.state != State::Due {
+                        continue;
+                    }
+                    known.state = State::Asked;
+                }
+                Some(known) => *known = asked,
+                None => {
+                    thumbnails.known.insert(key.clone(), asked);
+                    thumbnails.order.push_back(key);
+                }
             }
             thumbnails.in_flight += 1;
             let Thumbnail {
@@ -405,17 +440,19 @@ impl DirFleet {
                 size,
                 animated,
             } = request.clone();
-            commands.push(Command::request_from_shell(request).then_send(move |file| {
-                Event::ThumbnailMade {
-                    path,
-                    edge,
-                    animated,
-                    revision,
-                    size,
-                    frame,
-                    file,
-                }
-            }));
+            commands.push(
+                Command::request_from_shell(request).then_send(move |outcome| {
+                    Event::ThumbnailMade {
+                        path,
+                        edge,
+                        animated,
+                        revision,
+                        size,
+                        frame,
+                        outcome,
+                    }
+                }),
+            );
         }
         thumbnails.trim();
         Command::all(commands)
@@ -437,11 +474,11 @@ impl DirFleet {
                 revision,
                 size,
                 frame,
-                file,
+                outcome,
             } => {
                 thumbnails.in_flight = thumbnails.in_flight.saturating_sub(1);
                 let Some(known) = thumbnails.known.get_mut(&Key {
-                    path,
+                    path: path.clone(),
                     edge,
                     animated,
                 }) else {
@@ -452,8 +489,52 @@ impl DirFleet {
                 if (known.revision, known.size, known.frame) != (revision, size, frame) {
                     return Command::done();
                 }
-                known.state = file.map_or(State::Failed, State::Made);
-                render()
+                match outcome {
+                    ThumbnailOutcome::Made(file) => {
+                        known.state = State::Made(file);
+                        known.retries = 0;
+                        render()
+                    }
+                    ThumbnailOutcome::Failed => {
+                        known.state = State::Failed;
+                        render()
+                    }
+                    ThumbnailOutcome::Retry => {
+                        known.state = State::Waiting;
+                        known.retries = known.retries.saturating_add(1);
+                        let millis = retry_millis(known.retries);
+                        Command::request_from_shell(Delay { millis }).then_send(move |()| {
+                            Event::ThumbnailDue {
+                                path,
+                                edge,
+                                animated,
+                                revision,
+                                size,
+                                frame,
+                            }
+                        })
+                    }
+                }
+            }
+            Event::ThumbnailDue {
+                path,
+                edge,
+                animated,
+                revision,
+                size,
+                frame,
+            } => {
+                if let Some(known) = thumbnails.known.get_mut(&Key {
+                    path,
+                    edge,
+                    animated,
+                }) && (known.revision, known.size, known.frame) == (revision, size, frame)
+                    && known.state == State::Waiting
+                {
+                    known.state = State::Due;
+                }
+                // The pass after every event asks for it, if still in view.
+                Command::done()
             }
             Event::RetryPreview { path } => {
                 for animated in [false, true] {

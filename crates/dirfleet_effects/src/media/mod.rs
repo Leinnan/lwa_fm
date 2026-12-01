@@ -247,12 +247,7 @@ pub fn thumbnail_for_source(
             if let Some(image) = generate_shell_poster(source_path, target_edge, &path, cacheable) {
                 return Ok(image);
             }
-            video::poster_cached_to(
-                source,
-                target_edge,
-                cancel,
-                cacheable.then(|| path.clone()),
-            )?
+            video::poster_cached_to(source, target_edge, cancel, cacheable.then(|| path.clone()))?
         }
         ThumbnailKind::Image => {
             // ImageIO writes the cached thumbnail itself, scaled as it
@@ -266,8 +261,10 @@ pub fn thumbnail_for_source(
             {
                 return Ok(image);
             }
+            // Decoding can't be interrupted, so the budget is checked before
+            // it; once the pixels exist they are kept, however long it took,
+            // or a slow file would be decoded again on every retry.
             let image = decode::thumbnail_from_source(source_path, target_edge)?;
-            process::check(cancel, deadline)?;
             if cacheable && source.unchanged() {
                 // Encode before taking the publication lock; hold it only to
                 // check the source is still current and to rename the file.
@@ -281,7 +278,14 @@ pub fn thumbnail_for_source(
             decode::decoded_from_dynamic(&image, name)
         }
     };
-    process::check(cancel, deadline)?;
+    // A finished thumbnail is not thrown away for being late; only one
+    // nobody wants any more is.
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(MediaError::new(
+            process::ErrorKind::Cancelled,
+            "Preview cancelled",
+        ));
+    }
     Ok(image)
 }
 
@@ -434,9 +438,34 @@ pub fn thumbnail_file(
     size: u64,
     cancel: &AtomicBool,
 ) -> Option<PathBuf> {
-    let kind = thumbnail_kind(path)?;
+    thumbnail_file_result(path, edge, revision, size, cancel).ok()
+}
+
+/// A file that has no thumbnail, or none that can be kept.
+fn no_thumbnail(why: &str) -> MediaError {
+    MediaError::new(process::ErrorKind::Unsupported, why)
+}
+
+/// The cache could not take the file (a full disk, say): worth another try.
+fn not_saved() -> MediaError {
+    MediaError::new(
+        process::ErrorKind::Unavailable,
+        "Could not save the thumbnail",
+    )
+}
+
+/// [`thumbnail_file`], saying why there is none, so callers can tell a
+/// file to try again later (busy, timed out) from one that has no thumbnail.
+pub fn thumbnail_file_result(
+    path: &Path,
+    edge: u32,
+    revision: u128,
+    size: u64,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, MediaError> {
+    let kind = thumbnail_kind(path).ok_or_else(|| no_thumbnail("Not an image or a video"))?;
     if revision == 0 {
-        return None;
+        return Err(no_thumbnail("The file's version is unknown"));
     }
     // Choices are kept under the listing's version; the cache is named after
     // the file as it is on disk (a link's target, a listing that lags).
@@ -447,7 +476,7 @@ pub fn thumbnail_file(
     };
     let source = SourceKey::resolve(path, revision, size);
     if source.revision == 0 {
-        return None;
+        return Err(no_thumbnail("The file's version is unknown"));
     }
     let cache_path = cache::thumbnail_cache_path(path, edge, source.revision, source.size);
     // Video posters keep their own format in the cache, so what shells draw
@@ -467,40 +496,43 @@ pub fn thumbnail_file(
     };
     if let Some(found) = cache::cached_variant(&file) {
         cache::touch(&found);
-        return Some(found);
+        return Ok(found);
     }
     // AVFoundation writes a video's poster directly, with no process; images
     // go through the cache below, which takes ImageIO where it is best.
     #[cfg(target_os = "macos")]
     {
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
+            return Err(MediaError::new(
+                process::ErrorKind::Cancelled,
+                "Preview cancelled",
+            ));
         }
         let _access_time = crate::access_time::PreserveAccessTime::new(path);
         if kind == ThumbnailKind::Video {
-            let poster = macos::video_poster(path, edge, chosen, &file);
-            if poster.is_some() {
-                return poster;
+            if let Some(poster) = macos::video_poster(path, edge, chosen, &file) {
+                return Ok(poster);
             }
         } else if macos::decodes_best(path) {
             // ImageIO writes the file a shell draws; reading it back to
             // hand over pixels nobody asked for would only cost time.
-            let written = macos::image_thumbnail(path, edge, &file);
-            if written.is_some() {
-                return written;
+            if let Some(written) = macos::image_thumbnail(path, edge, &file) {
+                return Ok(written);
             }
         }
     }
-    let image = thumbnail_for_source(&source, path, kind, edge, chosen, cancel).ok()?;
+    let image = thumbnail_for_source(&source, path, kind, edge, chosen, cancel)?;
     if let Some(found) = cache::cached_variant(&file) {
-        return Some(found);
+        return Ok(found);
     }
-    let width = u32::try_from(image.width).ok()?;
-    let height = u32::try_from(image.height).ok()?;
-    let rgba = RgbaImage::from_raw(width, height, image.rgba.to_vec())?;
-    let (bytes, ext) = cache::encode_thumbnail(&image::DynamicImage::ImageRgba8(rgba))?;
+    let invalid = || MediaError::new(process::ErrorKind::InvalidMedia, "Invalid thumbnail pixels");
+    let width = u32::try_from(image.width).map_err(|_| invalid())?;
+    let height = u32::try_from(image.height).map_err(|_| invalid())?;
+    let rgba = RgbaImage::from_raw(width, height, image.rgba.to_vec()).ok_or_else(invalid)?;
+    let (bytes, ext) =
+        cache::encode_thumbnail(&image::DynamicImage::ImageRgba8(rgba)).ok_or_else(invalid)?;
     cache::atomic_write_thumbnail(&file, &bytes, ext);
-    cache::cached_variant(&file)
+    cache::cached_variant(&file).ok_or_else(not_saved)
 }
 
 /// A video's or GIF's frames as a looping GIF a shell can play.
@@ -515,17 +547,28 @@ pub fn animated_preview_file(
     size: u64,
     cancel: &AtomicBool,
 ) -> Option<PathBuf> {
-    let kind = match kinds::media_kind(path)? {
-        kinds::MediaKind::AnimatedImage => AnimatedSourceKind::Gif,
-        kinds::MediaKind::Video => AnimatedSourceKind::Video,
-        kinds::MediaKind::Image => return None,
+    animated_preview_file_result(path, edge, revision, size, cancel).ok()
+}
+
+/// [`animated_preview_file`], saying why there is none.
+pub fn animated_preview_file_result(
+    path: &Path,
+    edge: u32,
+    revision: u128,
+    size: u64,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, MediaError> {
+    let kind = match kinds::media_kind(path) {
+        Some(kinds::MediaKind::AnimatedImage) => AnimatedSourceKind::Gif,
+        Some(kinds::MediaKind::Video) => AnimatedSourceKind::Video,
+        Some(kinds::MediaKind::Image) | None => return Err(no_thumbnail("Nothing to play")),
     };
     if revision == 0 {
-        return None;
+        return Err(no_thumbnail("The file's version is unknown"));
     }
     let source = SourceKey::resolve(path, revision, size);
     if source.revision == 0 {
-        return None;
+        return Err(no_thumbnail("The file's version is unknown"));
     }
     let spec = video::PreviewSpec::for_display(edge as f32);
     let cache_path = cache::thumbnail_cache_path(path, spec.max_edge, source.revision, source.size);
@@ -536,19 +579,24 @@ pub fn animated_preview_file(
     let file = cache_path.with_file_name(format!("{stem}_playing.gif"));
     if file.is_file() {
         cache::touch(&file);
-        return Some(file);
+        return Ok(file);
     }
     // Reading frames must not count as the user opening the file.
     let _access_time = crate::access_time::PreserveAccessTime::new(path);
     let mut task = video::VideoTask::new(source, spec, kind);
     let animation = loop {
-        match task.step(cancel).ok()? {
+        match task.step(cancel)? {
             video::PreviewStep::Complete(animation) => break animation,
             video::PreviewStep::Continue(_) => {}
         }
     };
-    let bytes = encode_animation_gif(&animation).ok()?;
-    cache::atomic_save_bytes(&bytes, &file).then_some(file)
+    let bytes = encode_animation_gif(&animation)
+        .map_err(|why| MediaError::new(process::ErrorKind::InvalidMedia, why))?;
+    if cache::atomic_save_bytes(&bytes, &file) {
+        Ok(file)
+    } else {
+        Err(not_saved())
+    }
 }
 
 #[cfg(test)]
@@ -612,9 +660,8 @@ mod tests {
             .expect("write fixture");
         let (revision, size) = revision_of(&source);
         let cancel = AtomicBool::new(false);
-        let image =
-            load_or_generate_thumbnail(&source, ThumbnailKind::Image, 96, 1, 7, &cancel)
-                .expect("a thumbnail despite the stale listing");
+        let image = load_or_generate_thumbnail(&source, ThumbnailKind::Image, 96, 1, 7, &cancel)
+            .expect("a thumbnail despite the stale listing");
         assert_eq!((image.width, image.height), (96, 32));
         let current = cache::thumbnail_cache_path(&source, 96, revision, size);
         assert!(

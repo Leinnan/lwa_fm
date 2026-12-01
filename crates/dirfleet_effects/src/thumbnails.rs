@@ -8,9 +8,27 @@ use std::sync::{Mutex, PoisonError, Weak};
 use crossbeam::channel::{self, Sender};
 use crux_core::Request;
 use crux_core::effects::ResolveSink;
-use dirfleet_core::app::{MediaNotice, MediaNotices, Thumbnail, ToastKind};
+use dirfleet_core::app::{MediaNotice, MediaNotices, Thumbnail, ThumbnailOutcome, ToastKind};
 
+use crate::media::process::{ErrorKind, MediaError};
 use crate::media::{self, Notice};
+
+/// The core's view of a thumbnail job's result: whether a file that has no
+/// thumbnail now should be asked for again later.
+fn outcome(result: Result<std::path::PathBuf, MediaError>) -> ThumbnailOutcome {
+    match result {
+        Ok(file) => ThumbnailOutcome::Made(file.to_string_lossy().into_owned()),
+        Err(error) => match error.kind {
+            ErrorKind::Cancelled
+            | ErrorKind::Busy
+            | ErrorKind::Timeout
+            | ErrorKind::Unavailable => ThumbnailOutcome::Retry,
+            ErrorKind::Unsupported | ErrorKind::InvalidMedia | ErrorKind::Limit => {
+                ThumbnailOutcome::Failed
+            }
+        },
+    }
+}
 
 /// Thumbnails made at once: half the cores, leaving the rest to the
 /// interface and to what the thumbnails are drawn for.
@@ -43,16 +61,18 @@ impl ThumbnailHandler {
                             animated,
                         } = &request.operation;
                         let make = if *animated {
-                            media::animated_preview_file
+                            media::animated_preview_file_result
                         } else {
-                            media::thumbnail_file
+                            media::thumbnail_file_result
                         };
-                        let file = make(Path::new(path), *edge, *revision, *size, &cancel)
-                            .map(|file| file.to_string_lossy().into_owned());
+                        let result = make(Path::new(path), *edge, *revision, *size, &cancel);
+                        if let Err(error) = &result {
+                            media::video::recover_backend(error.kind);
+                        }
                         let Some(sink) = sink.upgrade() else {
                             return;
                         };
-                        let _ = sink.resolve_request(&mut request, file);
+                        let _ = sink.resolve_request(&mut request, outcome(result));
                     }
                 });
             if let Err(error) = spawned {

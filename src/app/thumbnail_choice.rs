@@ -127,6 +127,50 @@ pub fn get(path: &Path, revision: u128, size: u64) -> Option<Duration> {
     choices.get(path, revision, size)
 }
 
+/// Forgets, on a thread of its own, the choices that can never hold again:
+/// for files that changed since, or are gone from a folder still there.
+#[cfg_attr(test, allow(dead_code))]
+pub fn prune_in_background() {
+    let spawned = std::thread::Builder::new()
+        .name("lwa_choice_prune".into())
+        .spawn(|| {
+            let listed: Vec<(PathBuf, ThumbnailChoice)> = CHOICES
+                .read()
+                .map(|choices| {
+                    choices
+                        .by_path
+                        .iter()
+                        .map(|(path, choice)| (path.clone(), *choice))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let stale: Vec<(PathBuf, ThumbnailChoice)> = listed
+                .into_iter()
+                .filter(|(path, choice)| {
+                    !dirfleet_effects::thumbnail_choices::choice_holds(
+                        path,
+                        choice.revision,
+                        choice.size,
+                    )
+                })
+                .collect();
+            if stale.is_empty() {
+                return;
+            }
+            if let Ok(mut choices) = CHOICES.write() {
+                for (path, choice) in stale {
+                    // Only if nobody chose again meanwhile.
+                    if choices.by_path.get(&path) == Some(&choice) {
+                        choices.remove(&path);
+                    }
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        log::debug!("thumbnail choices not pruned: {error}");
+    }
+}
+
 /// Whether `path` has a choice, current or not.
 #[must_use]
 pub fn has(path: &Path) -> bool {
