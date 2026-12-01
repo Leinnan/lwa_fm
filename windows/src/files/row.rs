@@ -119,6 +119,12 @@ pub enum RowMessage {
     Unreadable(String),
 }
 
+/// What a row tells itself when its thumbnail file can't be read.
+fn unreadable(row: &RowView, context: &ViewContext<Row>) -> Callback<()> {
+    let file = row.thumbnail.clone();
+    context.callback(move |()| RowMessage::Unreadable(file.clone()))
+}
+
 /// The fill behind an entry: marked when selected, lighter under the pointer.
 pub fn entry_fill(selected: bool, hovered: bool) -> Brush {
     match (selected, hovered) {
@@ -292,11 +298,7 @@ impl Component for Row {
                             .corner_radius(1.5)
                             .background(mark)
                             .vertical_alignment(VerticalAlignment::Center),
-                        super::tagged_icon(row, 16.0, 6.0, {
-                            let file = row.thumbnail.clone();
-                            context.callback(move |()| RowMessage::Unreadable(file.clone()))
-                        })
-                        .grid_column(1),
+                        super::tagged_icon(row, 16.0, 6.0, unreadable(row, context)).grid_column(1),
                         Grid::new()
                             .grid_column(2)
                             .columns(lengths(&input.cells))

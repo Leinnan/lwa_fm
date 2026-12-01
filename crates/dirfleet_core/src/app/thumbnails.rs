@@ -75,10 +75,11 @@ pub struct ThumbnailKey {
     pub animated: bool,
 }
 
-/// Stops making the thumbnails `keys` name, asked for and no longer wanted
-/// (scrolled out of view, the pointer moved on): a queued one is dropped
-/// and a running one cancelled. Each is still answered, as
-/// [`ThumbnailOutcome::Retry`].
+/// Stops making the thumbnails `keys` name, which are wanted no more.
+///
+/// They were asked for, then scrolled out of view or the pointer moved on:
+/// a queued one is dropped and a running one cancelled. Each is still
+/// answered, as [`ThumbnailOutcome::Retry`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForgetThumbnails {
     pub keys: Vec<ThumbnailKey>,
@@ -332,6 +333,141 @@ impl Thumbnails {
         }
     }
 
+    /// Asks for `request` (named `key`) unless it was asked, made or failed
+    /// already, or there is no room for it now; `pass` is this pass over
+    /// what is wanted.
+    fn ask(&mut self, key: Key, request: Thumbnail, pass: u64) -> Option<Command<Effect, Event>> {
+        let frame = self.frame_of(
+            &request.path,
+            request.animated,
+            request.revision,
+            request.size,
+        );
+        let room = if request.animated {
+            self.in_flight_animated < IN_FLIGHT_ANIMATED
+        } else {
+            self.in_flight < IN_FLIGHT
+        };
+        let attempt = self.attempts + 1;
+        let asked = |previous| Known {
+            revision: request.revision,
+            size: request.size,
+            frame,
+            state: State::Asked,
+            retries: 0,
+            attempt,
+            previous,
+            used: pass,
+        };
+        match self.known.get_mut(&key) {
+            Some(known)
+                if (known.revision, known.size, known.frame)
+                    == (request.revision, request.size, frame) =>
+            {
+                known.used = pass;
+                // Asked, made or failed already; a retry once it is due.
+                if known.state != State::Due || !room {
+                    return None;
+                }
+                known.state = State::Asked;
+                known.attempt = attempt;
+            }
+            _ if !room => return None,
+            Some(known) => {
+                // A new version: the earlier one's file shows until this
+                // one's comes.
+                let previous = match &known.state {
+                    State::Made(file) => Some(file.clone()),
+                    _ => known.previous.take(),
+                };
+                *known = asked(previous);
+            }
+            None => {
+                self.known.insert(key, asked(None));
+            }
+        }
+        self.attempts = attempt;
+        if request.animated {
+            self.in_flight_animated += 1;
+        } else {
+            self.in_flight += 1;
+        }
+        let Thumbnail {
+            path,
+            edge,
+            animated,
+            ..
+        } = request.clone();
+        Some(
+            Command::request_from_shell(request).then_send(move |outcome| Event::ThumbnailMade {
+                path,
+                edge,
+                animated,
+                attempt,
+                outcome,
+            }),
+        )
+    }
+
+    /// The effects answered the request `attempt` for `key` with `outcome`.
+    fn made(
+        &mut self,
+        key: Key,
+        attempt: u64,
+        outcome: ThumbnailOutcome,
+    ) -> Command<Effect, Event> {
+        if key.animated {
+            self.in_flight_animated = self.in_flight_animated.saturating_sub(1);
+        } else {
+            self.in_flight = self.in_flight.saturating_sub(1);
+        }
+        let Some(known) = self.known.get_mut(&key) else {
+            return Command::done();
+        };
+        // An answer to an earlier request (for an older version of the file,
+        // the frame chosen before, or one forgotten since) is dropped.
+        if known.attempt != attempt || known.state != State::Asked {
+            return Command::done();
+        }
+        match outcome {
+            ThumbnailOutcome::Made(file) => {
+                known.state = State::Made(file);
+                known.retries = 0;
+                known.previous = None;
+                render()
+            }
+            ThumbnailOutcome::Failed => {
+                known.state = State::Failed;
+                render()
+            }
+            ThumbnailOutcome::Retry => DirFleet::retry_later(key, known),
+        }
+    }
+
+    /// Forgets what was asked for and is not in `wanted`: the effects drop
+    /// or cancel it, and it is asked for afresh if it comes back into view.
+    /// Its slot frees when the effects answer.
+    fn forget_unwanted(&mut self, wanted: &HashSet<Key>) -> Option<Command<Effect, Event>> {
+        let forgotten: Vec<Key> = self
+            .known
+            .iter()
+            .filter(|(key, known)| known.state == State::Asked && !wanted.contains(*key))
+            .map(|(key, _)| key.clone())
+            .collect();
+        if forgotten.is_empty() {
+            return None;
+        }
+        for key in &forgotten {
+            self.known.remove(key);
+        }
+        Some(
+            Command::notify_shell(ForgetThumbnails {
+                keys: forgotten.into_iter().map(ThumbnailKey::from).collect(),
+            })
+            .into(),
+        )
+    }
+
     /// Forgets the thumbnails wanted longest ago beyond [`KEPT`], a quarter
     /// over it at a time so this runs rarely; those asked for stay.
     fn trim(&mut self) {
@@ -462,6 +598,31 @@ impl DirFleet {
     /// then the rows in view. What was asked for and is no longer wanted is
     /// forgotten, so the effects drop it instead of making it.
     pub(super) fn request_thumbnails(model: &mut Model) -> Command<Effect, Event> {
+        let wanted = Self::wanted_thumbnails(model);
+        let thumbnails = &mut model.thumbnails;
+        thumbnails.pass += 1;
+        let pass = thumbnails.pass;
+        let mut commands = Vec::new();
+        let mut seen = HashSet::with_capacity(wanted.len());
+        for request in wanted {
+            let key = Key {
+                path: request.path.clone(),
+                edge: request.edge,
+                animated: request.animated,
+            };
+            if seen.insert(key.clone())
+                && let Some(command) = thumbnails.ask(key, request, pass)
+            {
+                commands.push(command);
+            }
+        }
+        commands.extend(thumbnails.forget_unwanted(&seen));
+        thumbnails.trim();
+        Command::all(commands)
+    }
+
+    /// What the shown tabs and the inspector want, most wanted first.
+    fn wanted_thumbnails(model: &Model) -> Vec<Thumbnail> {
         let selected = model.settings.animate_selected_previews;
         let mut wanted = Vec::new();
         for window in &model.windows {
@@ -483,126 +644,7 @@ impl DirFleet {
                 tab.wanted_thumbnails(edge, &mut wanted);
             }
         }
-        let thumbnails = &mut model.thumbnails;
-        thumbnails.pass += 1;
-        let pass = thumbnails.pass;
-        let mut commands = Vec::new();
-        let mut seen = HashSet::with_capacity(wanted.len());
-        for request in wanted {
-            let key = Key {
-                path: request.path.clone(),
-                edge: request.edge,
-                animated: request.animated,
-            };
-            if !seen.insert(key.clone()) {
-                continue;
-            }
-            let frame = thumbnails.frame_of(
-                &request.path,
-                request.animated,
-                request.revision,
-                request.size,
-            );
-            let room = if request.animated {
-                thumbnails.in_flight_animated < IN_FLIGHT_ANIMATED
-            } else {
-                thumbnails.in_flight < IN_FLIGHT
-            };
-            let attempt = thumbnails.attempts + 1;
-            match thumbnails.known.get_mut(&key) {
-                Some(known)
-                    if (known.revision, known.size, known.frame)
-                        == (request.revision, request.size, frame) =>
-                {
-                    known.used = pass;
-                    // Asked, made or failed already; a retry once it is due.
-                    if known.state != State::Due || !room {
-                        continue;
-                    }
-                    known.state = State::Asked;
-                    known.attempt = attempt;
-                }
-                _ if !room => continue,
-                Some(known) => {
-                    // A new version: the earlier one's file shows until
-                    // this one's comes.
-                    let previous = match &known.state {
-                        State::Made(file) => Some(file.clone()),
-                        _ => known.previous.take(),
-                    };
-                    *known = Known {
-                        revision: request.revision,
-                        size: request.size,
-                        frame,
-                        state: State::Asked,
-                        retries: 0,
-                        attempt,
-                        previous,
-                        used: pass,
-                    };
-                }
-                None => {
-                    thumbnails.known.insert(
-                        key,
-                        Known {
-                            revision: request.revision,
-                            size: request.size,
-                            frame,
-                            state: State::Asked,
-                            retries: 0,
-                            attempt,
-                            previous: None,
-                            used: pass,
-                        },
-                    );
-                }
-            }
-            thumbnails.attempts = attempt;
-            if request.animated {
-                thumbnails.in_flight_animated += 1;
-            } else {
-                thumbnails.in_flight += 1;
-            }
-            let Thumbnail {
-                path,
-                edge,
-                animated,
-                ..
-            } = request.clone();
-            commands.push(
-                Command::request_from_shell(request).then_send(move |outcome| {
-                    Event::ThumbnailMade {
-                        path,
-                        edge,
-                        animated,
-                        attempt,
-                        outcome,
-                    }
-                }),
-            );
-        }
-        // Asked for and wanted no more: the effects drop or cancel them, and
-        // they are asked for afresh if they come back into view. Their slots
-        // free when the effects answer.
-        let forgotten: Vec<Key> = thumbnails
-            .known
-            .iter()
-            .filter(|(key, known)| known.state == State::Asked && !seen.contains(*key))
-            .map(|(key, _)| key.clone())
-            .collect();
-        if !forgotten.is_empty() {
-            for key in &forgotten {
-                thumbnails.known.remove(key);
-            }
-            commands.push(
-                Command::notify_shell(ForgetThumbnails {
-                    keys: forgotten.into_iter().map(ThumbnailKey::from).collect(),
-                })
-                .into(),
-            );
-        }
-        thumbnails.trim();
-        Command::all(commands)
+        wanted
     }
 
     /// Listens to the media service from the start.
@@ -635,46 +677,15 @@ impl DirFleet {
                 animated,
                 attempt,
                 outcome,
-            } => {
-                if animated {
-                    thumbnails.in_flight_animated = thumbnails.in_flight_animated.saturating_sub(1);
-                } else {
-                    thumbnails.in_flight = thumbnails.in_flight.saturating_sub(1);
-                }
-                let Some(known) = thumbnails.known.get_mut(&Key {
-                    path: path.clone(),
+            } => thumbnails.made(
+                Key {
+                    path,
                     edge,
                     animated,
-                }) else {
-                    return Command::done();
-                };
-                // An answer to an earlier request (for an older version of
-                // the file, the frame chosen before, or one forgotten since)
-                // is dropped.
-                if known.attempt != attempt || known.state != State::Asked {
-                    return Command::done();
-                }
-                match outcome {
-                    ThumbnailOutcome::Made(file) => {
-                        known.state = State::Made(file);
-                        known.retries = 0;
-                        known.previous = None;
-                        render()
-                    }
-                    ThumbnailOutcome::Failed => {
-                        known.state = State::Failed;
-                        render()
-                    }
-                    ThumbnailOutcome::Retry => Self::retry_later(
-                        Key {
-                            path,
-                            edge,
-                            animated,
-                        },
-                        known,
-                    ),
-                }
-            }
+                },
+                attempt,
+                outcome,
+            ),
             Event::ThumbnailUnreadable { file } => {
                 // A shell couldn't read the file it was given: each row
                 // showing it is made again, after a wait (so a file a shell

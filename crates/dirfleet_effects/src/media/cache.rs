@@ -43,9 +43,11 @@ fn recency() -> std::sync::MutexGuard<'static, LruCache<PathBuf, SystemTime>> {
     RECENCY.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Records that a cache entry was used. Recency lives in memory: a read
-/// writes nothing to the disk. Maintenance carries it over to the file's
-/// modified time, in one pass, so the eviction order survives a restart.
+/// Records that a cache entry was used.
+///
+/// Recency lives in memory: a read writes nothing to the disk. Maintenance
+/// carries it over to the file's modified time, in one pass, so the eviction
+/// order survives a restart.
 pub fn touch(path: &Path) {
     recency().put(path.to_path_buf(), SystemTime::now());
 }
@@ -225,8 +227,16 @@ pub fn maintain(root: &Path, max_bytes: u64, target_bytes: u64) {
             recency,
         });
     }
-    // Entries for other versions of a file than its newest can't be asked
-    // for again; they go, unless something drew them just now.
+    drop_older_versions(&mut groups, in_use);
+    evict(groups, max_bytes, target_bytes, in_use);
+}
+
+/// Drops the entries for versions of a file other than its newest, which
+/// can't be asked for again, unless something drew them just now.
+fn drop_older_versions(
+    groups: &mut std::collections::HashMap<String, Vec<Member>>,
+    in_use: impl Fn(SystemTime) -> bool,
+) {
     for members in groups.values_mut() {
         let Some(newest) = members
             .iter()
@@ -245,6 +255,16 @@ pub fn maintain(root: &Path, max_bytes: u64, target_bytes: u64) {
             false
         });
     }
+}
+
+/// Above `max_bytes`, evicts the files least recently used, a whole file's
+/// entries at a time, down to `target_bytes`; entries in use stay.
+fn evict(
+    groups: std::collections::HashMap<String, Vec<Member>>,
+    max_bytes: u64,
+    target_bytes: u64,
+    in_use: impl Fn(SystemTime) -> bool,
+) {
     let mut files: Vec<(SystemTime, u64, Vec<PathBuf>)> = groups
         .into_values()
         .filter(|members| !members.is_empty())
@@ -343,10 +363,12 @@ fn thumbnail_entry(path: &Path, target_edge: u32, made_by_ffmpeg: bool) -> u64 {
     hasher.finish()
 }
 
-/// Where the thumbnail of `path` at `target_edge` is cached. The `.jpg` name
-/// is the default; images with transparency are stored next to it as `.png`
-/// (see [`cached_variant`] and [`atomic_save_image`]). A video's is the
-/// poster `FFmpeg` made, so its name depends on the `FFmpeg` build too.
+/// Where the thumbnail of `path` at `target_edge` is cached.
+///
+/// The `.jpg` name is the default; images with transparency are stored next
+/// to it as `.png` (see [`cached_variant`] and [`atomic_save_image`]). A
+/// video's is the poster `FFmpeg` made, so its name depends on the `FFmpeg`
+/// build too.
 pub fn thumbnail_cache_path(
     path: &Path,
     target_edge: u32,

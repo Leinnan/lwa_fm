@@ -143,6 +143,7 @@ fn take_slot(
             .0;
     }
     *busy += 1;
+    drop(busy);
     Ok(())
 }
 
@@ -151,9 +152,11 @@ fn release_slot() {
     VIDEO_AVAILABLE.notify_one();
 }
 
-/// A turn at the media processes for a whole operation (a poster's probe
-/// and sample, one overview step). Its time budget should start once this
-/// is granted: waiting behind other files is not this file's fault.
+/// A turn at the media processes for a whole operation.
+///
+/// An operation is a poster's probe and sample, or one overview step. Its
+/// time budget should start once this is granted: waiting behind other
+/// files is not this file's fault.
 pub struct OperationPermit {
     /// How long the turn took to come.
     pub waited: Duration,
@@ -457,13 +460,13 @@ mod tests {
         let nested = OperationPermit::acquire(&AtomicBool::new(false)).expect("re-entrant");
         assert!(VideoPermit::acquire(&AtomicBool::new(false), Instant::now()).is_ok());
         drop(nested);
-        let waiter = thread::spawn(|| {
+        let later = thread::spawn(|| {
             let turn = OperationPermit::acquire(&AtomicBool::new(false)).expect("a later turn");
             turn.waited
         });
         thread::sleep(Duration::from_millis(150));
         drop(first);
-        let waited = waiter.join().expect("waiter");
+        let waited = later.join().expect("the later turn");
         assert!(waited >= Duration::from_millis(100), "{waited:?}");
         let cancelled = AtomicBool::new(true);
         let held = OperationPermit::acquire(&AtomicBool::new(false)).expect("a turn");

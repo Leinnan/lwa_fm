@@ -88,6 +88,10 @@ impl ThumbnailChoices {
         }
     }
 
+    #[allow(
+        clippy::needless_collect,
+        reason = "copied out so the disk is read without holding the lock"
+    )]
     fn prune(&self) {
         let listed: Vec<(String, ChosenFrame)> = self
             .by_path
@@ -112,8 +116,10 @@ impl ThumbnailChoices {
                 removed = true;
             }
         }
-        if removed {
-            self.save(&by_path);
+        let kept = removed.then(|| by_path.clone());
+        drop(by_path);
+        if let Some(kept) = kept {
+            self.save(&kept);
         }
     }
 
@@ -172,21 +178,23 @@ impl ThumbnailChoices {
 }
 
 /// Whether a choice made for the version (`revision`, `size`) of the file at
-/// `path` may still hold: the file is that version, or it can't be reached
-/// (its folder is gone too, as on an unplugged drive). It reads the disk.
+/// `path` may still hold.
+///
+/// It does while the file is that version, or can't be reached (its folder
+/// is gone too, as on an unplugged drive). It reads the disk.
 pub fn choice_holds(path: &Path, revision: u128, size: u64) -> bool {
-    match std::fs::metadata(path) {
-        Ok(metadata) => {
+    std::fs::metadata(path).map_or_else(
+        // Gone, unless its folder can't be reached either.
+        |_| !path.parent().is_some_and(Path::is_dir),
+        |metadata| {
             let current = metadata
                 .modified()
                 .ok()
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or(0, |age| age.as_nanos());
             (current, metadata.len()) == (revision, size)
-        }
-        // Gone, unless its folder can't be reached either.
-        Err(_) => !path.parent().is_some_and(Path::is_dir),
-    }
+        },
+    )
 }
 
 #[cfg(test)]

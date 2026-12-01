@@ -307,7 +307,7 @@ fn remember_poster(source: &SourceKey, edge: u32, sample: &Sample) {
 
 /// Whether reading a cache entry failed because the entry is broken (and
 /// should go), rather than because the read was cancelled or ran late.
-fn is_corrupt(error: &MediaError) -> bool {
+const fn is_corrupt(error: &MediaError) -> bool {
     matches!(error.kind, ErrorKind::InvalidMedia | ErrorKind::Limit)
 }
 
@@ -554,9 +554,10 @@ pub fn chosen_poster(
     frame_at(source, edge, at, cache_path, cancel, true)
 }
 
-/// A frame the thumbnail picker shows, as [`chosen_poster`] makes one:
-/// saved to `cache_path` (reopening the picker reads it back), but not kept
-/// in memory, where browsing would push out the frames actually chosen.
+/// A frame the thumbnail picker shows, as [`chosen_poster`] makes one.
+///
+/// It is saved to `cache_path` (reopening the picker reads it back), but not
+/// kept in memory, where browsing would push out the frames actually chosen.
 pub fn picker_frame(
     source: &SourceKey,
     edge: u32,
@@ -640,6 +641,10 @@ thread_local! {
         const { std::cell::Cell::new(Duration::ZERO) };
 }
 
+#[allow(
+    clippy::missing_const_for_fn,
+    reason = "tests read a thread-local here"
+)]
 fn settling_window() -> Duration {
     #[cfg(any(test, feature = "test-support"))]
     return SETTLING_IN_TESTS.get();
@@ -678,8 +683,12 @@ impl SourceKey {
     /// a listing describes a symbolic link by the link itself, and can lag
     /// the disk. With no readable metadata, `revision` and `size` (the
     /// listing's) are kept and no cache entry will be written for them
-    /// unless they match.
+    /// unless they match. A `revision` of 0 (the version is unknown, so
+    /// nothing is cached) stays 0.
     pub fn resolve(path: &Path, revision: u128, size: u64) -> Self {
+        if revision == 0 {
+            return Self::new(path, revision, size);
+        }
         let (revision, size) = fs::metadata(path)
             .ok()
             .and_then(|metadata| {

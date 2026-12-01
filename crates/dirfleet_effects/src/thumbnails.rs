@@ -124,6 +124,7 @@ impl Lane {
             .into_iter()
             .partition(|job| keys.contains(&key_of(&job.request.operation)));
         state.queue = kept;
+        drop(state);
         dropped.into()
     }
 

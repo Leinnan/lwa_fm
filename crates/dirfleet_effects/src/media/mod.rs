@@ -196,9 +196,10 @@ pub fn load_or_generate_thumbnail(
     )
 }
 
-/// [`load_or_generate_thumbnail`] for a source already read from the disk
-/// ([`SourceKey::resolve`]): its revision and size name the cache entry.
-/// `chosen` is the frame the user picked for a video's thumbnail;
+/// [`load_or_generate_thumbnail`] for a source already read from the disk.
+///
+/// The source's revision and size ([`SourceKey::resolve`]) name the cache
+/// entry. `chosen` is the frame the user picked for a video's thumbnail;
 /// `poster_checked` says the caller looked for a cached poster already.
 pub fn thumbnail_for_source(
     source: &SourceKey,
@@ -440,7 +441,7 @@ fn generate_shell_poster(
     static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
     // Counted in only while there is room, in one step: two workers can't
     // both take the last place.
-    let room = IN_FLIGHT.fetch_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |calls| {
+    let room = IN_FLIGHT.try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |calls| {
         (calls <= MAX_STUCK_SHELL_CALLS).then_some(calls + 1)
     });
     if room.is_err() {
@@ -549,19 +550,23 @@ fn made_poster(
     chosen: Option<Duration>,
 ) -> Vec<PathBuf> {
     let (revision, size) = (source.revision, source.size);
-    match chosen {
-        Some(at) => vec![cache::chosen_poster_cache_path(
-            path,
-            edge,
-            revision,
-            size,
-            at.as_millis() as u64,
-        )],
-        None => vec![
-            cache::thumbnail_cache_path(path, edge, revision, size),
-            shell_poster_path(&cache::still_cache_path(path, edge, revision, size)),
-        ],
-    }
+    chosen.map_or_else(
+        || {
+            vec![
+                cache::thumbnail_cache_path(path, edge, revision, size),
+                shell_poster_path(&cache::still_cache_path(path, edge, revision, size)),
+            ]
+        },
+        |at| {
+            vec![cache::chosen_poster_cache_path(
+                path,
+                edge,
+                revision,
+                size,
+                at.as_millis() as u64,
+            )]
+        },
+    )
 }
 
 /// A file that has no thumbnail, or none that can be kept.
@@ -625,9 +630,11 @@ pub fn thumbnail_file_result(
         return Ok(found);
     }
     // A poster another path made already is drawn as it is, not copied.
-    let made = (kind == ThumbnailKind::Video)
-        .then(|| made_poster(path, edge, &source, chosen))
-        .unwrap_or_default();
+    let made = if kind == ThumbnailKind::Video {
+        made_poster(path, edge, &source, chosen)
+    } else {
+        Vec::new()
+    };
     if let Some(found) = made.iter().find(|candidate| candidate.is_file()) {
         cache::touch(found);
         return Ok(found.clone());
