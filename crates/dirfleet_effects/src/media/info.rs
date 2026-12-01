@@ -34,6 +34,10 @@ fn picture(path: &Path) -> Option<(u32, u32)> {
 pub fn read(asked: &ProbeMedia) -> MediaInfo {
     let path = Path::new(&asked.path);
     let cancel = AtomicBool::new(false);
+    // Reading a file kept online would download it.
+    if crate::walk::kept_online(path) {
+        return MediaInfo::default();
+    }
     match media_kind(path) {
         Some(MediaKind::Image | MediaKind::AnimatedImage) => {
             let (width, height) = picture(path).unwrap_or_default();

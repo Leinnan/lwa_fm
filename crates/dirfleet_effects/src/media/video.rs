@@ -545,6 +545,25 @@ pub fn chosen_poster(
     Ok(sample.frame)
 }
 
+/// How long after its last write a file is left alone, as the hash cache
+/// does.
+pub const SETTLING: Duration = Duration::from_secs(3);
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// [`SETTLING`] in tests, which write files and read them back at once:
+    /// none unless a test sets it, on its own thread.
+    pub static SETTLING_IN_TESTS: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+fn settling_window() -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    return SETTLING_IN_TESTS.get();
+    #[cfg(not(any(test, feature = "test-support")))]
+    SETTLING
+}
+
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct SourceKey {
     pub path: PathBuf,
@@ -590,6 +609,25 @@ impl SourceKey {
             })
             .unwrap_or((revision, size));
         Self::new(path, revision, size)
+    }
+    /// Whether the file was written so lately that it may still be being
+    /// written: a copy in progress, or a camera import onto a card whose
+    /// clock ticks every two seconds, where the finished file can keep the
+    /// half-written one's version. Nothing is made from it until it settles.
+    /// A modified time in the future (a wrong clock) counts as settled.
+    pub fn settling(&self) -> bool {
+        self.revision != 0
+            && std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .is_ok_and(|now| {
+                    now.as_nanos()
+                        .checked_sub(self.revision)
+                        .is_some_and(|age| age < settling_window().as_nanos())
+                })
+    }
+    /// The error for a [`settling`](Self::settling) source: try again soon.
+    pub fn still_written() -> MediaError {
+        MediaError::new(ErrorKind::Busy, "The file is still being written")
     }
     /// Whether nothing invalidated this source since the key was made,
     /// without asking the disk.
@@ -1602,6 +1640,17 @@ impl VideoTask {
                 }
             }
         }
+        // Read only once it is whole, and never a file kept online: reading
+        // it would download it.
+        if self.source.settling() {
+            return Err(SourceKey::still_written());
+        }
+        if crate::walk::kept_online(&self.source.path) {
+            return Err(MediaError::new(
+                ErrorKind::Unsupported,
+                "The file is kept online",
+            ));
+        }
         if self.kind == AnimatedSourceKind::Gif {
             let bytes = cache::read_bounded(&self.source.path, MAX_ENTRY)
                 .map_err(|err| MediaError::new(ErrorKind::Limit, err.to_string()))?;
@@ -1785,9 +1834,13 @@ pub fn preview_cache_path(
     spec.hash(&mut hash);
     kind.hash(&mut hash);
     (8_u8, VIDEO_PREVIEW_FRAMES, VIDEO_PREVIEW_FRAME_DELAY, 90_u8).hash(&mut hash);
-    let hash = format!("{:016x}", hash.finish());
-    let prefix = cache::source_prefix(&source.path);
-    cache::ensure_shard(&prefix).join(format!("{prefix}_{hash}_overview_v8.bin"))
+    cache::entry_path(
+        &source.path,
+        source.revision,
+        source.size,
+        hash.finish(),
+        &cache::overview_suffix(),
+    )
 }
 
 fn checksum(bytes: &[u8]) -> u64 {
@@ -2159,11 +2212,16 @@ fn write_cache(write: CacheWrite) -> Result<(), MediaError> {
     if !write.source.unchanged() {
         return Ok(());
     }
-    if !cache::atomic_save_bytes(&bytes, &write.path)
-        || metadata.as_ref().is_some_and(|metadata| {
-            !cache::atomic_save_bytes(metadata, &write.path.with_extension("poster"))
-        })
-    {
+    // A poster's description goes first and its picture last: the picture
+    // is what says the entry exists, so it never stands without the other.
+    let sidecar = write.path.with_extension("poster");
+    let described = metadata
+        .as_ref()
+        .is_none_or(|metadata| cache::atomic_save_bytes(metadata, &sidecar));
+    if !described || !cache::atomic_save_bytes(&bytes, &write.path) {
+        if metadata.is_some() {
+            let _ = fs::remove_file(&sidecar);
+        }
         return Err(MediaError::new(
             ErrorKind::Unavailable,
             "Could not publish cache entry",

@@ -1,11 +1,19 @@
 //! Disk storage with bounded reads, atomic publication, and recurring eviction.
+//!
+//! Every entry's name starts `{source}_{version}_{entry}_v8`: sixteen hex
+//! digits for the file's path, eight for its version (modified time and
+//! length) and sixteen telling the entries for that version apart (size,
+//! kind, the `FFmpeg` build for what `FFmpeg` makes). Overview bundles end
+//! `_overview_v9.bin` instead. Anything else in the folder is from an older
+//! release and is removed by maintenance, which also drops entries for
+//! versions of a file other than its newest.
 use lru::LruCache;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 static RECENCY: LazyLock<Mutex<LruCache<PathBuf, SystemTime>>> = LazyLock::new(|| {
@@ -17,37 +25,29 @@ static WRITTEN_BYTES: AtomicU64 = AtomicU64::new(0);
 static MAINTENANCE_RUNNING: AtomicBool = AtomicBool::new(false);
 static LAST_MAINTENANCE: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
 
-/// How often a read refreshes the file's timestamp on disk.
+/// How much newer a use must be than the file's modified time before
+/// maintenance writes it there, so the eviction order survives a restart.
 const PERSIST_RECENCY_EVERY: Duration = Duration::from_hours(1);
 /// How often the cache folder is swept when little was written.
 const MAINTENANCE_INTERVAL: Duration = Duration::from_mins(10);
 /// Written bytes that trigger a sweep before the interval is up.
 const MAINTENANCE_AFTER_BYTES: u64 = 16 * 1024 * 1024;
+/// Entries used this recently are never evicted: a shell may still be
+/// drawing them from the path it was given.
+const IN_USE: Duration = Duration::from_mins(15);
+/// The generation in entry names, and the overview bundles' own.
+const GENERATION: &str = "v8";
+const OVERVIEW_GENERATION: &str = "overview_v9";
 
-/// Records that a cache entry was used. Recency lives in memory, and is
-/// also written to the file's modified time at most once an hour, so the
-/// eviction order survives a restart.
+fn recency() -> std::sync::MutexGuard<'static, LruCache<PathBuf, SystemTime>> {
+    RECENCY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Records that a cache entry was used. Recency lives in memory: a read
+/// writes nothing to the disk. Maintenance carries it over to the file's
+/// modified time, in one pass, so the eviction order survives a restart.
 pub fn touch(path: &Path) {
-    let now = SystemTime::now();
-    let previous = RECENCY
-        .lock()
-        .expect("cache recency mutex")
-        .put(path.to_path_buf(), now);
-    let stale = previous.is_none_or(|seen| {
-        now.duration_since(seen)
-            .is_ok_and(|age| age >= PERSIST_RECENCY_EVERY)
-    });
-    if stale
-        && fs::metadata(path)
-            .and_then(|meta| meta.modified())
-            .is_ok_and(|modified| {
-                now.duration_since(modified)
-                    .is_ok_and(|age| age >= PERSIST_RECENCY_EVERY)
-            })
-        && let Ok(file) = fs::File::options().write(true).open(path)
-    {
-        let _ = file.set_modified(now);
-    }
+    recency().put(path.to_path_buf(), SystemTime::now());
 }
 
 pub fn read_bounded(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
@@ -82,7 +82,8 @@ pub fn read_overview_first(path: &Path, limit: usize) -> std::io::Result<Vec<u8>
     Ok(bytes)
 }
 
-fn note_write(path: &Path) {
+/// Counts a new cache entry towards the next sweep and marks it used.
+pub(crate) fn note_write(path: &Path) {
     if let Ok(metadata) = fs::metadata(path) {
         WRITTEN_BYTES.fetch_add(metadata.len(), Ordering::Relaxed);
     }
@@ -102,7 +103,9 @@ pub fn atomic_save_bytes(bytes: &[u8], path: &Path) -> bool {
 }
 
 pub fn maybe_maintain() {
-    let mut last = LAST_MAINTENANCE.lock().expect("cache maintenance mutex");
+    let mut last = LAST_MAINTENANCE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     if last.is_some_and(|time| time.elapsed() < MAINTENANCE_INTERVAL)
         && WRITTEN_BYTES.load(Ordering::Relaxed) < MAINTENANCE_AFTER_BYTES
     {
@@ -114,15 +117,47 @@ pub fn maybe_maintain() {
     *last = Some(Instant::now());
     WRITTEN_BYTES.store(0, Ordering::Relaxed);
     drop(last);
-    std::thread::spawn(|| {
-        maintain(&thumbnail_cache_dir(), 512 * 1024 * 1024, 384 * 1024 * 1024);
+    let spawned = std::thread::Builder::new()
+        .name("dirfleet_cache_maintenance".into())
+        .spawn(|| {
+            maintain(&thumbnail_cache_dir(), 512 * 1024 * 1024, 384 * 1024 * 1024);
+            MAINTENANCE_RUNNING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
         MAINTENANCE_RUNNING.store(false, Ordering::Release);
-    });
+    }
+}
+
+/// The source and version parts of a current entry's name, or `None` for a
+/// name from an older release (or not ours).
+fn current_entry(name: &str) -> Option<(&str, &str)> {
+    let hex = |part: &str| part.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let source = name.get(..16)?;
+    let version = name.get(17..25)?;
+    let entry = name.get(26..42)?;
+    let generation = name.get(43..)?;
+    let separators = [16, 25, 42].iter().all(|at| name.as_bytes()[*at] == b'_');
+    let generation_ok = generation
+        .strip_prefix(GENERATION)
+        .is_some_and(|rest| rest.starts_with(['.', '_']))
+        || generation
+            .strip_prefix(OVERVIEW_GENERATION)
+            .is_some_and(|rest| rest.starts_with('.'));
+    (separators && hex(source) && hex(version) && hex(entry) && generation_ok)
+        .then_some((source, version))
+}
+
+struct Member {
+    path: PathBuf,
+    size: u64,
+    version: String,
+    recency: SystemTime,
 }
 
 pub fn maintain(root: &Path, max_bytes: u64, target_bytes: u64) {
-    let mut files = Vec::new();
-    let mut groups = std::collections::HashMap::<String, (SystemTime, u64, Vec<PathBuf>)>::new();
+    let now = SystemTime::now();
+    let in_use = |time: SystemTime| now.duration_since(time).map_or(true, |age| age < IN_USE);
+    let mut groups = std::collections::HashMap::<String, Vec<Member>>::new();
     for entry in walkdir::WalkDir::new(root)
         .min_depth(1)
         .into_iter()
@@ -136,7 +171,8 @@ pub fn maintain(root: &Path, max_bytes: u64, target_bytes: u64) {
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .to_owned();
         let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         if path
             .extension()
@@ -150,52 +186,81 @@ pub fn maintain(root: &Path, max_bytes: u64, target_bytes: u64) {
             }
             continue;
         }
-        if name.ends_with("_owner.json")
-            || name.contains("_v2.")
-            || name.contains("_v3.")
-            || name.contains("_v4.")
-            || name.contains("_v5.")
-            || name.contains("_v6.")
-            || name.contains("_overview_v7.")
-        {
+        let Some((source, version)) = current_entry(&name) else {
             let _ = fs::remove_file(path);
             continue;
+        };
+        let (source, version) = (source.to_owned(), version.to_owned());
+        let recency = recency().peek(&path).copied().unwrap_or(modified);
+        // Carry this session's use over to the disk, for the next one.
+        if recency
+            .duration_since(modified)
+            .is_ok_and(|newer| newer >= PERSIST_RECENCY_EVERY)
+            && let Ok(file) = fs::File::options().write(true).open(&path)
+        {
+            let _ = file.set_modified(recency);
         }
-        let recency = RECENCY
-            .lock()
-            .expect("cache recency mutex")
-            .peek(&path)
-            .copied()
-            .unwrap_or(modified);
-        let group = name
-            .split_once('_')
-            .filter(|(prefix, _)| {
-                prefix.len() == 16 && prefix.bytes().all(|byte| byte.is_ascii_hexdigit())
-            })
-            .map_or_else(
-                || path.to_string_lossy().into_owned(),
-                |(prefix, _)| prefix.to_owned(),
-            );
-        let group = groups.entry(group).or_insert((recency, 0, Vec::new()));
-        group.0 = group.0.max(recency);
-        group.1 += metadata.len();
-        group.2.push(path);
+        groups.entry(source).or_default().push(Member {
+            path,
+            size: metadata.len(),
+            version,
+            recency,
+        });
     }
-    files.extend(groups.into_values());
+    // Entries for other versions of a file than its newest can't be asked
+    // for again; they go, unless something drew them just now.
+    for members in groups.values_mut() {
+        let Some(newest) = members
+            .iter()
+            .max_by_key(|member| member.recency)
+            .map(|member| member.version.clone())
+        else {
+            continue;
+        };
+        members.retain(|member| {
+            if member.version == newest || in_use(member.recency) {
+                return true;
+            }
+            if fs::remove_file(&member.path).is_ok() {
+                recency().pop(&member.path);
+            }
+            false
+        });
+    }
+    let mut files: Vec<(SystemTime, u64, Vec<PathBuf>)> = groups
+        .into_values()
+        .filter(|members| !members.is_empty())
+        .map(|members| {
+            let recency = members
+                .iter()
+                .map(|member| member.recency)
+                .max()
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let size = members.iter().map(|member| member.size).sum();
+            (
+                recency,
+                size,
+                members.into_iter().map(|member| member.path).collect(),
+            )
+        })
+        .collect();
     let mut total: u64 = files.iter().map(|(_, size, _)| *size).sum();
     if total <= max_bytes {
         return;
     }
     files.sort_by_key(|(time, _, _)| *time);
-    for (_, _, paths) in files {
+    for (time, _, paths) in files {
         if total <= target_bytes {
             break;
+        }
+        if in_use(time) {
+            continue;
         }
         for path in paths {
             let size = fs::metadata(&path).map_or(0, |metadata| metadata.len());
             if fs::remove_file(&path).is_ok() {
                 total = total.saturating_sub(size);
-                RECENCY.lock().expect("cache recency mutex").pop(&path);
+                recency().pop(&path);
             }
         }
     }
@@ -208,7 +273,7 @@ pub fn ensure_shard(prefix: &str) -> PathBuf {
         LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
     let shard_name = &prefix[..2];
     let shard = thumbnail_cache_dir().join(shard_name);
-    let mut created = CREATED.lock().expect("cache shard mutex");
+    let mut created = CREATED.lock().unwrap_or_else(PoisonError::into_inner);
     // Only success is remembered, so a cache folder deleted while the app
     // runs is created again on the next write.
     if !created.contains(shard_name) && fs::create_dir_all(&shard).is_ok() {
@@ -231,26 +296,84 @@ pub fn stable_hasher() -> impl Hasher {
     foldhash::fast::FixedState::default().build_hasher()
 }
 
+/// The eight hex digits naming a version of a file.
+fn version_tag(revision: u128, size: u64) -> String {
+    let mut hash = stable_hasher();
+    revision.hash(&mut hash);
+    size.hash(&mut hash);
+    format!("{:08x}", hash.finish() as u32)
+}
+
+/// A cache entry's path: for the version (`revision`, `size`) of the file at
+/// `path`, told apart from its other entries by `entry`, then `suffix`.
+pub fn entry_path(path: &Path, revision: u128, size: u64, entry: u64, suffix: &str) -> PathBuf {
+    let prefix = source_prefix(path);
+    let version = version_tag(revision, size);
+    ensure_shard(&prefix).join(format!("{prefix}_{version}_{entry:016x}_{suffix}"))
+}
+
+/// What tells a thumbnail's entries apart within one version of a file.
+fn thumbnail_entry(path: &Path, target_edge: u32, made_by_ffmpeg: bool) -> u64 {
+    let mut hasher = stable_hasher();
+    crate::paths::canonical_string(path).hash(&mut hasher);
+    if made_by_ffmpeg {
+        super::video::backend_revision().hash(&mut hasher);
+    } else {
+        "system".hash(&mut hasher);
+    }
+    target_edge.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Where the thumbnail of `path` at `target_edge` is cached. The `.jpg` name
 /// is the default; images with transparency are stored next to it as `.png`
-/// (see [`cached_variant`] and [`atomic_save_image`]).
+/// (see [`cached_variant`] and [`atomic_save_image`]). A video's is the
+/// poster `FFmpeg` made, so its name depends on the `FFmpeg` build too.
 pub fn thumbnail_cache_path(
     path: &Path,
     target_edge: u32,
     source_revision: u128,
     source_size: u64,
 ) -> PathBuf {
-    let mut hasher = stable_hasher();
-    crate::paths::canonical_string(path).hash(&mut hasher);
-    if super::kinds::media_kind(path) == Some(super::kinds::MediaKind::Video) {
-        super::video::backend_revision().hash(&mut hasher);
-    }
-    source_revision.hash(&mut hasher);
-    source_size.hash(&mut hasher);
-    target_edge.hash(&mut hasher);
-    let hash = format!("{:016x}", hasher.finish());
-    let prefix = source_prefix(path);
-    ensure_shard(&prefix).join(format!("{prefix}_{hash}_v7.jpg"))
+    let video = super::kinds::media_kind(path) == Some(super::kinds::MediaKind::Video);
+    let entry = if video {
+        thumbnail_entry(path, target_edge, true)
+    } else {
+        let mut hasher = stable_hasher();
+        crate::paths::canonical_string(path).hash(&mut hasher);
+        target_edge.hash(&mut hasher);
+        hasher.finish()
+    };
+    entry_path(
+        path,
+        source_revision,
+        source_size,
+        entry,
+        &format!("{GENERATION}.jpg"),
+    )
+}
+
+/// Where a video still that `FFmpeg` played no part in is cached (the
+/// Windows Shell's poster, `AVFoundation`'s, and the still shells draw), so
+/// installing or updating `FFmpeg` doesn't throw them away.
+pub fn still_cache_path(
+    path: &Path,
+    target_edge: u32,
+    source_revision: u128,
+    source_size: u64,
+) -> PathBuf {
+    entry_path(
+        path,
+        source_revision,
+        source_size,
+        thumbnail_entry(path, target_edge, false),
+        &format!("{GENERATION}.jpg"),
+    )
+}
+
+/// The suffix overview bundles end their [`entry_path`] with.
+pub fn overview_suffix() -> String {
+    format!("{OVERVIEW_GENERATION}.bin")
 }
 
 /// Where a video poster at the user's chosen frame (`at_ms`) is cached: next
@@ -368,15 +491,24 @@ mod tests {
         let _ = fs::remove_file(second);
     }
 
+    /// A current entry's name: `source`, `version` and `entry` as numbers.
+    fn entry_name(source: u64, version: u32, entry: u64, suffix: &str) -> String {
+        format!("{source:016x}_{version:08x}_{entry:016x}_{suffix}")
+    }
+
+    fn set_recency(path: &Path, time: SystemTime) {
+        recency().put(path.to_path_buf(), time);
+    }
+
     #[test]
     fn maintenance_repeats_and_uses_read_recency() {
         let root = std::env::temp_dir().join(format!("lwa_fm_prune_{}", std::process::id()));
         fs::create_dir_all(&root).expect("prune fixture");
-        let paths = ["a.bin", "b.bin", "c.bin"].map(|name| root.join(name));
+        let paths = [1, 2, 3].map(|source| root.join(entry_name(source, 1, 1, "v8.jpg")));
         for (index, path) in paths.iter().enumerate() {
             fs::write(path, [1; 4]).expect("cache fixture");
-            RECENCY.lock().expect("recency").put(
-                path.clone(),
+            set_recency(
+                path,
                 SystemTime::UNIX_EPOCH + Duration::from_secs(index as u64),
             );
         }
@@ -391,16 +523,26 @@ mod tests {
             .set_modified(SystemTime::UNIX_EPOCH)
             .expect("set old time");
         fs::write(&fresh, [0; 4]).expect("live temp");
-        let legacy = root.join("old_anim_v4.gif");
-        fs::write(&legacy, [0; 4]).expect("legacy");
+        let legacy = [
+            "old_anim_v4.gif",
+            "0123456789abcdef_0123456789abcdef_v7.jpg",
+            "0123456789abcdef_0123456789abcdef_v7_t4500.jpg",
+        ]
+        .map(|name| root.join(name));
+        for path in &legacy {
+            fs::write(path, [0; 4]).expect("legacy");
+        }
         maintain(&root, 10, 8);
         assert!(paths[0].exists());
         assert!(!paths[1].exists());
         assert!(paths[2].exists());
         assert!(!stale.exists());
-        assert!(!legacy.exists());
+        assert!(
+            legacy.iter().all(|path| !path.exists()),
+            "older releases go"
+        );
         assert!(fresh.exists());
-        let added = root.join("d.bin");
+        let added = root.join(entry_name(4, 1, 1, "v8.jpg"));
         fs::write(&added, [1; 4]).expect("new write");
         touch(&added);
         maintain(&root, 10, 8);
@@ -408,6 +550,101 @@ mod tests {
         assert!(paths[0].exists());
         assert!(added.exists());
         fs::remove_dir_all(root).expect("clean fixture");
+    }
+
+    #[test]
+    fn only_a_file_s_newest_version_and_what_is_in_use_are_kept() {
+        let root = std::env::temp_dir().join(format!("lwa_fm_versions_{}", std::process::id()));
+        fs::create_dir_all(&root).expect("fixture");
+        let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let entry = |source, version, suffix: &str| {
+            let path = root.join(entry_name(source, version, 7, suffix));
+            fs::write(&path, [1; 4]).expect("entry");
+            path
+        };
+        // Edited twice: only the newest version's entries stay.
+        let first = entry(1, 1, "v8.jpg");
+        let first_poster = entry(1, 1, "v8.poster");
+        let second = entry(1, 2, "v8_t4500.jpg");
+        let newest = entry(1, 3, "overview_v9.bin");
+        set_recency(&first, long_ago);
+        set_recency(&first_poster, long_ago);
+        set_recency(&second, long_ago + Duration::from_secs(1));
+        set_recency(&newest, long_ago + Duration::from_secs(2));
+        // An older version drawn just now (a listing that lags) stays.
+        let drawn = entry(2, 1, "v8.jpg");
+        let edited = entry(2, 2, "v8.jpg");
+        set_recency(&drawn, SystemTime::now() - Duration::from_secs(60));
+        set_recency(&edited, SystemTime::now());
+        maintain(&root, u64::MAX, u64::MAX);
+        assert!(!first.exists() && !first_poster.exists() && !second.exists());
+        assert!(newest.exists());
+        assert!(drawn.exists() && edited.exists());
+
+        // Over budget, what is in use is still kept.
+        maintain(&root, 0, 0);
+        assert!(!newest.exists(), "not used for long: evicted");
+        assert!(drawn.exists() && edited.exists(), "in use: kept");
+        fs::remove_dir_all(root).expect("clean fixture");
+    }
+
+    #[test]
+    fn a_read_writes_nothing_and_maintenance_keeps_the_use() {
+        let root = std::env::temp_dir().join(format!("lwa_fm_touch_{}", std::process::id()));
+        fs::create_dir_all(&root).expect("fixture");
+        let path = root.join(entry_name(9, 1, 1, "v8.jpg"));
+        fs::write(&path, [1; 4]).expect("entry");
+        let old = SystemTime::now() - Duration::from_hours(5);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(old))
+            .expect("age the entry");
+        read_bounded(&path, 4).expect("a read");
+        let modified = || {
+            fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .expect("time")
+        };
+        assert_eq!(modified(), old, "a read writes nothing");
+        maintain(&root, u64::MAX, u64::MAX);
+        assert!(
+            modified() > old + Duration::from_hours(4),
+            "the use is kept for the next session"
+        );
+        fs::remove_dir_all(root).expect("clean fixture");
+    }
+
+    #[test]
+    fn current_names_are_told_from_older_ones() {
+        let current = entry_name(1, 2, 3, "v8.jpg");
+        assert_eq!(
+            current_entry(&current),
+            Some(("0000000000000001", "00000002"))
+        );
+        for suffix in [
+            "v8.png",
+            "v8.poster",
+            "v8_t4500.jpg",
+            "v8.shell.jpg",
+            "v8_still_t10.jpg",
+            "v8_playing.gif",
+            "overview_v9.bin",
+        ] {
+            assert!(
+                current_entry(&entry_name(1, 2, 3, suffix)).is_some(),
+                "{suffix}"
+            );
+        }
+        for name in [
+            "0123456789abcdef_0123456789abcdef_v7.jpg",
+            &entry_name(1, 2, 3, "overview_v8.bin"),
+            &entry_name(1, 2, 3, "v80.jpg"),
+            "short.jpg",
+            "",
+        ] {
+            assert_eq!(current_entry(name), None, "{name}");
+        }
     }
 
     #[test]

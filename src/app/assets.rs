@@ -30,7 +30,9 @@ use crate::app::thumbnail_timeline::{FrameTimeline, Gap};
 use crate::data::files::DirEntry;
 use crate::data::files::EntryRef;
 
-use dirfleet_effects::media::cache::{self, thumbnail_cache_path};
+use dirfleet_effects::media::cache;
+#[cfg(test)]
+use dirfleet_effects::media::cache::thumbnail_cache_path;
 #[cfg(test)]
 use dirfleet_effects::media::decode;
 #[cfg(not(all(test, windows)))]
@@ -2347,9 +2349,9 @@ fn cached_video_poster(
         );
         return media::cached_chosen_poster(source, target_edge, at, &cache_path, cancel);
     }
-    let cache_path = thumbnail_cache_path(source_path, target_edge, source.revision, source.size);
+    let still = cache::still_cache_path(source_path, target_edge, source.revision, source.size);
     media::cached_poster_image(source, target_edge, cancel)
-        .or_else(|| cached_shell_poster(&cache_path, source_path))
+        .or_else(|| cached_shell_poster(&still, source_path))
         .or_else(|| shell_thumbnail_image(source_path, target_edge, true))
 }
 
@@ -3724,7 +3726,7 @@ mod tests {
         let first = thumbnail_cache_path(path, 96, 1, 10);
         let second = thumbnail_cache_path(path, 96, 2, 10);
         assert_ne!(first, second);
-        assert!(first.to_string_lossy().contains("_v7.jpg"));
+        assert!(first.to_string_lossy().ends_with("_v8.jpg"));
     }
 
     #[test]
@@ -3733,7 +3735,7 @@ mod tests {
         let first = animated_preview_cache_path(path, 1, 10);
         let second = animated_preview_cache_path(path, 2, 10);
         assert_ne!(first, second);
-        assert!(first.to_string_lossy().contains("_overview_v8.bin"));
+        assert!(first.to_string_lossy().ends_with("_overview_v9.bin"));
     }
 
     #[test]

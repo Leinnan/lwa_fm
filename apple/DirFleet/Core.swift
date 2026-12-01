@@ -371,6 +371,9 @@ final class Core {
     func start(open: String?, home: String, _ assign: @escaping (UInt32) -> Void) {
         LaunchTime.mark("window_appeared")
         started = true
+        ThumbnailLoader.shared.unreadable = { [weak self] file in
+            self?.update(.thumbnailUnreadable(file: file))
+        }
         adopters.append(assign)
         update(.started(open: open, home: home))
     }

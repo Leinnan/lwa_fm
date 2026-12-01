@@ -1046,6 +1046,7 @@ impl DirFleet {
             | Event::TerminalChecked { .. } => Self::access_event(model, event),
             Event::ThumbnailMade { .. }
             | Event::ThumbnailDue { .. }
+            | Event::ThumbnailUnreadable { .. }
             | Event::RetryPreview { .. }
             | Event::HoverRow { .. }
             | Event::HoverRested { .. }

@@ -463,6 +463,23 @@ impl DirFleet {
         Command::stream_from_shell(MediaNotices).then_send(|notice| Event::MediaNoticed { notice })
     }
 
+    /// `known` (for `key`) wasn't made this time: it waits, longer with each
+    /// try in a row, then is due to be asked for again.
+    fn retry_later(key: Key, known: &mut Known) -> Command<Effect, Event> {
+        known.state = State::Waiting;
+        known.retries = known.retries.saturating_add(1);
+        let millis = retry_millis(known.retries);
+        let (revision, size, frame) = (known.revision, known.size, known.frame);
+        Command::request_from_shell(Delay { millis }).then_send(move |()| Event::ThumbnailDue {
+            path: key.path,
+            edge: key.edge,
+            animated: key.animated,
+            revision,
+            size,
+            frame,
+        })
+    }
+
     /// The events thumbnails and previews answer to.
     pub(super) fn thumbnail_event(model: &mut Model, event: Event) -> Command<Effect, Event> {
         let thumbnails = &mut model.thumbnails;
@@ -499,22 +516,27 @@ impl DirFleet {
                         known.state = State::Failed;
                         render()
                     }
-                    ThumbnailOutcome::Retry => {
-                        known.state = State::Waiting;
-                        known.retries = known.retries.saturating_add(1);
-                        let millis = retry_millis(known.retries);
-                        Command::request_from_shell(Delay { millis }).then_send(move |()| {
-                            Event::ThumbnailDue {
-                                path,
-                                edge,
-                                animated,
-                                revision,
-                                size,
-                                frame,
-                            }
-                        })
-                    }
+                    ThumbnailOutcome::Retry => Self::retry_later(
+                        Key {
+                            path,
+                            edge,
+                            animated,
+                        },
+                        known,
+                    ),
                 }
+            }
+            Event::ThumbnailUnreadable { file } => {
+                // A shell couldn't read the file it was given: each row
+                // showing it is made again, after a wait (so a file a shell
+                // can't draw at all isn't asked for over and over).
+                let commands: Vec<_> = thumbnails
+                    .known
+                    .iter_mut()
+                    .filter(|(_, known)| matches!(&known.state, State::Made(made) if *made == file))
+                    .map(|(key, known)| Self::retry_later(key.clone(), known))
+                    .collect();
+                Command::all(commands)
             }
             Event::ThumbnailDue {
                 path,

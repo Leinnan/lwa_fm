@@ -973,6 +973,11 @@ pub enum Event {
         window: u32,
         tab: u32,
     },
+    /// The thumbnail `file` a row was given couldn't be read (it was
+    /// cleared from the cache since): it is made again shortly.
+    ThumbnailUnreadable {
+        file: String,
+    },
 
     #[serde(skip)]
     #[facet(skip)]
@@ -1441,6 +1446,7 @@ impl Event {
                 | Self::MediaProbed { .. }
                 | Self::ThumbnailMade { .. }
                 | Self::ThumbnailDue { .. }
+                | Self::ThumbnailUnreadable { .. }
                 | Self::OpenDiskAccessSettings
                 | Self::DismissDiskAccess { .. }
                 | Self::RestartApp

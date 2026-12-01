@@ -6676,6 +6676,37 @@ fn a_thumbnail_not_made_for_now_is_asked_again_after_a_wait() {
 }
 
 #[test]
+fn a_thumbnail_a_shell_could_not_read_is_made_again() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    let mut asked = open_media(&app, &mut model, tab, "/x", &[media("photo.jpg", 1)]);
+    let _ = asked.answer(&app, &mut model, "/x/photo.jpg", Some("/cache/photo.jpg"));
+    let mut cmd = app.update(
+        Event::ThumbnailUnreadable {
+            file: "/cache/photo.jpg".into(),
+        },
+        &mut model,
+    );
+    let mut wait = waits(&mut cmd);
+    assert_eq!(wait.len(), 1, "made again after a wait");
+    wait[0].resolve(()).expect("the wait ends");
+    let due = cmd.events().next().expect("it is due");
+    let again = Asked::new(app.update(due, &mut model));
+    assert_eq!(
+        again.paths(),
+        [("/x/photo.jpg".to_owned(), thumbnails::LIST_EDGE)]
+    );
+    let mut other = app.update(
+        Event::ThumbnailUnreadable {
+            file: "/cache/unknown.jpg".into(),
+        },
+        &mut model,
+    );
+    assert!(waits(&mut other).is_empty(), "a file no row shows changes nothing");
+}
+
+#[test]
 fn a_file_without_a_thumbnail_is_not_asked_again() {
     let app = DirFleet;
     let mut model = Model::default();

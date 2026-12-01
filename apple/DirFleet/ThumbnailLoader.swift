@@ -37,6 +37,9 @@ final class ThumbnailLoader {
     private let queue = DispatchQueue(label: "io.github.leinnan.dirfleet.thumbnails", qos: .userInitiated, attributes: .concurrent)
     /// Reads and decodes a file; tests put their own here.
     var decode: @Sendable (String) -> CGImage? = { ThumbnailLoader.decodeFile($0) }
+    /// Told of a file that couldn't be read (cleared from the cache since
+    /// the core named it), so the core makes it again.
+    var unreadable: ((String) -> Void)?
 
     init(limit: Int = max(2, ProcessInfo.processInfo.activeProcessorCount / 2)) {
         self.limit = limit
@@ -103,7 +106,7 @@ final class ThumbnailLoader {
 
     private func finished(_ file: String, _ image: CGImage?) {
         running -= 1
-        if let image { keep(image, for: file) }
+        if let image { keep(image, for: file) } else { unreadable?(file) }
         for ticket in waiting.removeValue(forKey: file) ?? [] {
             ticket.done?(image)
             ticket.done = nil

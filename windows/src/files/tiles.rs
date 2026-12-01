@@ -55,13 +55,15 @@ pub struct TileLine {
     on_drag: Callback<u32>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum TileMessage {
     Pressed(u32, PointerEventInfo),
     Released,
     /// The press on this slot has moved far enough to drag its tile.
     Dragged(u32),
     Hovered(u32, bool),
+    /// The thumbnail file a tile was given couldn't be read.
+    Unreadable(String),
 }
 
 /// Which slots of a line hold a selected entry.
@@ -120,6 +122,8 @@ impl Component for TileLine {
                 self.held = None;
                 self.on_drag.call(self.first + slot);
             }
+            // Cleared from the cache since: the core makes it again.
+            TileMessage::Unreadable(file) => self.core.send(Event::ThumbnailUnreadable { file }),
             TileMessage::Hovered(slot, inside) => {
                 if inside {
                     self.hovered = Some(slot);
@@ -143,118 +147,118 @@ impl Component for TileLine {
             .heading
             .as_ref()
             .map(|heading| heading_cell(&self.core, self.tab, heading, tile, &self.claim));
-        let tiles: Vec<View> =
-            input
-                .entries
-                .iter()
-                .zip(0..)
-                .map(|(entry, slot)| {
-                    let frame = Border::new().width(tile.width).height(tile.height);
-                    // The tile stands in the middle of its share of the line; the
-                    // space around it belongs to the folder, not to the entry.
-                    let placed = |tile_view: View| -> View {
-                        Border::new()
-                            .width(tile.cell)
-                            .height(tile.height)
-                            .content(
-                                Border::new()
-                                    .horizontal_alignment(HorizontalAlignment::Center)
-                                    .content(tile_view),
-                            )
-                            .into()
-                    };
-                    let Some(row) = entry else {
-                        return placed(frame.into());
-                    };
-                    let sender = context.sender();
-                    let claim = self.claim.clone();
-                    let watch = self.watch.clone();
-                    let pressed = Callback::new(move |info: PointerEventInfo| {
-                        claim.claim(&info);
-                        watch.pressed(slot, &info);
-                        _ = sender.send(TileMessage::Pressed(slot, info));
-                    });
-                    let (watch, dragged) = (self.watch.clone(), context.sender());
-                    let moved = move |info: PointerEventInfo| {
-                        if let Some(slot) = watch.moved(&info) {
-                            _ = dragged.send(TileMessage::Dragged(slot));
-                        }
-                    };
-                    let (watch, let_go) = (self.watch.clone(), context.sender());
-                    let released = move |_: PointerEventInfo| {
-                        watch.released();
-                        _ = let_go.send(TileMessage::Released);
-                    };
-                    // Files can be dropped on a folder.
-                    let frame = input
-                        .hooks
-                        .taking_drops(frame, row.is_dir, input.first + slot);
-                    let mut lines = vec![
-                        Border::new()
-                            .width(tile.icon)
-                            .height(tile.icon)
-                            .horizontal_alignment(HorizontalAlignment::Center)
-                            // The picture, with the entry's tags at its foot.
-                            .content(Grid::new().children((
-                                picture(row, tile.icon),
-                                super::tag_dots(&row.tags, 9.0),
-                            )))
-                            .into(),
-                        TextBlock::new()
-                            .text(row.name.clone())
-                            .font_size(12.0)
-                            .text_alignment(TextAlignment::Center)
-                            .text_wrapping(TextWrapping::Wrap)
-                            .text_trimming(TextTrimming::CharacterEllipsis)
-                            .max_lines(2)
-                            .into(),
-                    ];
-                    if tile.detail {
-                        let detail = if row.folder.is_empty() {
-                            &row.detail
-                        } else {
-                            &row.folder
-                        };
-                        lines.push(
-                            TextBlock::new()
-                                .text(detail.clone())
-                                .font_size(11.0)
-                                .opacity(0.6)
-                                .text_alignment(TextAlignment::Center)
-                                .text_trimming(TextTrimming::CharacterEllipsis)
-                                .into(),
-                        );
+        let tiles: Vec<View> = input
+            .entries
+            .iter()
+            .zip(0..)
+            .map(|(entry, slot)| {
+                let frame = Border::new().width(tile.width).height(tile.height);
+                // The tile stands in the middle of its share of the line; the
+                // space around it belongs to the folder, not to the entry.
+                let placed = |tile_view: View| -> View {
+                    Border::new()
+                        .width(tile.cell)
+                        .height(tile.height)
+                        .content(
+                            Border::new()
+                                .horizontal_alignment(HorizontalAlignment::Center)
+                                .content(tile_view),
+                        )
+                        .into()
+                };
+                let Some(row) = entry else {
+                    return placed(frame.into());
+                };
+                let sender = context.sender();
+                let claim = self.claim.clone();
+                let watch = self.watch.clone();
+                let pressed = Callback::new(move |info: PointerEventInfo| {
+                    claim.claim(&info);
+                    watch.pressed(slot, &info);
+                    _ = sender.send(TileMessage::Pressed(slot, info));
+                });
+                let (watch, dragged) = (self.watch.clone(), context.sender());
+                let moved = move |info: PointerEventInfo| {
+                    if let Some(slot) = watch.moved(&info) {
+                        _ = dragged.send(TileMessage::Dragged(slot));
                     }
-                    let tile_view =
-                        frame
-                            .padding(Thickness::new(4.0, 6.0, 4.0, 2.0))
-                            .corner_radius(6.0)
-                            .background(entry_fill(row.selected, self.hovered == Some(slot)))
-                            .opacity(if row.cut { 0.5 } else { 1.0 })
-                            .automation_name(row.name.clone())
-                            .on_pointer_pressed(pressed)
-                            .on_pointer_moved(moved)
-                            .on_pointer_released(released)
-                            .on_pointer_entered(context.callback(move |_: PointerEventInfo| {
-                                TileMessage::Hovered(slot, true)
-                            }))
-                            .on_pointer_exited(context.callback(move |_: PointerEventInfo| {
-                                TileMessage::Hovered(slot, false)
-                            }))
-                            .content(
-                                StackPanel::new()
-                                    .orientation(Orientation::Vertical)
-                                    .spacing(4.0)
-                                    .vertical_alignment(VerticalAlignment::Top)
-                                    .children(lines),
-                            );
-                    placed(if row.tooltip.is_empty() {
-                        tile_view.into()
+                };
+                let (watch, let_go) = (self.watch.clone(), context.sender());
+                let released = move |_: PointerEventInfo| {
+                    watch.released();
+                    _ = let_go.send(TileMessage::Released);
+                };
+                // Files can be dropped on a folder.
+                let frame = input
+                    .hooks
+                    .taking_drops(frame, row.is_dir, input.first + slot);
+                let mut lines = vec![
+                    Border::new()
+                        .width(tile.icon)
+                        .height(tile.icon)
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        // The picture, with the entry's tags at its foot.
+                        .content(Grid::new().children((
+                            picture(row, tile.icon, context),
+                            super::tag_dots(&row.tags, 9.0),
+                        )))
+                        .into(),
+                    TextBlock::new()
+                        .text(row.name.clone())
+                        .font_size(12.0)
+                        .text_alignment(TextAlignment::Center)
+                        .text_wrapping(TextWrapping::Wrap)
+                        .text_trimming(TextTrimming::CharacterEllipsis)
+                        .max_lines(2)
+                        .into(),
+                ];
+                if tile.detail {
+                    let detail = if row.folder.is_empty() {
+                        &row.detail
                     } else {
-                        tile_view.tooltip(&row.tooltip)
-                    })
+                        &row.folder
+                    };
+                    lines.push(
+                        TextBlock::new()
+                            .text(detail.clone())
+                            .font_size(11.0)
+                            .opacity(0.6)
+                            .text_alignment(TextAlignment::Center)
+                            .text_trimming(TextTrimming::CharacterEllipsis)
+                            .into(),
+                    );
+                }
+                let tile_view = frame
+                    .padding(Thickness::new(4.0, 6.0, 4.0, 2.0))
+                    .corner_radius(6.0)
+                    .background(entry_fill(row.selected, self.hovered == Some(slot)))
+                    .opacity(if row.cut { 0.5 } else { 1.0 })
+                    .automation_name(row.name.clone())
+                    .on_pointer_pressed(pressed)
+                    .on_pointer_moved(moved)
+                    .on_pointer_released(released)
+                    .on_pointer_entered(
+                        context
+                            .callback(move |_: PointerEventInfo| TileMessage::Hovered(slot, true)),
+                    )
+                    .on_pointer_exited(
+                        context
+                            .callback(move |_: PointerEventInfo| TileMessage::Hovered(slot, false)),
+                    )
+                    .content(
+                        StackPanel::new()
+                            .orientation(Orientation::Vertical)
+                            .spacing(4.0)
+                            .vertical_alignment(VerticalAlignment::Top)
+                            .children(lines),
+                    );
+                placed(if row.tooltip.is_empty() {
+                    tile_view.into()
+                } else {
+                    tile_view.tooltip(&row.tooltip)
                 })
-                .collect();
+            })
+            .collect();
         StackPanel::new()
             .orientation(Orientation::Horizontal)
             .height(tile.height)
@@ -311,7 +315,7 @@ fn heading_cell(
 }
 
 /// What a tile shows of its entry: the playing preview, the thumbnail, or the icon.
-fn picture(row: &RowView, size: f64) -> View {
+fn picture(row: &RowView, size: f64, context: &ViewContext<TileLine>) -> View {
     let file = if row.animation.is_empty() {
         &row.thumbnail
     } else {
@@ -320,7 +324,9 @@ fn picture(row: &RowView, size: f64) -> View {
     if !file.is_empty()
         && let Ok(image) = Image::new().source_file(file)
     {
+        let unreadable = file.clone();
         return image
+            .on_failed(context.callback(move |()| TileMessage::Unreadable(unreadable.clone())))
             .stretch(Stretch::Uniform)
             .width(size)
             .height(size)

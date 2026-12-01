@@ -112,16 +112,19 @@ fn write(image: &CGImage, file: &Path) -> Option<std::path::PathBuf> {
         alpha,
         CGImageAlphaInfo::None | CGImageAlphaInfo::NoneSkipFirst | CGImageAlphaInfo::NoneSkipLast
     );
-    let (target, kind) = if opaque {
-        (file.with_extension("jpg"), "public.jpeg")
+    let (extension, other, kind) = if opaque {
+        ("jpg", "png", "public.jpeg")
     } else {
-        (file.with_extension("png"), "public.png")
+        ("png", "jpg", "public.png")
     };
+    let target = file.with_extension(extension);
     if let Some(parent) = target.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    // Written beside it and renamed, so a reader never sees half a file.
-    let partial = target.with_extension(format!("partial-{}", std::process::id()));
+    // Written beside it and renamed, so a reader never sees half a file. The
+    // name is this write's own (two workers may make the same thumbnail at
+    // once) and ends `.tmp`, so maintenance sweeps one left behind.
+    let partial = super::cache::atomic_temp_path(&target, extension);
     let url = CFURL::from_file_path(&partial)?;
     let written = unsafe {
         let destination =
@@ -138,6 +141,9 @@ fn write(image: &CGImage, file: &Path) -> Option<std::path::PathBuf> {
         let _ = std::fs::remove_file(&partial);
         return None;
     }
+    // The other format would be found first by a later lookup.
+    let _ = std::fs::remove_file(file.with_extension(other));
+    super::cache::note_write(&target);
     Some(target)
 }
 

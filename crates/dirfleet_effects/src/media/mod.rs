@@ -206,8 +206,14 @@ pub fn thumbnail_for_source(
     // Without a revision (metadata unavailable) we can't tell a stale cache
     // entry from a current one, so the disk cache is skipped.
     let cacheable = source_revision != 0;
+    if source.settling() {
+        return Err(SourceKey::still_written());
+    }
+    // A file kept online would be downloaded by reading it.
+    let online = crate::walk::kept_online(source_path);
     let path = cache::thumbnail_cache_path(source_path, target_edge, source_revision, source_size);
     if kind == ThumbnailKind::Video
+        && !online
         && let Some(at) = chosen
     {
         // The shell's poster can't show the chosen frame, so it is skipped.
@@ -240,11 +246,17 @@ pub fn thumbnail_for_source(
         }
         let _ = fs::remove_file(&cached);
     }
+    if online {
+        return kept_online_thumbnail(source_path, target_edge, source, cacheable);
+    }
     // Making a thumbnail must not count as the user opening the file.
     let _access_time = crate::access_time::PreserveAccessTime::new(source_path);
     let image = match kind {
         ThumbnailKind::Video => {
-            if let Some(image) = generate_shell_poster(source_path, target_edge, &path, cacheable) {
+            let still =
+                cache::still_cache_path(source_path, target_edge, source_revision, source_size);
+            if let Some(image) = generate_shell_poster(source_path, target_edge, &still, cacheable)
+            {
                 return Ok(image);
             }
             video::poster_cached_to(source, target_edge, cancel, cacheable.then(|| path.clone()))?
@@ -289,6 +301,20 @@ pub fn thumbnail_for_source(
     Ok(image)
 }
 
+/// The thumbnail of a file whose bytes are kept online, made without
+/// reading it: by the Windows Shell, which asks the cloud provider.
+fn kept_online_thumbnail(
+    source_path: &Path,
+    edge: u32,
+    source: &SourceKey,
+    cacheable: bool,
+) -> Result<DecodedImage, MediaError> {
+    let still = cache::still_cache_path(source_path, edge, source.revision, source.size);
+    cached_shell_poster(&still, source_path)
+        .or_else(|| generate_shell_poster(source_path, edge, &still, cacheable))
+        .ok_or_else(|| no_thumbnail("The file is kept online"))
+}
+
 /// Thumbnail from the Windows shell thumbnail cache, fitted to `edge`.
 ///
 /// Used for video posters, where it replaces an ffmpeg process. For images it is
@@ -313,15 +339,17 @@ pub fn shell_thumbnail_image(path: &Path, edge: u32, cached_only: bool) -> Optio
     })
 }
 
-/// Where a poster made by the Windows Shell is cached, next to (not in) our
-/// `FFmpeg` posters: Shell posters aren't frames at a known time, so they must
-/// not seed video overviews.
-fn shell_poster_path(cache_path: &Path) -> PathBuf {
-    cache_path.with_extension("shell.jpg")
+/// Where a poster made by the Windows Shell is cached, beside the still
+/// at `still_path` ([`cache::still_cache_path`]) and apart from our `FFmpeg`
+/// posters: Shell posters aren't frames at a known time, so they must not
+/// seed video overviews.
+fn shell_poster_path(still_path: &Path) -> PathBuf {
+    still_path.with_extension("shell.jpg")
 }
 
-pub fn cached_shell_poster(cache_path: &Path, source_path: &Path) -> Option<DecodedImage> {
-    let path = shell_poster_path(cache_path);
+/// The Windows Shell's poster cached beside the still at `still_path`.
+pub fn cached_shell_poster(still_path: &Path, source_path: &Path) -> Option<DecodedImage> {
+    let path = shell_poster_path(still_path);
     let image = decode::cached_thumbnail(&path, source_path.to_string_lossy().into_owned())?;
     cache::touch(&path);
     Some(image)
@@ -343,7 +371,7 @@ pub const MAX_STUCK_SHELL_CALLS: usize = 2;
 fn generate_shell_poster(
     source_path: &Path,
     edge: u32,
-    cache_path: &Path,
+    still_path: &Path,
     cacheable: bool,
 ) -> Option<DecodedImage> {
     static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
@@ -366,7 +394,7 @@ fn generate_shell_poster(
             image::RgbaImage::from_raw(image.width as u32, image.height as u32, image.rgba.to_vec())
         && let Some((bytes, _)) = cache::encode_thumbnail(&image::DynamicImage::ImageRgba8(rgba))
     {
-        cache::atomic_save_bytes(&bytes, &shell_poster_path(cache_path));
+        cache::atomic_save_bytes(&bytes, &shell_poster_path(still_path));
     }
     Some(image)
 }
@@ -375,7 +403,7 @@ fn generate_shell_poster(
 const fn generate_shell_poster(
     _source_path: &Path,
     _edge: u32,
-    _cache_path: &Path,
+    _still_path: &Path,
     _cacheable: bool,
 ) -> Option<DecodedImage> {
     None
@@ -478,12 +506,14 @@ pub fn thumbnail_file_result(
     if source.revision == 0 {
         return Err(no_thumbnail("The file's version is unknown"));
     }
-    let cache_path = cache::thumbnail_cache_path(path, edge, source.revision, source.size);
     // Video posters keep their own format in the cache, so what shells draw
-    // is saved beside them as a plain image.
+    // is saved as a plain image, named apart from the `FFmpeg` build.
     let file = match kind {
-        ThumbnailKind::Image => cache_path,
+        ThumbnailKind::Image => {
+            cache::thumbnail_cache_path(path, edge, source.revision, source.size)
+        }
         ThumbnailKind::Video => {
+            let cache_path = cache::still_cache_path(path, edge, source.revision, source.size);
             let stem = cache_path
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
@@ -497,6 +527,9 @@ pub fn thumbnail_file_result(
     if let Some(found) = cache::cached_variant(&file) {
         cache::touch(&found);
         return Ok(found);
+    }
+    if source.settling() {
+        return Err(SourceKey::still_written());
     }
     // AVFoundation writes a video's poster directly, with no process; images
     // go through the cache below, which takes ImageIO where it is best.
@@ -580,6 +613,9 @@ pub fn animated_preview_file_result(
     if file.is_file() {
         cache::touch(&file);
         return Ok(file);
+    }
+    if source.settling() {
+        return Err(SourceKey::still_written());
     }
     // Reading frames must not count as the user opening the file.
     let _access_time = crate::access_time::PreserveAccessTime::new(path);
@@ -672,6 +708,39 @@ mod tests {
         assert!(cache::cached_variant(&stale).is_none());
         let file = thumbnail_file(&source, 96, 1, 7, &cancel).expect("a file for shells");
         assert_eq!(Some(file), cache::cached_variant(&current));
+    }
+
+    #[test]
+    fn a_file_still_being_written_is_left_until_it_settles() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = dir.path().join("arriving.png");
+        RgbaImage::from_pixel(40, 40, image::Rgba([9, 9, 9, 255]))
+            .save(&source)
+            .expect("write fixture");
+        video::SETTLING_IN_TESTS.set(video::SETTLING);
+        let cancel = AtomicBool::new(false);
+        let (revision, size) = revision_of(&source);
+        let early =
+            load_or_generate_thumbnail(&source, ThumbnailKind::Image, 32, revision, size, &cancel);
+        assert_eq!(
+            early.map(|_| ()).expect_err("just written").kind,
+            process::ErrorKind::Busy
+        );
+        assert!(
+            cache::cached_variant(&cache::thumbnail_cache_path(&source, 32, revision, size))
+                .is_none()
+        );
+        let settled = std::time::SystemTime::now() - Duration::from_secs(10);
+        fs::File::options()
+            .write(true)
+            .open(&source)
+            .and_then(|file| file.set_modified(settled))
+            .expect("age the file");
+        let (revision, size) = revision_of(&source);
+        let later =
+            load_or_generate_thumbnail(&source, ThumbnailKind::Image, 32, revision, size, &cancel);
+        video::SETTLING_IN_TESTS.set(Duration::ZERO);
+        assert!(later.is_ok(), "made once it settled");
     }
 
     #[test]

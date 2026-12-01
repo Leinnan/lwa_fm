@@ -205,19 +205,6 @@ fn pair<'a>(left: &'a Side, right: &'a Side) -> Vec<(&'a str, Option<u32>, Optio
     pairs
 }
 
-/// `FILE_ATTRIBUTE_OFFLINE`, `_RECALL_ON_OPEN` and `_RECALL_ON_DATA_ACCESS`.
-#[cfg(windows)]
-fn kept_online(path: &Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    path.symlink_metadata()
-        .is_ok_and(|meta| meta.file_attributes() & crate::walk::ATTR_KEPT_ONLINE != 0)
-}
-
-#[cfg(not(windows))]
-const fn kept_online(_: &Path) -> bool {
-    false
-}
-
 /// Reads until `buffer` is full or the file ends; how much was read.
 fn fill(file: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
@@ -245,7 +232,7 @@ pub fn same_bytes(
     cancel: &AtomicBool,
     mut on_read: impl FnMut(u64),
 ) -> io::Result<Option<bool>> {
-    if kept_online(left) || kept_online(right) {
+    if crate::walk::kept_online(left) || crate::walk::kept_online(right) {
         return Err(io::Error::other("kept online"));
     }
     let _left_accessed = PreserveAccessTime::new(left);

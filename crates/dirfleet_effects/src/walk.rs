@@ -68,6 +68,20 @@ pub struct WalkOptions<'a> {
 /// the file's bytes are kept elsewhere and come only when asked for.
 pub(crate) const ATTR_KEPT_ONLINE: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
 
+/// Whether the file's bytes are kept online ([`ATTR_KEPT_ONLINE`]): reading
+/// them would download the whole file.
+#[cfg(windows)]
+pub(crate) fn kept_online(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    path.symlink_metadata()
+        .is_ok_and(|meta| meta.file_attributes() & ATTR_KEPT_ONLINE != 0)
+}
+
+#[cfg(not(windows))]
+pub(crate) const fn kept_online(_: &Path) -> bool {
+    false
+}
+
 /// The `.gitignore` files that hold for a folder: the nearest, then the
 /// ones above it.
 struct Ignores {
