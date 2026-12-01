@@ -39,6 +39,8 @@ impl Drop for ProcessTimer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
     Cancelled,
+    /// Too much else was waiting; nothing is wrong with the file.
+    Busy,
     Timeout,
     Unavailable,
     Unsupported,

@@ -5,6 +5,10 @@ use std::time::{Duration, Instant};
 
 /// First retry after this long, doubling with each further failure.
 const RETRY_BASE: Duration = Duration::from_secs(30);
+/// A file turned away because the queue was full waits this long first.
+const BUSY_BASE: Duration = Duration::from_secs(1);
+/// ...doubling to at most this.
+const BUSY_CAP: Duration = Duration::from_secs(16);
 /// The doubling stops here: 30 s × 2⁸ ≈ 2 h between attempts.
 const RETRY_SHIFT_CAP: u32 = 8;
 /// After this many failures, broken media is not retried at all.
@@ -42,7 +46,11 @@ impl FailureRecord {
             return Retry::Never;
         }
         let shift = self.tries.saturating_sub(1).min(RETRY_SHIFT_CAP);
-        let backoff = RETRY_BASE * (1 << shift);
+        let backoff = if self.kind == ErrorKind::Busy {
+            (BUSY_BASE * (1 << shift)).min(BUSY_CAP)
+        } else {
+            RETRY_BASE * (1 << shift)
+        };
         let elapsed = self.last_attempt.elapsed();
         if elapsed < backoff {
             Retry::After(backoff.saturating_sub(elapsed))

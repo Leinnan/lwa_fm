@@ -22,7 +22,7 @@ fn millis(at: Duration) -> u64 {
 pub fn timing(op: &PickerTiming) -> VideoTiming {
     let path = Path::new(&op.path);
     let _access_time = PreserveAccessTime::new(path);
-    let source = SourceKey::new(path, op.revision, op.size);
+    let source = SourceKey::resolve(path, op.revision, op.size);
     let cancel = AtomicBool::new(false);
     VideoTiming(
         video::probe(&source, &cancel, Instant::now() + THUMBNAIL_DEADLINE)
@@ -48,7 +48,9 @@ pub fn timing(op: &PickerTiming) -> VideoTiming {
 /// The frame at `op.at_ms` as a plain image file, cached like thumbnails.
 pub fn frame(op: &PickerFrame) -> Option<String> {
     let path = Path::new(&op.path);
-    let poster = cache::chosen_poster_cache_path(path, EDGE, op.revision, op.size, op.at_ms);
+    let source = SourceKey::resolve(path, op.revision, op.size);
+    let poster =
+        cache::chosen_poster_cache_path(path, EDGE, source.revision, source.size, op.at_ms);
     let stem = poster.file_stem()?.to_string_lossy().into_owned();
     let file = poster.with_file_name(format!("{stem}_frame.jpg"));
     if let Some(found) = cache::cached_variant(&file) {
@@ -56,10 +58,9 @@ pub fn frame(op: &PickerFrame) -> Option<String> {
         return Some(found.to_string_lossy().into_owned());
     }
     let _access_time = PreserveAccessTime::new(path);
-    let source = SourceKey::new(path, op.revision, op.size);
     let cancel = AtomicBool::new(false);
     // Sources without a revision skip the disk cache, as everywhere else.
-    let cache_path = (op.revision != 0).then_some(poster);
+    let cache_path = (source.revision != 0).then_some(poster);
     let image = video::chosen_poster(
         &source,
         EDGE,

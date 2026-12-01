@@ -178,16 +178,37 @@ pub fn load_or_generate_thumbnail(
     source_size: u64,
     cancel: &AtomicBool,
 ) -> Result<DecodedImage, MediaError> {
+    let source = SourceKey::resolve(source_path, source_revision, source_size);
+    // Choices are kept under the version of the file the listing showed.
+    let chosen = if kind == ThumbnailKind::Video {
+        chosen_frame(source_path, source_revision, source_size)
+    } else {
+        None
+    };
+    thumbnail_for_source(&source, source_path, kind, target_edge, chosen, cancel)
+}
+
+/// [`load_or_generate_thumbnail`] for a source already read from the disk
+/// ([`SourceKey::resolve`]): its revision and size name the cache entry.
+/// `chosen` is the frame the user picked for a video's thumbnail.
+pub fn thumbnail_for_source(
+    source: &SourceKey,
+    source_path: &Path,
+    kind: ThumbnailKind,
+    target_edge: u32,
+    chosen: Option<Duration>,
+    cancel: &AtomicBool,
+) -> Result<DecodedImage, MediaError> {
     let deadline = Instant::now() + THUMBNAIL_DEADLINE;
     process::check(cancel, deadline)?;
     let name = source_path.to_string_lossy().into_owned();
+    let (source_revision, source_size) = (source.revision, source.size);
     // Without a revision (metadata unavailable) we can't tell a stale cache
     // entry from a current one, so the disk cache is skipped.
     let cacheable = source_revision != 0;
     let path = cache::thumbnail_cache_path(source_path, target_edge, source_revision, source_size);
-    let source = SourceKey::new(source_path, source_revision, source_size);
     if kind == ThumbnailKind::Video
-        && let Some(at) = chosen_frame(source_path, source_revision, source_size)
+        && let Some(at) = chosen
     {
         // The shell's poster can't show the chosen frame, so it is skipped.
         let _access_time = crate::access_time::PreserveAccessTime::new(source_path);
@@ -200,15 +221,15 @@ pub fn load_or_generate_thumbnail(
                 at.as_millis() as u64,
             )
         });
-        return video::chosen_poster(&source, target_edge, at, path, cancel);
+        return video::chosen_poster(source, target_edge, at, path, cancel);
     }
     if kind == ThumbnailKind::Video {
-        if let Some(image) = video::cached_poster_image(&source, target_edge, cancel) {
+        if let Some(image) = video::cached_poster_image(source, target_edge, cancel) {
             // Posters made while building an overview live only in memory;
             // save them once so they survive a restart, without rewriting
             // the file on every hit.
             if cacheable && !path.is_file() {
-                video::schedule_poster_cache(source, path, target_edge, image.clone());
+                video::schedule_poster_cache(source.clone(), path, target_edge, image.clone());
             }
             return Ok(image);
         }
@@ -227,7 +248,7 @@ pub fn load_or_generate_thumbnail(
                 return Ok(image);
             }
             video::poster_cached_to(
-                &source,
+                source,
                 target_edge,
                 cancel,
                 cacheable.then(|| path.clone()),
@@ -417,7 +438,18 @@ pub fn thumbnail_file(
     if revision == 0 {
         return None;
     }
-    let cache_path = cache::thumbnail_cache_path(path, edge, revision, size);
+    // Choices are kept under the listing's version; the cache is named after
+    // the file as it is on disk (a link's target, a listing that lags).
+    let chosen = if kind == ThumbnailKind::Video {
+        chosen_frame(path, revision, size)
+    } else {
+        None
+    };
+    let source = SourceKey::resolve(path, revision, size);
+    if source.revision == 0 {
+        return None;
+    }
+    let cache_path = cache::thumbnail_cache_path(path, edge, source.revision, source.size);
     // Video posters keep their own format in the cache, so what shells draw
     // is saved beside them as a plain image.
     let file = match kind {
@@ -427,7 +459,7 @@ pub fn thumbnail_file(
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let chosen = chosen_frame(path, revision, size)
+            let chosen = chosen
                 .map(|at| format!("_t{}", at.as_millis()))
                 .unwrap_or_default();
             cache_path.with_file_name(format!("{stem}_still{chosen}.jpg"))
@@ -446,7 +478,7 @@ pub fn thumbnail_file(
         }
         let _access_time = crate::access_time::PreserveAccessTime::new(path);
         if kind == ThumbnailKind::Video {
-            let poster = macos::video_poster(path, edge, chosen_frame(path, revision, size), &file);
+            let poster = macos::video_poster(path, edge, chosen, &file);
             if poster.is_some() {
                 return poster;
             }
@@ -459,7 +491,7 @@ pub fn thumbnail_file(
             }
         }
     }
-    let image = load_or_generate_thumbnail(path, kind, edge, revision, size, cancel).ok()?;
+    let image = thumbnail_for_source(&source, path, kind, edge, chosen, cancel).ok()?;
     if let Some(found) = cache::cached_variant(&file) {
         return Some(found);
     }
@@ -491,8 +523,12 @@ pub fn animated_preview_file(
     if revision == 0 {
         return None;
     }
+    let source = SourceKey::resolve(path, revision, size);
+    if source.revision == 0 {
+        return None;
+    }
     let spec = video::PreviewSpec::for_display(edge as f32);
-    let cache_path = cache::thumbnail_cache_path(path, spec.max_edge, revision, size);
+    let cache_path = cache::thumbnail_cache_path(path, spec.max_edge, source.revision, source.size);
     let stem = cache_path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -504,7 +540,7 @@ pub fn animated_preview_file(
     }
     // Reading frames must not count as the user opening the file.
     let _access_time = crate::access_time::PreserveAccessTime::new(path);
-    let mut task = video::VideoTask::new(SourceKey::new(path, revision, size), spec, kind);
+    let mut task = video::VideoTask::new(source, spec, kind);
     let animation = loop {
         match task.step(cancel).ok()? {
             video::PreviewStep::Complete(animation) => break animation,
@@ -562,6 +598,64 @@ mod tests {
             None,
             "no revision, no cache"
         );
+    }
+
+    /// A listing that disagrees with the disk (a symbolic link described by
+    /// itself, or a refresh still on its way) still gets a thumbnail, cached
+    /// under the file as the disk has it.
+    #[test]
+    fn a_thumbnail_is_cached_under_the_file_the_disk_has() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = dir.path().join("lagging.png");
+        RgbaImage::from_pixel(300, 100, image::Rgba([10, 200, 40, 255]))
+            .save(&source)
+            .expect("write fixture");
+        let (revision, size) = revision_of(&source);
+        let cancel = AtomicBool::new(false);
+        let image =
+            load_or_generate_thumbnail(&source, ThumbnailKind::Image, 96, 1, 7, &cancel)
+                .expect("a thumbnail despite the stale listing");
+        assert_eq!((image.width, image.height), (96, 32));
+        let current = cache::thumbnail_cache_path(&source, 96, revision, size);
+        assert!(
+            cache::cached_variant(&current).is_some(),
+            "cached under the disk's version, not the listing's"
+        );
+        let stale = cache::thumbnail_cache_path(&source, 96, 1, 7);
+        assert!(cache::cached_variant(&stale).is_none());
+        let file = thumbnail_file(&source, 96, 1, 7, &cancel).expect("a file for shells");
+        assert_eq!(Some(file), cache::cached_variant(&current));
+    }
+
+    #[test]
+    fn a_symbolic_link_is_read_through_to_its_target() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("target.png");
+        RgbaImage::from_pixel(64, 64, image::Rgba([1, 2, 3, 255]))
+            .save(&target)
+            .expect("write fixture");
+        let link = dir.path().join("link.png");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &link);
+        if linked.is_err() {
+            // Creating links needs a privilege some Windows accounts lack.
+            return;
+        }
+        let link_meta = fs::symlink_metadata(&link).expect("link metadata");
+        let listed = (
+            link_meta
+                .modified()
+                .expect("modified")
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("after 1970")
+                .as_nanos(),
+            link_meta.len(),
+        );
+        let source = SourceKey::resolve(&link, listed.0, listed.1);
+        assert_eq!((source.revision, source.size), revision_of(&target));
+        assert!(source.unchanged(), "a link's source is current, not stale");
     }
 
     #[test]

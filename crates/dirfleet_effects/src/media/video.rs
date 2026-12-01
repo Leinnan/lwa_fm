@@ -539,6 +539,32 @@ impl SourceKey {
             backend: backend_revision(),
         }
     }
+    /// The source as the disk has it now, for workers that read it.
+    ///
+    /// Links are followed, and the revision and size are the target's own:
+    /// a listing describes a symbolic link by the link itself, and can lag
+    /// the disk. With no readable metadata, `revision` and `size` (the
+    /// listing's) are kept and no cache entry will be written for them
+    /// unless they match.
+    pub fn resolve(path: &Path, revision: u128, size: u64) -> Self {
+        let (revision, size) = fs::metadata(path)
+            .ok()
+            .and_then(|metadata| {
+                let modified = metadata
+                    .modified()
+                    .ok()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?;
+                Some((modified.as_nanos(), metadata.len()))
+            })
+            .unwrap_or((revision, size));
+        Self::new(path, revision, size)
+    }
+    /// Whether nothing invalidated this source since the key was made,
+    /// without asking the disk.
+    pub fn current(&self) -> bool {
+        self.generation == source_generation(&self.path) && self.backend == backend_revision()
+    }
     /// What identifies a cached result for this source. Only results made
     /// by `FFmpeg` depend on its build, so `with_backend` is off for GIFs.
     pub fn hash_cache_identity(&self, hash: &mut impl Hasher, with_backend: bool) {
@@ -550,8 +576,7 @@ impl SourceKey {
         }
     }
     pub fn unchanged(&self) -> bool {
-        self.generation == source_generation(&self.path)
-            && self.backend == backend_revision()
+        self.current()
             && fs::metadata(&self.path).is_ok_and(|metadata| {
                 metadata.len() == self.size
                     && metadata
@@ -1375,6 +1400,10 @@ pub struct VideoTask {
     samples: Vec<Sample>,
 }
 impl VideoTask {
+    /// The version of the file this task reads, fixed when it started.
+    pub const fn source(&self) -> &SourceKey {
+        &self.source
+    }
     pub fn new(source: SourceKey, spec: PreviewSpec, kind: AnimatedSourceKind) -> Self {
         Self {
             source,

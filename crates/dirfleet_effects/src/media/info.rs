@@ -44,7 +44,7 @@ pub fn read(asked: &ProbeMedia) -> MediaInfo {
             }
         }
         Some(MediaKind::Video) => {
-            let source = SourceKey::new(path, asked.revision, asked.size);
+            let source = SourceKey::resolve(path, asked.revision, asked.size);
             video::probe(&source, &cancel, Instant::now() + PATIENCE).map_or_else(
                 |_| MediaInfo::default(),
                 |info| MediaInfo {
@@ -55,7 +55,7 @@ pub fn read(asked: &ProbeMedia) -> MediaInfo {
             )
         }
         None if is_audio(path) => {
-            let source = SourceKey::new(path, asked.revision, asked.size);
+            let source = SourceKey::resolve(path, asked.revision, asked.size);
             MediaInfo {
                 millis: video::playing_time(&source.path, &cancel, Instant::now() + PATIENCE)
                     .map_or(0, millis),

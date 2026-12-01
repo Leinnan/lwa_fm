@@ -48,9 +48,11 @@ use dirfleet_effects::media::video::{
 };
 use dirfleet_effects::media::{
     AnimatedSourceKind, DecodedAnimation, DecodedImage, THUMBNAIL_DEADLINE, ThumbnailKind,
-    VIDEO_PREVIEW_FRAME_DELAY, cached_shell_poster, load_or_generate_thumbnail,
-    shell_thumbnail_image, thumbnail_kind,
+    VIDEO_PREVIEW_FRAME_DELAY, cached_shell_poster, chosen_frame, shell_thumbnail_image,
+    thumbnail_for_source, thumbnail_kind,
 };
+#[cfg(test)]
+use dirfleet_effects::media::load_or_generate_thumbnail;
 #[cfg(test)]
 use dirfleet_effects::media::{VIDEO_PREVIEW_FRAMES, encode_animation_gif};
 
@@ -2227,13 +2229,17 @@ fn asset_worker(
             JobStep::Transfer(job) => {
                 scheduler.finish(&identity);
                 entry.job = job;
+                // A full video queue is no fault of the file, but it must not
+                // be asked for again every frame either: a short backoff.
                 if !video_scheduler.transfer(entry)
                     && !publish_result(
                         tx,
                         repaint,
                         stop,
-                        AssetJobResult::Cancelled {
+                        AssetJobResult::Failed {
                             request_key: identity.0,
+                            reason: "Too many videos waiting".to_owned(),
+                            kind: ErrorKind::Busy,
                             request_id: identity.1,
                         },
                         bytes,
@@ -2307,10 +2313,11 @@ fn image_result(
 fn cached_video_poster(
     source: &SourceKey,
     source_path: &Path,
+    chosen: Option<Duration>,
     target_edge: u32,
     cancel: &AtomicBool,
 ) -> Option<DecodedImage> {
-    if let Some(at) = thumbnail_choice::get(source_path, source.revision, source.size) {
+    if let Some(at) = chosen {
         let cache_path = cache::chosen_poster_cache_path(
             source_path,
             target_edge,
@@ -2343,11 +2350,27 @@ fn process_asset_job(job: AssetJob, media_backend: &dyn MediaBackend) -> JobStep
             if cancel.load(AtomicOrdering::Acquire) {
                 return cancelled(request_key, request_id);
             }
-            let source = SourceKey::new(&source_path, source_revision, source_size);
-            let changed = |source: &SourceKey| source_revision != 0 && !source.unchanged();
+            // Cache entries are named after the file as the disk has it now
+            // (a link's target, a listing that lags), so a result is never
+            // thrown away for disagreeing with the listing.
+            let source = SourceKey::resolve(&source_path, source_revision, source_size);
+            // Choices are kept under the version the listing showed.
+            let chosen = if kind == ThumbnailKind::Video {
+                chosen_frame(&source_path, source_revision, source_size)
+            } else {
+                None
+            };
             if kind == ThumbnailKind::Video && !cache_checked {
-                return match cached_video_poster(&source, &source_path, target_edge, &cancel) {
-                    Some(_) if changed(&source) => cancelled(request_key, request_id),
+                return match cached_video_poster(
+                    &source,
+                    &source_path,
+                    chosen,
+                    target_edge,
+                    &cancel,
+                ) {
+                    // A cache hit was current when read; only an invalidation
+                    // since then (no disk access) makes it stale.
+                    Some(_) if !source.current() => cancelled(request_key, request_id),
                     Some(image) => {
                         JobStep::Complete(image_result(request_key, request_id, Ok(image)))
                     }
@@ -2365,15 +2388,13 @@ fn process_asset_job(job: AssetJob, media_backend: &dyn MediaBackend) -> JobStep
                     }),
                 };
             }
-            let result = load_or_generate_thumbnail(
-                &source_path,
-                kind,
-                target_edge,
-                source_revision,
-                source_size,
-                &cancel,
-            );
-            if cancel.load(AtomicOrdering::Acquire) || changed(&source) {
+            let result =
+                thumbnail_for_source(&source, &source_path, kind, target_edge, chosen, &cancel);
+            // The file changed while it was read: the next request reads it
+            // again. A source without a revision can't be compared.
+            if cancel.load(AtomicOrdering::Acquire)
+                || (source.revision != 0 && !source.unchanged())
+            {
                 return cancelled(request_key, request_id);
             }
             JobStep::Complete(image_result(request_key, request_id, result))
@@ -2418,7 +2439,7 @@ fn run_picker_job(job: AssetJob, media_backend: &dyn MediaBackend) -> JobStep {
     if cancel.load(AtomicOrdering::Acquire) {
         return cancelled(request_key, request_id);
     }
-    let source = SourceKey::new(&source_path, source_revision, source_size);
+    let source = SourceKey::resolve(&source_path, source_revision, source_size);
     let result = match at {
         None => AssetJobResult::PickerTiming {
             result: media_backend.picker_timing(&source, &cancel),
@@ -2432,7 +2453,7 @@ fn run_picker_job(job: AssetJob, media_backend: &dyn MediaBackend) -> JobStep {
             at,
         },
     };
-    if (source_revision != 0 && !source.unchanged()) || cancel.load(AtomicOrdering::Acquire) {
+    if (source.revision != 0 && !source.unchanged()) || cancel.load(AtomicOrdering::Acquire) {
         let (request_key, request_id) = result.identity();
         return cancelled(request_key.to_owned(), request_id);
     }
@@ -2458,9 +2479,14 @@ fn step_animated_preview(job: AssetJob, media_backend: &dyn MediaBackend) -> Job
     if cancel.load(AtomicOrdering::Acquire) {
         return cancelled(request_key, request_id);
     }
-    let source = SourceKey::new(&source_path, source_revision, source_size);
+    // Read from the disk when the task starts; later steps keep that version,
+    // so a change between steps is noticed below.
+    let source = task.as_ref().map_or_else(
+        || SourceKey::resolve(&source_path, source_revision, source_size),
+        |task| task.source().clone(),
+    );
     let step = media_backend.step_preview(&source, spec, source_kind, &cancel, &mut task);
-    if (source_revision != 0 && !source.unchanged()) || cancel.load(AtomicOrdering::Acquire) {
+    if (source.revision != 0 && !source.unchanged()) || cancel.load(AtomicOrdering::Acquire) {
         return cancelled(request_key, request_id);
     }
     match step {
