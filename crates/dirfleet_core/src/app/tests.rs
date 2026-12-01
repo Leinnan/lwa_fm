@@ -2809,7 +2809,10 @@ fn searching_subfolders_walks_them_and_rows_say_where_they_are() {
         .expect("previewed");
     assert_eq!(
         look.paths[look.index as usize],
+        // In the platform's separators.
         Path::new("/real/x/deep/inner/notes.md")
+            .components()
+            .collect::<PathBuf>()
             .to_string_lossy()
             .into_owned(),
         "a result's path is in its own folder"
@@ -2998,12 +3001,17 @@ fn starting_lists_the_user_s_folders_and_the_drives() {
         Effect::WatchDrives(request) => Some(request),
         _ => None,
     });
+    let listed = vec![
+        crate::drives::test_drive("/", "Macintosh HD", crate::drives::DriveKind::Fixed),
+        crate::drives::test_drive("/Volumes/USB", "USB", crate::drives::DriveKind::Removable),
+    ];
+    let names: Vec<String> = listed
+        .iter()
+        .map(crate::drives::Drive::display_name)
+        .collect();
     drives
         .expect("the drives are watched")
-        .resolve(DriveList(vec![
-            crate::drives::test_drive("/", "Macintosh HD", crate::drives::DriveKind::Fixed),
-            crate::drives::test_drive("/Volumes/USB", "USB", crate::drives::DriveKind::Removable),
-        ]))
+        .resolve(DriveList(listed))
         .expect("resolves");
     let events: Vec<Event> = cmd
         .events()
@@ -3015,11 +3023,14 @@ fn starting_lists_the_user_s_folders_and_the_drives() {
     let _ = window(&app, &mut model);
 
     let locations = section(&app, &model, SidebarSection::Locations);
-    assert_eq!(titles(&locations), ["User", "Documents", "Trash"]);
+    assert_eq!(
+        titles(&locations),
+        ["User", "Documents", crate::current_path::TRASH_LABEL]
+    );
     assert_eq!(locations[1].icon, SidebarIcon::Documents);
     assert!(locations[2].trash);
     let drives = section(&app, &model, SidebarSection::Drives);
-    assert_eq!(titles(&drives), ["Macintosh HD", "USB"]);
+    assert_eq!(titles(&drives), names);
     assert_eq!(drives[0].eject, None);
     assert_eq!(drives[1].eject.as_deref(), Some("Eject"));
     assert_eq!(drives[1].used_permille, Some(750));
@@ -5653,6 +5664,8 @@ fn finished_operations_and_drives_coming_and_going_show_toasts_that_expire() {
     assert_eq!(app.view(&model).toasts, Vec::new());
 
     let usb = crate::drives::test_drive("/Volumes/USB", "USB", crate::drives::DriveKind::Removable);
+    // "USB", or "USB (/Volumes/USB)" on Windows, where the mount is shown.
+    let usb_name = usb.display_name();
     let disk = crate::drives::test_drive("/", "Macintosh HD", crate::drives::DriveKind::Fixed);
     let _ = app.update(
         Event::DrivesChanged {
@@ -5683,7 +5696,13 @@ fn finished_operations_and_drives_coming_and_going_show_toasts_that_expire() {
         .into_iter()
         .map(|toast| toast.text)
         .collect();
-    assert_eq!(texts, ["USB connected", "USB was disconnected"]);
+    assert_eq!(
+        texts,
+        [
+            format!("{usb_name} connected"),
+            format!("{usb_name} was disconnected")
+        ]
+    );
 }
 
 #[test]
@@ -7995,17 +8014,28 @@ fn a_right_click_outside_the_selection_selects_that_row() {
     );
 }
 
-/// A window on the drive `/Volumes/USB`, with the drive listed.
+/// Where the stick of [`usb`] is mounted, as the platform names it.
+const USB_MOUNT: &str = if cfg!(windows) {
+    "E:\\"
+} else {
+    "/Volumes/USB"
+};
+
+/// A removable drive called "USB".
+fn usb() -> crate::drives::Drive {
+    crate::drives::test_drive(USB_MOUNT, "USB", crate::drives::DriveKind::Removable)
+}
+
+/// A window on the drive [`USB_MOUNT`], with the drive listed.
 fn on_usb(app: &DirFleet, model: &mut Model) -> u32 {
     let tab = window(app, model);
-    let usb = crate::drives::test_drive("/Volumes/USB", "USB", crate::drives::DriveKind::Removable);
     let _ = app.update(
         Event::DrivesChanged {
-            drives: DriveList(vec![usb]),
+            drives: DriveList(vec![usb()]),
         },
         model,
     );
-    open(app, model, tab, "/Volumes/USB", &[entry("a.txt", false)]);
+    open(app, model, tab, USB_MOUNT, &[entry("a.txt", false)]);
     tab
 }
 
@@ -8023,7 +8053,8 @@ fn the_status_line_says_how_much_room_the_drive_has() {
         "{}",
         status.detail
     );
-    assert_eq!(status.eject.as_deref(), Some("Eject USB"));
+    let eject = format!("Eject {}", usb().display_name());
+    assert_eq!(status.eject.as_deref(), Some(eject.as_str()));
 }
 
 #[test]
@@ -8031,7 +8062,7 @@ fn ejecting_a_busy_drive_asks_first_and_cancels_its_operations() {
     let app = DirFleet;
     let mut model = Model::default();
     let tab = on_usb(&app, &mut model);
-    let mount = "/Volumes/USB".to_owned();
+    let mount = USB_MOUNT.to_owned();
     let mut idle = app.update(
         Event::EjectDrive {
             mount: mount.clone(),
@@ -8054,7 +8085,7 @@ fn ejecting_a_busy_drive_asks_first_and_cancels_its_operations() {
             .all(|effect| !matches!(effect, Effect::Eject(_)))
     );
     let confirm = app.view(&model).eject_confirm.expect("the user is asked");
-    assert_eq!(confirm.title, "Eject USB?");
+    assert_eq!(confirm.title, format!("Eject {}?", usb().display_name()));
     assert_eq!(
         confirm.message,
         "A file operation is still running on this drive. Ejecting cancels it."
@@ -10056,7 +10087,19 @@ fn plugin_shortcuts_bind_unless_they_clash() {
         .iter()
         .map(|binding| (binding.action.as_str(), binding.text.as_str()))
         .collect();
-    assert_eq!(bound, [("io.example.keys.tidy", tidy)]);
+    // The manifest's Ctrl+R is ⌘R on the Mac, which Refresh has; elsewhere
+    // Refresh is F5 and Ctrl+R is free.
+    if cfg!(target_os = "macos") {
+        assert_eq!(bound, [("io.example.keys.tidy", tidy)]);
+    } else {
+        assert_eq!(
+            bound,
+            [
+                ("io.example.keys.tidy", tidy),
+                ("io.example.keys.refresh", "Ctrl+R")
+            ]
+        );
+    }
     let binding = &view.plugin_shortcuts[0];
     assert_eq!(
         (
@@ -10122,12 +10165,18 @@ fn plugin_shortcuts_can_be_changed() {
     );
     set(&mut model, "tidy", "");
     let view = app.view(&model);
+    // Refresh Twice's Ctrl+R is bound too where Refresh is F5, not ⌘R.
+    let bound: &[&str] = if cfg!(target_os = "macos") {
+        &["io.example.keys.plain"]
+    } else {
+        &["io.example.keys.refresh", "io.example.keys.plain"]
+    };
     assert_eq!(
         view.plugin_shortcuts
             .iter()
             .map(|b| b.action.as_str())
             .collect::<Vec<_>>(),
-        ["io.example.keys.plain"],
+        bound,
         "an empty one takes the default away"
     );
     set(&mut model, "tidy", "Ctrl+Alt+M");

@@ -354,6 +354,20 @@ mod tests {
         })
     }
 
+    /// An archive at `path` holding `readme.txt` ("inside"), locked with
+    /// `password` if there is one.
+    fn write_zip(path: &std::path::Path, password: Option<&'static str>) {
+        use std::io::Write as _;
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(path).expect("creates"));
+        let options = zip::write::SimpleFileOptions::default();
+        let options = password.map_or(options, |password| {
+            options.with_aes_encryption(zip::AesMode::Aes256, password)
+        });
+        writer.start_file("readme.txt", options).expect("starts");
+        writer.write_all(b"inside").expect("writes");
+        writer.finish().expect("finishes");
+    }
+
     #[test]
     fn a_file_in_an_archive_opens_from_a_copy_after_the_password_it_asks_for() {
         let _guard = egui_mev_test::snapshot_lock();
@@ -364,19 +378,11 @@ mod tests {
             .join(format!("dirfleet_archive_open_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&here);
         std::fs::create_dir_all(&here).expect("creates");
-        std::fs::write(here.join("readme.txt"), "inside").expect("writes");
-        for args in [
-            &["-q", "plain.zip", "readme.txt"][..],
-            &["-q", "-P", "sesame", "locked.zip", "readme.txt"],
-        ] {
-            let zipped = std::process::Command::new("zip")
-                .args(args)
-                .current_dir(&here)
-                .status()
-                .expect("zip runs");
-            assert!(zipped.success());
+        // Written here rather than by a `zip` tool, which not every system
+        // has.
+        for (name, password) in [("plain.zip", None), ("locked.zip", Some("sesame"))] {
+            write_zip(&here.join(name), password);
         }
-        std::fs::remove_file(here.join("readme.txt")).expect("removes");
         let mut app = App {
             tabs: Workspace::from_tabs(vec![TabData::from_path(&here)]),
             ..Default::default()

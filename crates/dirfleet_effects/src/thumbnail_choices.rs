@@ -234,13 +234,15 @@ mod tests {
             "/v/sub".into(),
             "/w/moved".into(),
         )]));
+        // What moved is named in the platform's separators below its folder.
+        let moved = Path::new("/w/moved").join("a.mp4");
         assert_eq!(
             listed
                 .0
                 .iter()
                 .map(|(path, _)| path.as_str())
                 .collect::<Vec<_>>(),
-            ["/v/b.mp4", "/w/moved/a.mp4"]
+            ["/v/b.mp4", moved.to_string_lossy().as_ref()]
         );
         let _ = reloaded.apply(&ThumbnailChoiceOp::Set {
             path: "/v/b.mp4".into(),

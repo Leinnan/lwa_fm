@@ -5195,6 +5195,7 @@ dependencies = [
  "wgpu",
  "windows 0.59.0",
  "winresource",
+ "zip",
 ]
 
 [[package]]
