@@ -61,7 +61,7 @@ pub fn frame(op: &PickerFrame) -> Option<String> {
     let cancel = AtomicBool::new(false);
     // Sources without a revision skip the disk cache, as everywhere else.
     let cache_path = (source.revision != 0).then_some(poster);
-    let image = video::chosen_poster(
+    let image = video::picker_frame(
         &source,
         EDGE,
         Duration::from_millis(op.at_ms),

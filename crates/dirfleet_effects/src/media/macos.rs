@@ -96,6 +96,13 @@ pub fn video_poster(
             seconds
         };
         let time = CMTime::with_seconds(seconds, 600);
+        if at.is_some() {
+            // A chosen frame is the exact one the picker showed, not the
+            // nearest keyframe AVFoundation would take by default.
+            let exact = CMTime::with_seconds(0.0, 600);
+            generator.setRequestedTimeToleranceBefore(exact);
+            generator.setRequestedTimeToleranceAfter(exact);
+        }
         #[allow(deprecated)]
         let image = generator
             .copyCGImageAtTime_actualTime_error(time, std::ptr::null_mut())

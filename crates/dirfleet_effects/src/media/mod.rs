@@ -201,6 +201,8 @@ pub fn thumbnail_for_source(
 ) -> Result<DecodedImage, MediaError> {
     let deadline = Instant::now() + THUMBNAIL_DEADLINE;
     process::check(cancel, deadline)?;
+    // Nothing larger is kept: a cached file past it would not be read back.
+    let target_edge = target_edge.min(video::MAX_EDGE);
     let name = source_path.to_string_lossy().into_owned();
     let (source_revision, source_size) = (source.revision, source.size);
     // Without a revision (metadata unavailable) we can't tell a stale cache
@@ -276,7 +278,16 @@ pub fn thumbnail_for_source(
             // Decoding can't be interrupted, so the budget is checked before
             // it; once the pixels exist they are kept, however long it took,
             // or a slow file would be decoded again on every retry.
-            let image = decode::thumbnail_from_source(source_path, target_edge)?;
+            let image = match decode::thumbnail_from_source(source_path, target_edge) {
+                Ok(image) => image,
+                // Too large to decode whole: the system's decoder scales as
+                // it reads.
+                Err(error) if error.kind == process::ErrorKind::Limit => {
+                    return system_thumbnail(source_path, target_edge, source, &path, cacheable)
+                        .ok_or(error);
+                }
+                Err(error) => return Err(error),
+            };
             if cacheable && source.unchanged() {
                 // Encode before taking the publication lock; hold it only to
                 // check the source is still current and to rename the file.
@@ -299,6 +310,36 @@ pub fn thumbnail_for_source(
         ));
     }
     Ok(image)
+}
+
+/// An image's thumbnail made by the system (the Windows Shell, `ImageIO`),
+/// for one our decoder won't take whole. `path` is where our own would be
+/// cached.
+#[allow(
+    unused_variables,
+    clippy::missing_const_for_fn,
+    reason = "each platform's decoder takes what it needs; elsewhere there is none"
+)]
+fn system_thumbnail(
+    source_path: &Path,
+    edge: u32,
+    source: &SourceKey,
+    path: &Path,
+    cacheable: bool,
+) -> Option<DecodedImage> {
+    #[cfg(target_os = "macos")]
+    if cacheable {
+        let file = macos::image_thumbnail(source_path, edge, path)?;
+        return decode::cached_thumbnail(&file, source_path.to_string_lossy().into_owned());
+    }
+    #[cfg(windows)]
+    {
+        let still = cache::still_cache_path(source_path, edge, source.revision, source.size);
+        return cached_shell_poster(&still, source_path)
+            .or_else(|| generate_shell_poster(source_path, edge, &still, cacheable));
+    }
+    #[allow(unreachable_code)]
+    None
 }
 
 /// The thumbnail of a file whose bytes are kept online, made without
@@ -492,6 +533,7 @@ pub fn thumbnail_file_result(
     cancel: &AtomicBool,
 ) -> Result<PathBuf, MediaError> {
     let kind = thumbnail_kind(path).ok_or_else(|| no_thumbnail("Not an image or a video"))?;
+    let edge = edge.min(video::MAX_EDGE);
     if revision == 0 {
         return Err(no_thumbnail("The file's version is unknown"));
     }

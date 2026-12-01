@@ -294,7 +294,7 @@ impl MediaBackend for SystemMediaBackend {
                 at.as_millis() as u64,
             )
         });
-        media::chosen_poster(source, PICKER_EDGE, at, cache_path, cancel)
+        media::picker_frame(source, PICKER_EDGE, at, cache_path, cancel)
     }
 }
 

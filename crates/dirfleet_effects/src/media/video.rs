@@ -465,6 +465,19 @@ pub fn cached_chosen_poster(
     cache_path: &Path,
     cancel: &AtomicBool,
 ) -> Option<DecodedImage> {
+    cached_chosen_frame(source, edge, at, cache_path, cancel, true)
+}
+
+/// [`cached_chosen_poster`]; with `remember` off what is found isn't kept
+/// in memory (the picker's frames, which would push out real choices).
+fn cached_chosen_frame(
+    source: &SourceKey,
+    edge: u32,
+    at: Duration,
+    cache_path: &Path,
+    cancel: &AtomicBool,
+    remember: bool,
+) -> Option<DecodedImage> {
     // The smallest remembered frame that is at least as large.
     let memory = CHOSEN
         .lock()
@@ -478,7 +491,9 @@ pub fn cached_chosen_poster(
             return Some(frame);
         }
         if let Some(frame) = fit_frame(&frame, edge) {
-            remember_chosen(source, edge, at, &frame);
+            if remember {
+                remember_chosen(source, edge, at, &frame);
+            }
             return Some(frame);
         }
     }
@@ -486,7 +501,9 @@ pub fn cached_chosen_poster(
         .filter(|sample| millis(sample.timestamp) == millis(at))
         .map(|sample| sample.frame)
         .or_else(|| chosen_from_bundles(source, edge, at, cancel))?;
-    remember_chosen(source, edge, at, &frame);
+    if remember {
+        remember_chosen(source, edge, at, &frame);
+    }
     Some(frame)
 }
 
@@ -498,6 +515,30 @@ pub fn chosen_poster(
     at: Duration,
     cache_path: Option<PathBuf>,
     cancel: &AtomicBool,
+) -> Result<DecodedImage, MediaError> {
+    frame_at(source, edge, at, cache_path, cancel, true)
+}
+
+/// A frame the thumbnail picker shows, as [`chosen_poster`] makes one:
+/// saved to `cache_path` (reopening the picker reads it back), but not kept
+/// in memory, where browsing would push out the frames actually chosen.
+pub fn picker_frame(
+    source: &SourceKey,
+    edge: u32,
+    at: Duration,
+    cache_path: Option<PathBuf>,
+    cancel: &AtomicBool,
+) -> Result<DecodedImage, MediaError> {
+    frame_at(source, edge, at, cache_path, cancel, false)
+}
+
+fn frame_at(
+    source: &SourceKey,
+    edge: u32,
+    at: Duration,
+    cache_path: Option<PathBuf>,
+    cancel: &AtomicBool,
+    remember: bool,
 ) -> Result<DecodedImage, MediaError> {
     process::check(cancel, Instant::now() + super::THUMBNAIL_DEADLINE)?;
     // Recorded at the chosen position, so a disk hit matches the choice.
@@ -515,7 +556,7 @@ pub fn chosen_poster(
         });
     };
     if let Some(path) = &cache_path
-        && let Some(frame) = cached_chosen_poster(source, edge, at, path, cancel)
+        && let Some(frame) = cached_chosen_frame(source, edge, at, path, cancel, remember)
     {
         // Frames cut from an overview or kept in memory: save them once.
         if !path.is_file() {
@@ -533,12 +574,16 @@ pub fn chosen_poster(
     let timestamp = info.duration.map_or(at, |duration| {
         at.min(Duration::from_secs_f64((duration - 0.001).max(0.0)))
     });
-    let sample = match sample_at(source, &info, timestamp, edge, cancel, deadline)? {
-        Some(sample) => sample,
-        None => sample_at(source, &info, Duration::ZERO, edge, cancel, deadline)?
-            .ok_or_else(|| MediaError::new(ErrorKind::InvalidMedia, "No video frames"))?,
+    let Some(sample) = sample_at(source, &info, timestamp, edge, cancel, deadline)? else {
+        // No frame there: the first one is shown, but not kept as the
+        // chosen frame, which it is not.
+        return sample_at(source, &info, Duration::ZERO, edge, cancel, deadline)?
+            .map(|sample| sample.frame)
+            .ok_or_else(|| MediaError::new(ErrorKind::InvalidMedia, "No video frames"));
     };
-    remember_chosen(source, edge, at, &sample.frame);
+    if remember {
+        remember_chosen(source, edge, at, &sample.frame);
+    }
     if let Some(path) = cache_path {
         save(path, &sample.frame);
     }

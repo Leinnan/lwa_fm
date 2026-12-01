@@ -14,6 +14,9 @@ use std::path::Path;
 
 /// Largest decoded source image (bytes of RGBA) we are willing to allocate.
 const MAX_SOURCE_ALLOC: u64 = 128 * 1024 * 1024;
+/// Largest set of coefficients a progressive JPEG may keep while it decodes
+/// (two bytes a sample, the whole picture, until its last scan).
+const MAX_PROGRESSIVE_COEFFICIENTS: u64 = 512 * 1024 * 1024;
 /// Largest cached thumbnail file we read back, and its decoded size limit.
 const MAX_CACHED_BYTES: usize = 16 * 1024 * 1024;
 
@@ -35,6 +38,14 @@ pub fn thumbnail_from_source(path: &Path, edge: u32) -> Result<image::DynamicIma
         .map_err(|err| invalid(&err))?
         .into_decoder()
         .map_err(|err| invalid(&err))?;
+    // The decoder's own limit only checks dimensions: the whole picture is
+    // allocated at once, so its size is checked here.
+    if decoder.total_bytes() > MAX_SOURCE_ALLOC {
+        return Err(MediaError::new(
+            ErrorKind::Limit,
+            "The image is too large to decode",
+        ));
+    }
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut image = image::DynamicImage::from_decoder(decoder)
         .map_err(|err| invalid(&err))?
@@ -52,7 +63,11 @@ pub fn decode_jpeg_scaled(path: &Path, edge: u32) -> Option<image::DynamicImage>
     let is_jpeg = path
         .extension()
         .and_then(std::ffi::OsStr::to_str)
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"));
+        .is_some_and(|ext| {
+            ["jpg", "jpeg", "jpe", "jfif"]
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        });
     if !is_jpeg {
         return None;
     }
@@ -60,12 +75,25 @@ pub fn decode_jpeg_scaled(path: &Path, edge: u32) -> Option<image::DynamicImage>
     let mut decoder = jpeg_decoder::Decoder::new(std::io::BufReader::new(file));
     decoder.read_info().ok()?;
     let info = decoder.info()?;
-    // Same allocation bound as the generic decoder path.
-    if u64::from(info.width) * u64::from(info.height) * 4 > MAX_SOURCE_ALLOC {
-        return None;
+    let samples = u64::from(info.width) * u64::from(info.height);
+    match info.coding_process {
+        // Kept whole until the last scan, whatever size comes out.
+        jpeg_decoder::CodingProcess::DctProgressive
+            if samples * 3 * 2 > MAX_PROGRESSIVE_COEFFICIENTS =>
+        {
+            return None;
+        }
+        // Not scaled while decoding.
+        jpeg_decoder::CodingProcess::Lossless if samples * 4 > MAX_SOURCE_ALLOC => return None,
+        _ => {}
     }
     let edge = u16::try_from(edge).unwrap_or(u16::MAX);
     let (width, height) = decoder.scale(edge, edge).ok()?;
+    // The pixels are decoded at the scaled size: a camera's 60 MP photo
+    // needs a sixty-fourth of what it would at full size.
+    if u64::from(width) * u64::from(height) * 4 > MAX_SOURCE_ALLOC {
+        return None;
+    }
     let pixels = decoder.decode().ok()?;
     let orientation = decoder
         .exif_data()
@@ -144,6 +172,46 @@ mod tests {
         out.extend_from_slice(&payload);
         out.extend_from_slice(&bytes[2..]);
         std::fs::write(path, out).expect("write");
+    }
+
+    /// A plain (baseline) JPEG of `width` × `height`, written by the test.
+    fn plain_jpeg(path: &std::path::Path, width: u32, height: u32) {
+        let image = image::RgbImage::from_pixel(width, height, image::Rgb([20, 120, 220]));
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 10)
+            .encode_image(&image)
+            .expect("encode");
+        std::fs::write(path, bytes).expect("write");
+    }
+
+    #[test]
+    fn a_photo_too_large_to_decode_whole_is_decoded_scaled() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        // 40 MP: 160 MB of pixels at full size, past the limit, but a
+        // fraction of that scaled while decoding.
+        let path = dir.path().join("large.jpg");
+        plain_jpeg(&path, 8000, 5000);
+        let image = thumbnail_from_source(&path, 160).expect("a thumbnail");
+        assert_eq!((image.width(), image.height()), (160, 100));
+        // The same picture in a format decoded whole is refused, not
+        // allocated.
+        let png = dir.path().join("large.png");
+        image::RgbaImage::new(8000, 5000)
+            .save(&png)
+            .expect("write png");
+        assert_eq!(
+            thumbnail_from_source(&png, 160)
+                .map(|_| ())
+                .expect_err("too large")
+                .kind,
+            super::ErrorKind::Limit
+        );
+        let jfif = dir.path().join("small.jfif");
+        plain_jpeg(&jfif, 64, 32);
+        assert!(
+            super::decode_jpeg_scaled(&jfif, 32).is_some(),
+            "a .jfif is a JPEG"
+        );
     }
 
     #[test]
