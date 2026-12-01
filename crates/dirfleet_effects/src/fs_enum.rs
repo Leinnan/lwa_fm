@@ -277,7 +277,21 @@ fn raw_entry<'a>(path: &Path, meta: &std::fs::Metadata, name: EntryName<'a>) -> 
 #[must_use]
 pub fn describe(path: &Path) -> Option<DirEntryMetaData> {
     let meta = std::fs::symlink_metadata(path).ok()?;
-    Some(raw_entry(path, &meta, EntryName::Str(std::borrow::Cow::Borrowed(""))).metadata())
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut raw = raw_entry(path, &meta, EntryName::Str(std::borrow::Cow::Borrowed("")));
+    // `std` has no file id on Windows; a folder read reports it.
+    #[cfg(windows)]
+    {
+        raw.file_id = file_id_at(path);
+    }
+    Some(raw.metadata())
+}
+
+/// The file id of the entry at `path` as a folder read reports it; 0 when
+/// it can't be read. `std` gives none on Windows.
+#[cfg(windows)]
+pub(crate) fn file_id_at(path: &Path) -> u64 {
+    windows::file_id_at(path)
 }
 
 #[cfg(unix)]

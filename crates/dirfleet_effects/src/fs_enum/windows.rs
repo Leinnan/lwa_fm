@@ -270,3 +270,46 @@ fn filetime(ticks: i64) -> Option<SystemTime> {
     }
     UNIX_EPOCH.checked_add(Duration::from_nanos(since_epoch as u64 * 100))
 }
+
+/// The file id of the entry at `path` as a read of its folder reports it:
+/// the first eight bytes of its 128-bit id, or else its 64-bit index; 0
+/// when it can't be read. A link is described, not followed.
+pub(super) fn file_id_at(path: &Path) -> u64 {
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
+        FILE_READ_ATTRIBUTES, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    };
+    // Attribute access only: no data is read, so a cloud placeholder isn't
+    // downloaded and the access time stays.
+    let Ok(file) = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(path)
+    else {
+        return 0;
+    };
+    let handle = HANDLE(file.as_raw_handle());
+    let mut id_info = FILE_ID_INFO::default();
+    // SAFETY: `handle` belongs to `file`, open for the call, and the buffer
+    // is a `FILE_ID_INFO` of the size given.
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&raw mut id_info).cast(),
+            u32::try_from(std::mem::size_of::<FILE_ID_INFO>()).unwrap_or(0),
+        )
+    };
+    if read.is_ok() {
+        let mut id = [0u8; 8];
+        id.copy_from_slice(&id_info.FileId.Identifier[..8]);
+        return u64::from_le_bytes(id);
+    }
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: as above; `info` is a valid out pointer.
+    if unsafe { GetFileInformationByHandle(handle, &raw mut info) }.is_ok() {
+        return (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    }
+    0
+}

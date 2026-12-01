@@ -94,6 +94,7 @@ fn entry_metadata(path: &Path) -> Option<DirEntryMetaData> {
         if meta.entry_type == dirfleet_core::listing::EntryType::Directory {
             meta.entry_type = crate::listing_io::entry_type_of_dir(path);
         }
+        meta.file_id = crate::fs_enum::file_id_at(path);
         Some(meta)
     }
     #[cfg(not(windows))]
