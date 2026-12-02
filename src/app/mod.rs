@@ -563,6 +563,9 @@ pub use dirfleet_core::{Data, DataSource, DisplayType, Sort};
 
 impl Default for App {
     fn default() -> Self {
+        // Before the workspace, whose core sets the media service up for
+        // apps that keep nothing of their own.
+        assets::connect_media_service();
         let command_palette = CommandPalette::default();
         Self {
             drives: drives_ui::DrivesState::default(),

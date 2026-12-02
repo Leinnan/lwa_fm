@@ -701,7 +701,7 @@ fn configure_media(state_file: Option<&std::path::Path>) {
         .and_then(std::path::Path::parent)
         .zip(cache_folder(state_file))
     {
-        media::configure(media::MediaDirs {
+        media::configure_default(media::MediaDirs {
             cache,
             data: folder.to_path_buf(),
         });

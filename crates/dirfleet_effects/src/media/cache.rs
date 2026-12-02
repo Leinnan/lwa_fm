@@ -455,7 +455,7 @@ pub fn thumbnail_cache_dir() -> PathBuf {
 
 #[cfg(not(any(test, feature = "test-support")))]
 pub fn thumbnail_cache_base_dir() -> PathBuf {
-    super::dirs().cache.clone()
+    super::dirs().cache
 }
 
 /// Whether any pixel is not fully opaque.

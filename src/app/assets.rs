@@ -2094,9 +2094,16 @@ impl AssetManager {
 }
 
 /// Tells the shared media service where this app keeps its files, how its
-/// notices become toasts, and where chosen video thumbnails are kept. Only
-/// the first call counts.
-fn connect_media_service() {
+/// notices become toasts, and where chosen video thumbnails are kept. This
+/// outranks what the core's handlers set (egui runs the core too, and keeps
+/// its own choices and cache), whichever comes first. Only the first call
+/// does anything.
+pub fn connect_media_service() {
+    static CONNECTED: std::sync::Once = std::sync::Once::new();
+    CONNECTED.call_once(connect_media_service_now);
+}
+
+fn connect_media_service_now() {
     use dirfleet_effects::media::{MediaDirs, Notice};
     if let Some(dirs) = crate::paths::project_dirs() {
         dirfleet_effects::media::configure(MediaDirs {
@@ -3512,6 +3519,26 @@ mod tests {
             source_path_from_asset_key("/media/a.mp4#1:20#pickerframe_probe"),
             Some("/media/a.mp4")
         );
+    }
+
+    /// The grid's worker must read the frames picked in this app. egui runs
+    /// the shared core too, built (with the workspace) before the asset
+    /// manager, and its handlers install a lookup of their own.
+    #[test]
+    fn workers_see_the_frame_picked_here_even_with_the_core_built_first() {
+        let _core = crate::app::core_link::CoreLink::default();
+        let _assets = AssetManager::new();
+        // And a core started after the asset manager doesn't take over.
+        let _later_core = crate::app::core_link::CoreLink::default();
+        let path = Path::new("/choice_reaches_workers/clip.mp4");
+        thumbnail_choice::set(path, 11, 22, Duration::from_millis(1_500));
+        assert_eq!(
+            chosen_frame(path, 11, 22),
+            Some(Duration::from_millis(1_500)),
+            "the media service asks this app's choices"
+        );
+        assert!(thumbnail_choice::clear(path));
+        assert_eq!(chosen_frame(path, 11, 22), None);
     }
 
     #[test]

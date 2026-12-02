@@ -40,7 +40,8 @@ impl ThumbnailChoices {
     pub fn install(self: &Arc<Self>) {
         static HOOK: Once = Once::new();
         HOOK.call_once(|| {
-            crate::media::set_chosen_frames(|path, revision, size| {
+            // The app's own store, when it keeps one, comes first.
+            crate::media::set_default_chosen_frames(|path, revision, size| {
                 INSTALLED
                     .read()
                     .unwrap_or_else(PoisonError::into_inner)
