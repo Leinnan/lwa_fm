@@ -10,6 +10,7 @@
 pub mod activation;
 pub mod api;
 pub mod discovery;
+mod folder_usage;
 mod handler;
 pub mod jobs;
 pub mod runtime;

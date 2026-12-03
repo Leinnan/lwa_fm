@@ -1,0 +1,17 @@
+[package]
+name = "egui_mev_data_core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Forms and tables described as data, with no egui: validation, conditions, sorting, filtering and rows that carry the app's own value"
+
+[lib]
+doctest = false
+
+[dependencies]
+egui_mev_core = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+web-time = "1"

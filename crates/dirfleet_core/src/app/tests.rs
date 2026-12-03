@@ -9351,6 +9351,7 @@ id = "io.example.scan"
 name = "Scan"
 version = "1.0.0"
 author = "Me"
+max_jobs = 2
 
 [activation]
 always = true
@@ -9478,10 +9479,23 @@ fn run_scan(app: &DirFleet, model: &mut Model) -> Command<Effect, Event> {
 /// The dialog's first run sent its table: big (3 GB, with a menu) and
 /// small (1 MB), sorted by size.
 fn scan_with_table(app: &DirFleet, model: &mut Model) -> u32 {
-    use crate::plugins::{AppRequest, PluginMsg, TableSpec};
+    use crate::plugins::{AppRequest, PluginMsg};
     let tab = scan_dialog(app, model);
     let _ = run_scan(app, model);
-    let spec: TableSpec = serde_json::from_value(serde_json::json!({
+    let _ = plugin_says(
+        app,
+        model,
+        PluginMsg::App(AppRequest::ShowTable {
+            plugin: "io.example.scan".into(),
+            job: Some(1),
+            spec: scan_table_spec(),
+        }),
+    );
+    tab
+}
+
+fn scan_table_spec() -> crate::plugins::TableSpec {
+    serde_json::from_value(serde_json::json!({
         "title": "Folder Usage",
         "subtitle": "{count} folders · {total}",
         "progress": "Scanning 2 of 2",
@@ -9497,17 +9511,7 @@ fn scan_with_table(app: &DirFleet, model: &mut Model) -> u32 {
         ],
         "sort": { "column": "size", "descending": true }
     }))
-    .expect("a table");
-    let _ = plugin_says(
-        app,
-        model,
-        PluginMsg::App(AppRequest::ShowTable {
-            plugin: "io.example.scan".into(),
-            job: Some(1),
-            spec,
-        }),
-    );
-    tab
+    .expect("a table")
 }
 
 #[test]
@@ -9601,6 +9605,93 @@ fn a_results_table_sorts_filters_and_waits_for_its_job_before_row_actions() {
 }
 
 #[test]
+fn a_results_patch_preserves_sort_filter_and_row_identity() {
+    use crate::plugins::{AppRequest, PluginMsg};
+    let app = DirFleet;
+    let mut model = Model::default();
+    let _ = scan_with_table(&app, &mut model);
+    let _ = app.update(Event::SortPluginResults { column: 0 }, &mut model);
+    let _ = app.update(
+        Event::FilterPluginResults {
+            amount: "1".into(),
+            gigabytes: true,
+        },
+        &mut model,
+    );
+    let patch = serde_json::from_value(serde_json::json!({
+        "rows": [
+            {"path": "/data/middle", "cells": {"name": "middle", "size": 2_147_483_648_u64}},
+            {"path": "/data/big", "cells": {"name": "changed", "size": 3_221_225_472_u64}}
+        ],
+        "complete": true,
+    }))
+    .expect("patch");
+    let _ = plugin_says(
+        &app,
+        &mut model,
+        PluginMsg::App(AppRequest::PatchTable {
+            plugin: "io.example.scan".into(),
+            job: 1,
+            patch,
+        }),
+    );
+    let _ = job_ends(&app, &mut model, 1, Vec::new());
+    let view = results(&app, &model);
+    let names: Vec<_> = view.rows.iter().map(|row| row.cells[0].as_str()).collect();
+    assert_eq!(names, ["changed", "middle"]);
+    assert_eq!(view.filter_text, "Showing 2 of 3");
+    assert_eq!(view.subtitle, "3 folders · 5.00 GB");
+    assert_ne!(view.summary, "Stopped early");
+}
+
+#[test]
+fn a_results_restart_ignores_a_refresh_from_the_previous_run() {
+    use crate::plugins::{AppRequest, PluginMsg, RowUpdate};
+    let app = DirFleet;
+    let mut model = Model::default();
+    let _ = scan_with_table(&app, &mut model);
+    let spec = scan_table_spec();
+    let _ = job_ends(&app, &mut model, 1, Vec::new());
+    let mut refresh = app.update(
+        Event::RefreshPluginResultsRow {
+            path: "/data/big".into(),
+        },
+        &mut model,
+    );
+    assert_eq!(started_jobs(&mut refresh)[0].0, 2);
+    let mut restart = run_scan(&app, &mut model);
+    assert_eq!(started_jobs(&mut restart)[0].0, 3);
+
+    let _ = plugin_says(
+        &app,
+        &mut model,
+        PluginMsg::App(AppRequest::ShowTable {
+            plugin: "io.example.scan".into(),
+            job: Some(3),
+            spec,
+        }),
+    );
+    let _ = plugin_says(
+        &app,
+        &mut model,
+        PluginMsg::App(AppRequest::UpdateTableRow {
+            plugin: "io.example.scan".into(),
+            job: Some(2),
+            update: RowUpdate {
+                payload: "/data/big".into(),
+                cells: std::collections::BTreeMap::new(),
+                clear: Vec::new(),
+                tooltip: None,
+                remove: true,
+            },
+        }),
+    );
+    assert_eq!(results(&app, &model).rows[0].path, "/data/big");
+    let _ = job_ends(&app, &mut model, 2, vec!["old failure".into()]);
+    assert_eq!(results(&app, &model).rows[0].status, "");
+}
+
+#[test]
 fn a_result_row_runs_its_action_is_measured_again_and_opens() {
     use crate::plugins::{AppRequest, PluginMsg, RowUpdate};
     let app = DirFleet;
@@ -9638,10 +9729,12 @@ fn a_result_row_runs_its_action_is_measured_again_and_opens() {
         &mut model,
         PluginMsg::App(AppRequest::UpdateTableRow {
             plugin: "io.example.scan".into(),
+            job: Some(3),
             update: RowUpdate {
                 payload: "/data/big".into(),
                 cells: std::collections::BTreeMap::new(),
                 clear: Vec::new(),
+                tooltip: None,
                 remove: true,
             },
         }),

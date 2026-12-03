@@ -2561,7 +2561,6 @@ dependencies = [
 [[package]]
 name = "egui_mev_data_core"
 version = "0.1.0"
-source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
 dependencies = [
  "egui_mev_core",
  "serde",

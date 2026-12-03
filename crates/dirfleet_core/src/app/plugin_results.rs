@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::plugin_forms::{FormFieldView, OpenForm};
 use super::plugins::{PluginControl, control};
 use super::{DirFleet, Effect, Event, Model};
-use crate::plugins::{CallContext, Form, Request, RowUpdate, Table, TableSpec};
+use crate::plugins::{CallContext, Form, Request, RowUpdate, Table, TablePatch, TableSpec};
 use egui_mev_data_core::table::{
     ColumnKind, RowStatus, SizeFilter, SizeUnit, SortOrder, TableLabels, cell_text,
 };
@@ -26,6 +26,8 @@ pub(super) struct RowOrigin {
     /// The dialog's key.
     pub(super) panel: String,
     pub(super) path: PathBuf,
+    /// The run whose row opened the action.
+    run: Option<u64>,
     /// What the row says while the action runs.
     pub(super) busy: String,
 }
@@ -402,7 +404,7 @@ impl DirFleet {
         let row_jobs: Vec<(u64, RowOrigin, bool)> = plugins
             .row_jobs
             .iter()
-            .filter(|(_, origin)| origin.panel == key)
+            .filter(|(_, origin)| origin.panel == key && origin.run == panel.job)
             .filter_map(|(id, origin)| {
                 let job = plugins.jobs.iter().find(|job| job.id == *id)?;
                 Some((*id, origin.clone(), job.waiting.is_some()))
@@ -478,12 +480,21 @@ impl DirFleet {
                 Self::new_window(model, Some(path))
             }
             Event::RefreshPluginResultsRow { path } => {
-                let Some(key) = model.plugins.shown_panel.clone() else {
+                let Some(panel) = Self::shown_panel(model) else {
                     return Command::done();
                 };
+                let path = PathBuf::from(path);
+                if !panel
+                    .table
+                    .as_ref()
+                    .is_some_and(|table| table.actions_enabled(path.as_path()))
+                {
+                    return Command::done();
+                }
                 let row = RowOrigin {
-                    panel: key,
-                    path: PathBuf::from(path),
+                    panel: panel.key(),
+                    run: panel.job,
+                    path,
                     busy: String::new(),
                 };
                 Self::measure_row_again(model, &row)
@@ -605,23 +616,68 @@ impl DirFleet {
         render()
     }
 
-    /// A change to one row of a plugin's results.
+    pub(super) fn results_patch(
+        model: &mut Model,
+        plugin: &str,
+        job: u64,
+        patch: TablePatch,
+    ) -> Command<Effect, Event> {
+        if !model.plugins.jobs.iter().any(|running| running.id == job) {
+            return Command::done();
+        }
+        let Some(panel) = model
+            .plugins
+            .panels
+            .iter_mut()
+            .find(|panel| panel.plugin == plugin && panel.job == Some(job))
+        else {
+            return Command::done();
+        };
+        let Some(table) = panel.table.as_mut() else {
+            return Command::done();
+        };
+        table.apply_patch(patch);
+        render()
+    }
+
+    /// A row job can only change a row in the run that started it.
     pub(super) fn results_row(
         model: &mut Model,
         plugin: &str,
+        job: Option<u64>,
         update: RowUpdate,
     ) -> Command<Effect, Event> {
+        let origin = if let Some(job) = job {
+            if !model.plugins.jobs.iter().any(|running| running.id == job) {
+                return Command::done();
+            }
+            model
+                .plugins
+                .measure_jobs
+                .iter()
+                .chain(&model.plugins.row_jobs)
+                .find(|(id, _)| *id == job)
+                .map(|(_, origin)| origin.clone())
+        } else {
+            None
+        };
         if let Some(table) = model
             .plugins
             .panels
             .iter_mut()
             .filter(|panel| panel.plugin == plugin)
+            .filter(|panel| {
+                origin
+                    .as_ref()
+                    .is_none_or(|row| panel.key() == row.panel && panel.job == row.run)
+            })
             .filter_map(|panel| panel.table.as_mut())
             .find(|table| table.has_row(update.payload.as_path()))
         {
             table.update_row(update);
+            return render();
         }
-        render()
+        Command::done()
     }
 
     fn set_row_status(model: &mut Model, row: &RowOrigin, status: Option<RowStatus>) {
@@ -629,7 +685,7 @@ impl DirFleet {
             .plugins
             .panels
             .iter_mut()
-            .find(|panel| panel.key() == row.panel)
+            .find(|panel| panel.key() == row.panel && panel.job == row.run)
             .and_then(|panel| panel.table.as_mut())
         {
             table.set_status(row.path.as_path(), status);
@@ -642,7 +698,7 @@ impl DirFleet {
             .plugins
             .panels
             .iter()
-            .find(|panel| panel.key() == row.panel)
+            .find(|panel| panel.key() == row.panel && panel.job == row.run)
         else {
             return Command::done();
         };
@@ -693,6 +749,7 @@ impl DirFleet {
         };
         let row = RowOrigin {
             panel: panel.key(),
+            run: panel.job,
             path: path.clone(),
             busy: item.busy.clone().unwrap_or_else(|| "Working…".to_owned()),
         };

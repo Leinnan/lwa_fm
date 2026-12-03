@@ -3,6 +3,7 @@ members = [".", "crates/dirfleet_archive", "crates/dirfleet_core", "crates/dirfl
 # vendor/puffin_egui joins as a path dependency; plain `cargo test` leaves it out.
 # `windows` (the native Windows shell) is built by name: `cargo run -p dirfleet_windows`.
 default-members = [".", "crates/dirfleet_archive", "crates/dirfleet_core", "crates/dirfleet_effects", "crates/dirfleet_remote", "crates/dirfleet_ffi", "crates/dirfleet_winshell"]
+exclude = ["vendor/egui_mev_data_core"]
 resolver = "3"
 
 [workspace.package]
@@ -141,6 +142,9 @@ egui_mev_widgets = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = 
 
 [patch.crates-io]
 puffin = { git = "https://github.com/EmbarkStudios/puffin.git", rev = "7e08a533f9debfb7d051547263d2ab84c666314f" }
+
+[patch."https://github.com/Leinnan/egui_mev_toolkit"]
+egui_mev_data_core = { path = "vendor/egui_mev_data_core" }
 
 [target.'cfg(windows)'.dependencies]
 wgpu = { version = "30", default-features = false, features = ["dx12"] }

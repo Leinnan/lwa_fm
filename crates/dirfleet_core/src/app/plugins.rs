@@ -1233,9 +1233,14 @@ impl DirFleet {
             AppRequest::ShowTable { plugin, job, spec } => {
                 Self::results_table(model, &plugin, job, spec)
             }
-            AppRequest::UpdateTableRow { plugin, update } => {
-                Self::results_row(model, &plugin, update)
+            AppRequest::PatchTable { plugin, job, patch } => {
+                Self::results_patch(model, &plugin, job, patch)
             }
+            AppRequest::UpdateTableRow {
+                plugin,
+                job,
+                update,
+            } => Self::results_row(model, &plugin, job, update),
         }
     }
 }

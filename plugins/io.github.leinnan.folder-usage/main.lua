@@ -6,117 +6,129 @@
 -- newest file outside build output, since building touches target and a
 -- folder's own date misses edits further down.
 
-local scan = require("lib.scan")
+local row_actions = require("lib.rows")
 
 local M = { actions = {} }
+
+local function cells(row)
+  local usage = row.usage
+  return {
+    size = usage and usage.bytes,
+    modified = usage and usage.newest,
+    target = row.cargo_target and usage.parts.target or nil,
+  }
+end
+
+local function tooltip(row)
+  if row.error then
+    return row.error
+  end
+  if row.usage.errors > 0 then
+    return row.usage.errors .. " items could not be read. The measured size may be incomplete."
+  end
+end
 
 ---@param ctx Context
 ---@param values table
 local function run(ctx, values)
-  local dir = ctx.dir
-  local paths, unreadable = {}, 0
-  if values.show == "rust" then
-    dirfleet.job.progress(0, "Looking for Rust projects…")
-    paths, unreadable = scan.rust_projects(dir)
-  else
-    local folders, err = scan.subfolders(dir)
-    if not folders then
-      return { error = err }
-    end
-    for _, folder in ipairs(folders) do
-      paths[#paths + 1] = folder.path
-    end
+  local mode = values.show == "rust" and "rust" or "subfolders"
+  local subtitle = (mode == "rust" and "Projects" or "Folders") .. ": {count} · {total}"
+  if dirfleet.os == "windows" then
+    subtitle = subtitle .. " (file sizes)"
   end
-
-  local rows, by_path = {}, {}
-  for _, path in ipairs(paths) do
-    local row = { path = path, cells = { name = scan.relative(path, dir) }, menu = scan.menu(path) }
-    rows[#rows + 1] = row
-    by_path[path] = row
-  end
-
-  local done = 0
-  local function show()
-    local noun = values.show == "rust" and "Projects" or "Folders"
-    local subtitle = noun .. ": {count} · {total}"
-    if unreadable > 0 then
-      subtitle = subtitle .. ". " .. unreadable .. (unreadable == 1 and " item" or " items") .. " could not be read"
-    end
-    dirfleet.app.show_table({
-      title = "Folder Usage: " .. dirfleet.path.name(dir),
-      subtitle = subtitle,
-      progress = done < #rows and ("Scanning " .. done .. " of " .. #rows) or nil,
-      refresh_action = "refresh_row",
-      columns = {
-        { id = "name", label = "Folder" },
-        { id = "size", label = "Size", kind = "size" },
-        { id = "target", label = "target", kind = "size" },
-        { id = "modified", label = "Last change", kind = "time" },
-      },
-      rows = rows,
-      sort = { column = "size", descending = true },
-    })
-  end
-  show()
-
-  -- Enough updates to watch it fill in, without copying a long list each time.
-  local every = math.max(1, #rows // 50)
-  local finished, err = dirfleet.fs.usage_many({
-    paths = paths,
-    newest_skip = scan.build_folders,
-    subtotals = { "target" },
-    on_result = function(path, usage)
-      done = done + 1
-      local cells = by_path[path].cells
-      dirfleet.job.progress(done / #rows, cells.name)
-      if usage then
-        unreadable = unreadable + usage.errors
-        cells.size = usage.bytes
-        cells.modified = usage.newest
-        if scan.is_cargo_output(dirfleet.path.join(path, "target")) then
-          cells.target = usage.parts.target
-        end
+  local finding = mode == "rust" and "Looking for Rust projects…" or "Finding subfolders…"
+  dirfleet.app.show_table({
+    title = "Folder Usage: " .. dirfleet.path.name(ctx.dir),
+    subtitle = subtitle,
+    progress = finding,
+    refresh_action = "refresh_row",
+    columns = {
+      { id = "name", label = "Folder" },
+      { id = "size", label = "Size", kind = "size" },
+      { id = "target", label = "target", kind = "size" },
+      { id = "modified", label = "Last change", kind = "time" },
+    },
+    sort = { column = "size", descending = true },
+  })
+  local finished, err = dirfleet.fs.scan_folder_usage({
+    mode = mode,
+    on_batch = function(batch)
+      local rows = {}
+      for i, row in ipairs(batch.rows) do
+        local values = cells(row)
+        values.name = row.name
+        rows[i] = { path = row.path, cells = values, tooltip = tooltip(row), menu = row_actions.menu(row.path, row.cargo) }
+      end
+      local caption = subtitle
+      if batch.unreadable > 0 then
+        caption = caption .. ". " .. batch.unreadable
+          .. (batch.unreadable == 1 and " item" or " items") .. " could not be read"
+      end
+      if batch.omitted > 0 then
+        caption = caption .. ". " .. batch.omitted
+          .. (batch.omitted == 1 and " folder name" or " folder names") .. " could not be displayed"
+      end
+      local progress
+      if batch.discovering then
+        progress = finding .. " " .. batch.measured .. " measured"
       else
-        unreadable = unreadable + 1
+        progress = "Scanning " .. batch.measured .. " of " .. batch.discovered
+        if batch.discovered > 0 then
+          dirfleet.job.progress(batch.measured / batch.discovered)
+        end
       end
-      if done < #rows and done % every == 0 then
-        show()
-      end
+      dirfleet.app.update_table_rows({
+        rows = rows,
+        subtitle = caption,
+        progress = progress,
+        complete = batch.complete,
+      })
     end,
   })
   if not finished then
     return err == "cancelled" and { skipped = true } or { error = err }
   end
-  show()
 end
 
 M.actions.scan = { run = run }
 
 --- One folder measured again, after something changed it.
 M.actions.refresh_row = {
-  run = function(ctx)
-    local path = ctx.dir
-    if not dirfleet.fs.exists(path) then
-      dirfleet.app.update_table_row({ path = path, remove = true })
-      return
-    end
-    local usage, err = dirfleet.fs.usage(path, { newest_skip = scan.build_folders, subtotals = { "target" } })
-    if not usage then
+  run = function()
+    local row_error
+    local finished, err = dirfleet.fs.scan_folder_usage({
+      mode = "folder",
+      on_batch = function(batch)
+        for _, row in ipairs(batch.rows) do
+          if row.missing then
+            dirfleet.app.update_table_row({ path = row.path, remove = true })
+          elseif row.usage then
+            local values = cells(row)
+            local clear = {}
+            if not values.modified then
+              clear[#clear + 1] = "modified"
+            end
+            if not values.target then
+              clear[#clear + 1] = "target"
+            end
+            dirfleet.app.update_table_row({
+              path = row.path,
+              cells = values,
+              clear = clear,
+              tooltip = tooltip(row) or "",
+            })
+          else
+            row_error = row.error
+          end
+        end
+      end,
+    })
+    if not finished then
       return err == "cancelled" and { skipped = true } or { error = err }
     end
-    local target = scan.is_cargo_output(dirfleet.path.join(path, "target")) and usage.parts.target or nil
-    local clear = {}
-    if not usage.newest then
-      clear[#clear + 1] = "modified"
+    if row_error then
+      return { error = row_error }
     end
-    if not target then
-      clear[#clear + 1] = "target"
-    end
-    dirfleet.app.update_table_row({
-      path = path,
-      cells = { size = usage.bytes, modified = usage.newest, target = target },
-      clear = clear,
-    })
   end,
 }
 
@@ -126,7 +138,7 @@ M.actions.remove_folder = {
   form = function(ctx)
     local path = ctx.dir
     local title = "Remove " .. dirfleet.path.name(path) .. "?"
-    local refusal = scan.removal_refusal(path)
+    local refusal = row_actions.removal_refusal(path)
     if refusal then
       return { title = title, blocked = true, fields = { { type = "info", text = refusal } } }
     end
@@ -161,11 +173,11 @@ M.actions.remove_folder = {
   end,
 
   validate = function(ctx)
-    return scan.removal_refusal(ctx.dir)
+    return row_actions.removal_refusal(ctx.dir)
   end,
 
   run = function(ctx, values)
-    local refusal = scan.removal_refusal(ctx.dir)
+    local refusal = row_actions.removal_refusal(ctx.dir)
     if refusal then
       return { error = refusal }
     end

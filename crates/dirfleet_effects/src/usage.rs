@@ -4,7 +4,8 @@
 //! Cargo hardlinks its outputs. This counts allocated blocks and each file
 //! once, staying on one filesystem and not following symlinks, as `du` does.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -34,76 +35,157 @@ pub struct Options {
     pub subtotals: Vec<String>,
 }
 
-/// A file with several links: how many were met so far, how many it has and
-/// its size on disk.
-pub(super) struct Linked {
+/// Files with multiple names share an allocation, identified by device and inode.
+#[derive(Clone, Copy)]
+pub(super) struct Link {
+    pub id: (u64, u64),
+    pub count: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Entry {
+    pub bytes: u64,
+    pub directory: bool,
+    pub modified: Option<i64>,
+    pub link: Option<Link>,
+}
+
+impl Entry {
+    pub fn from_metadata(metadata: &std::fs::Metadata, newest: bool) -> Self {
+        let regular = metadata.is_file();
+        #[cfg(unix)]
+        let (bytes, link, modified) = {
+            use std::os::unix::fs::MetadataExt as _;
+            (
+                metadata.blocks() * 512,
+                (regular && metadata.nlink() > 1).then(|| Link {
+                    id: (metadata.dev(), metadata.ino()),
+                    count: metadata.nlink(),
+                }),
+                (regular && newest).then(|| metadata.mtime()),
+            )
+        };
+        #[cfg(not(unix))]
+        let (bytes, link, modified) = (
+            if regular { metadata.len() } else { 0 },
+            None,
+            (regular && newest)
+                .then(|| metadata.modified().ok())
+                .flatten()
+                .map(|time| match time.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(duration) => duration.as_secs().cast_signed(),
+                    Err(error) => {
+                        let duration = error.duration();
+                        -duration.as_secs().cast_signed() - i64::from(duration.subsec_nanos() > 0)
+                    }
+                }),
+        );
+        Self {
+            bytes,
+            directory: metadata.is_dir(),
+            modified,
+            link,
+        }
+    }
+}
+
+impl Options {
+    pub(super) fn skips_newest(&self, name: &OsStr) -> bool {
+        self.newest_skip.iter().any(|skip| name == skip.as_str())
+    }
+
+    pub(super) fn part(&self, name: &OsStr) -> Option<usize> {
+        self.subtotals.iter().position(|part| name == part.as_str())
+    }
+}
+
+#[derive(Default)]
+struct Part {
+    // Includes empty folders on filesystems where directories have zero blocks.
+    bytes: Option<u64>,
+    links: HashSet<(u64, u64)>,
+}
+
+struct Linked {
     met: u64,
-    links: u64,
+    count: u64,
     bytes: u64,
 }
 
-pub(super) type LinkedFiles = HashMap<(u64, u64), Linked>;
+pub(super) struct Accumulator<'a> {
+    options: &'a Options,
+    usage: Usage,
+    linked: HashMap<(u64, u64), Linked>,
+    parts: Vec<Part>,
+}
 
-/// Notes a file with several links. Returns whether it is the first meeting,
-/// the only one that counts towards the total.
-#[cfg(unix)]
-pub(super) fn first_link(linked: &mut LinkedFiles, id: (u64, u64), links: u64, bytes: u64) -> bool {
-    use std::collections::hash_map::Entry;
-    match linked.entry(id) {
-        Entry::Occupied(mut entry) => {
-            entry.get_mut().met += 1;
-            false
-        }
-        Entry::Vacant(entry) => {
-            entry.insert(Linked {
-                met: 1,
-                links,
-                bytes,
-            });
-            true
+impl<'a> Accumulator<'a> {
+    pub fn new(options: &'a Options) -> Self {
+        Self {
+            options,
+            usage: Usage::default(),
+            linked: HashMap::new(),
+            parts: (0..options.subtotals.len())
+                .map(|_| Part::default())
+                .collect(),
         }
     }
-}
 
-/// `bytes`, less the files that also have links outside the walk.
-pub(super) fn freed(bytes: u64, linked: &LinkedFiles) -> u64 {
-    let kept: u64 = linked
-        .values()
-        .filter(|file| file.met < file.links)
-        .map(|file| file.bytes)
-        .sum();
-    bytes.saturating_sub(kept)
-}
-
-/// A file's share of the total, or `None` when it was already counted.
-#[cfg(unix)]
-fn disk_bytes(metadata: &std::fs::Metadata, linked: &mut LinkedFiles) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt as _;
-    let bytes = metadata.blocks() * 512;
-    // Only linked files can repeat, so most files never enter the map.
-    if metadata.is_file()
-        && metadata.nlink() > 1
-        && !first_link(
-            linked,
-            (metadata.dev(), metadata.ino()),
-            metadata.nlink(),
-            bytes,
-        )
-    {
-        return None;
+    pub const fn unreadable(&mut self) {
+        self.usage.errors += 1;
     }
-    Some(bytes)
-}
 
-/// Stable Rust has no file identity here, so hardlinks count once each.
-#[cfg(not(unix))]
-#[allow(clippy::unnecessary_wraps, reason = "the same signature as on Unix")]
-fn disk_bytes(metadata: &std::fs::Metadata, _linked: &mut LinkedFiles) -> Option<u64> {
-    Some(if metadata.is_file() {
-        metadata.len()
-    } else {
-        0
-    })
+    pub fn add(&mut self, entry: Entry, part: Option<usize>) {
+        if let Some(part) = part {
+            let part = &mut self.parts[part];
+            if entry.link.is_none_or(|link| part.links.insert(link.id)) {
+                *part.bytes.get_or_insert(0) += entry.bytes;
+            }
+        }
+        if let Some(modified) = entry.modified {
+            self.usage.newest = Some(
+                self.usage
+                    .newest
+                    .map_or(modified, |time| time.max(modified)),
+            );
+        }
+        if let Some(link) = entry.link {
+            use std::collections::hash_map::Entry as MapEntry;
+            match self.linked.entry(link.id) {
+                MapEntry::Occupied(mut found) => {
+                    found.get_mut().met += 1;
+                    return;
+                }
+                MapEntry::Vacant(slot) => {
+                    slot.insert(Linked {
+                        met: 1,
+                        count: link.count,
+                        bytes: entry.bytes,
+                    });
+                }
+            }
+        }
+        self.usage.bytes += entry.bytes;
+        self.usage.files += u64::from(!entry.directory);
+    }
+
+    pub fn finish(mut self) -> Usage {
+        let kept: u64 = self
+            .linked
+            .values()
+            .filter(|file| file.met < file.count)
+            .map(|file| file.bytes)
+            .sum();
+        self.usage.freed = self.usage.bytes.saturating_sub(kept);
+        self.usage.parts = self
+            .options
+            .subtotals
+            .iter()
+            .zip(self.parts)
+            .filter_map(|(name, part)| Some((name.clone(), part.bytes?)))
+            .collect();
+        self.usage
+    }
 }
 
 /// Walks `root`. `Ok(None)` means `cancel` was set.
@@ -115,6 +197,9 @@ pub fn measure(
     options: &Options,
     cancel: &AtomicBool,
 ) -> std::io::Result<Option<Usage>> {
+    if cancel.load(Ordering::Acquire) {
+        return Ok(None);
+    }
     #[cfg(target_os = "macos")]
     if let Some(usage) = crate::usage_bulk::measure(root, options, cancel) {
         return usage;
@@ -125,13 +210,10 @@ pub fn measure(
 /// The walk for every platform, with a system call per file.
 fn walk(root: &Path, options: &Options, cancel: &AtomicBool) -> std::io::Result<Option<Usage>> {
     std::fs::symlink_metadata(root)?;
-    let mut usage = Usage::default();
-    let mut linked = HashMap::new();
-    // The depth of the skipped folder being walked: its contents come
-    // directly after it, and are all deeper.
+    let mut total = Accumulator::new(options);
+    // Descendants of a skipped folder immediately follow it at greater depths.
     let mut skipping: Option<usize> = None;
-    // The subtotal being added to, while inside one of the root's folders.
-    let mut part: Option<&str> = None;
+    let mut part = None;
     let walk = walkdir::WalkDir::new(root)
         .follow_root_links(false)
         .same_file_system(true);
@@ -140,58 +222,30 @@ fn walk(root: &Path, options: &Options, cancel: &AtomicBool) -> std::io::Result<
             return Ok(None);
         }
         let Ok(entry) = entry else {
-            usage.errors += 1;
+            total.unreadable();
             continue;
         };
-        let Ok(metadata) = entry.metadata() else {
-            usage.errors += 1;
-            continue;
-        };
-        if skipping.is_some_and(|depth| entry.depth() <= depth) {
+        let depth = entry.depth();
+        if skipping.is_some_and(|parent| depth <= parent) {
             skipping = None;
         }
-        let name = || entry.file_name().to_str();
-        if skipping.is_none()
-            && metadata.is_dir()
-            && entry.depth() > 0
-            && options
-                .newest_skip
-                .iter()
-                .any(|skipped| Some(skipped.as_str()) == name())
-        {
-            skipping = Some(entry.depth());
+        let directory = entry.file_type().is_dir();
+        if directory && depth > 0 && skipping.is_none() && options.skips_newest(entry.file_name()) {
+            skipping = Some(depth);
         }
-        if entry.depth() == 1 {
-            part = options
-                .subtotals
-                .iter()
-                .find(|subtotal| metadata.is_dir() && Some(subtotal.as_str()) == name())
-                .map(String::as_str);
+        if depth == 1 {
+            part = if directory {
+                options.part(entry.file_name())
+            } else {
+                None
+            };
         }
-        let Some(bytes) = disk_bytes(&metadata, &mut linked) else {
-            continue;
-        };
-        usage.bytes += bytes;
-        if let Some(part) = part {
-            *usage.parts.entry(part.to_owned()).or_default() += bytes;
-        }
-        if metadata.is_dir() {
-            continue;
-        }
-        usage.files += 1;
-        if skipping.is_none()
-            && metadata.is_file()
-            && let Ok(duration) = metadata.modified().and_then(|time| {
-                time.duration_since(std::time::UNIX_EPOCH)
-                    .map_err(std::io::Error::other)
-            })
-        {
-            let modified = duration.as_secs().cast_signed();
-            usage.newest = Some(usage.newest.map_or(modified, |newest| newest.max(modified)));
+        match entry.metadata() {
+            Ok(metadata) => total.add(Entry::from_metadata(&metadata, skipping.is_none()), part),
+            Err(_) => total.unreadable(),
         }
     }
-    usage.freed = freed(usage.bytes, &linked);
-    Ok(Some(usage))
+    Ok(Some(total.finish()))
 }
 
 #[cfg(test)]
@@ -298,6 +352,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn links_in_source_and_target_are_accounted_for_in_either_order() {
+        let options = Options {
+            newest_skip: vec!["target".into()],
+            subtotals: vec!["target".into()],
+        };
+        let build = || Entry {
+            bytes: 4096,
+            directory: false,
+            link: Some(Link {
+                id: (0, 1),
+                count: 2,
+            }),
+            modified: None,
+        };
+        let source = || Entry {
+            modified: Some(123),
+            ..build()
+        };
+        for entries in [
+            [(build(), Some(0)), (source(), None)],
+            [(source(), None), (build(), Some(0))],
+        ] {
+            let mut total = Accumulator::new(&options);
+            for (entry, part) in entries {
+                total.add(entry, part);
+            }
+            let usage = total.finish();
+            assert_eq!(usage.parts.get("target"), Some(&4096));
+            assert_eq!(usage.newest, Some(123));
+            assert_eq!((usage.bytes, usage.freed, usage.files), (4096, 4096, 1));
+        }
+    }
+
     #[test]
     fn subtotals_come_from_the_same_walk() {
         let dir = temp_dir("subtotals");
@@ -350,6 +439,11 @@ mod tests {
             dir.join("target/debug/app"),
         )
         .expect("links");
+        std::fs::hard_link(
+            dir.join("target/debug/deps/file_11.rlib"),
+            dir.join("src/also-linked.rlib"),
+        )
+        .expect("links across the target boundary");
         std::fs::write(dir.join("src/shared.bin"), vec![3u8; 1 << 20]).expect("writes");
         std::fs::hard_link(dir.join("src/shared.bin"), outside.join("link.bin")).expect("links");
         std::os::unix::fs::symlink(&outside, dir.join("elsewhere")).expect("links");

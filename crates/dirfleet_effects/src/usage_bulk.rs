@@ -4,11 +4,11 @@
 //! less on that folder. Only folders still get an `lstat`: they are few, and
 //! it keeps their sizes and filesystem check the same as the plain walk.
 
-use crate::usage::{LinkedFiles, Options, Usage, first_link, freed};
+use crate::usage::{Accumulator, Entry as UsageEntry, Link, Options, Usage};
 use std::ffi::OsStr;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -125,7 +125,7 @@ struct Pending {
     /// Inside a folder whose files don't count towards `newest`.
     skipping: bool,
     /// Inside this one of the root's subtotals.
-    part: Option<String>,
+    part: Option<usize>,
 }
 
 /// The walk, or `None` when the plain one should do it: `root` isn't a folder
@@ -139,12 +139,9 @@ pub fn measure(
     if !metadata.is_dir() {
         return None;
     }
-    let mut usage = Usage {
-        bytes: metadata.blocks() * 512,
-        ..Default::default()
-    };
+    let mut total = Accumulator::new(options);
+    total.add(UsageEntry::from_metadata(&metadata, false), None);
     let device = metadata.dev();
-    let mut linked = LinkedFiles::new();
     let mut buffer = vec![0u8; BUFFER_BYTES];
     let mut pending = vec![Pending {
         path: root.to_path_buf(),
@@ -155,8 +152,12 @@ pub fn measure(
         if cancel.load(Ordering::Acquire) {
             return Some(Ok(None));
         }
-        let Ok(handle) = std::fs::File::open(&folder.path) else {
-            usage.errors += 1;
+        let Ok(handle) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&folder.path)
+        else {
+            total.unreadable();
             continue;
         };
         let depth_one = folder.path == root;
@@ -169,18 +170,18 @@ pub fn measure(
                 Ok(count) => count,
                 Err(ReadError::Unsupported) => return None,
                 Err(ReadError::Other) => {
-                    usage.errors += 1;
+                    total.unreadable();
                     break;
                 }
             };
             let mut at = 0;
             for _ in 0..count {
                 let Some(length) = u32_at(&buffer, at).map(|length| length as usize) else {
-                    usage.errors += 1;
+                    total.unreadable();
                     break;
                 };
                 let Some(entry) = buffer.get(at..at + length).and_then(parse) else {
-                    usage.errors += 1;
+                    total.unreadable();
                     at += length.max(4);
                     continue;
                 };
@@ -191,15 +192,13 @@ pub fn measure(
                     depth_one,
                     device,
                     options,
-                    &mut usage,
-                    &mut linked,
+                    &mut total,
                     &mut pending,
                 );
             }
         }
     }
-    usage.freed = freed(usage.bytes, &linked);
-    Some(Ok(Some(usage)))
+    Some(Ok(Some(total.finish())))
 }
 
 /// Counts an entry, and queues it if it is a folder to go into.
@@ -210,63 +209,44 @@ fn add_entry(
     depth_one: bool,
     device: u64,
     options: &Options,
-    usage: &mut Usage,
-    linked: &mut LinkedFiles,
+    total: &mut Accumulator<'_>,
     pending: &mut Vec<Pending>,
 ) {
-    let name = || OsStr::from_bytes(entry.name).to_str();
-    let part = if depth_one {
-        options
-            .subtotals
-            .iter()
-            .find(|subtotal| entry.kind == VDIR && Some(subtotal.as_str()) == name())
-            .cloned()
+    let name = OsStr::from_bytes(entry.name);
+    let part = if depth_one && entry.kind == VDIR {
+        options.part(name)
     } else {
-        folder.part.clone()
+        folder.part
     };
-    if entry.kind == VDIR {
-        let path = folder.path.join(OsStr::from_bytes(entry.name));
+    if entry.kind != VREG {
+        // Use the portable metadata for directories and other special entries.
+        let path = folder.path.join(name);
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-            usage.errors += 1;
+            total.unreadable();
             return;
         };
-        let bytes = metadata.blocks() * 512;
-        add_bytes(usage, part.as_deref(), bytes);
-        if metadata.dev() == device {
-            let skipped = options
-                .newest_skip
-                .iter()
-                .any(|skipped| Some(skipped.as_str()) == name());
+        total.add(UsageEntry::from_metadata(&metadata, !folder.skipping), part);
+        if metadata.is_dir() && metadata.dev() == device {
             pending.push(Pending {
                 path,
-                skipping: folder.skipping || skipped,
+                skipping: folder.skipping || options.skips_newest(name),
                 part,
             });
         }
         return;
     }
-    if entry.kind == VREG
-        && entry.links > 1
-        && !first_link(linked, (device, entry.inode), entry.links, entry.bytes)
-    {
-        return;
-    }
-    add_bytes(usage, part.as_deref(), entry.bytes);
-    usage.files += 1;
-    if entry.kind == VREG && !folder.skipping {
-        usage.newest = Some(
-            usage
-                .newest
-                .map_or(entry.modified, |newest| newest.max(entry.modified)),
-        );
-    }
-}
-
-fn add_bytes(usage: &mut Usage, part: Option<&str>, bytes: u64) {
-    usage.bytes += bytes;
-    if let Some(part) = part {
-        *usage.parts.entry(part.to_owned()).or_default() += bytes;
-    }
+    total.add(
+        UsageEntry {
+            bytes: entry.bytes,
+            directory: false,
+            modified: (!folder.skipping).then_some(entry.modified),
+            link: (entry.links > 1).then_some(Link {
+                id: (device, entry.inode),
+                count: entry.links,
+            }),
+        },
+        part,
+    );
 }
 
 #[cfg(test)]

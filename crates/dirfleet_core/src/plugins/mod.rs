@@ -18,6 +18,7 @@ pub use manifest::TargetInfo;
 
 /// A plugin's results: rows stand for folders, so their payload is a path.
 pub type TableSpec = egui_mev_data_core::table::TableSpec<PathBuf>;
+pub type TablePatch = egui_mev_data_core::table::TablePatch<PathBuf>;
 pub type RowUpdate = egui_mev_data_core::table::RowUpdate<PathBuf>;
 pub type RowClick = egui_mev_data_core::table::RowClick<PathBuf>;
 pub type Table = egui_mev_data_core::table::Table<PathBuf>;
@@ -127,9 +128,16 @@ pub enum AppRequest {
         job: Option<u64>,
         spec: TableSpec,
     },
+    /// Batched rows and progress for a running results job.
+    PatchTable {
+        plugin: String,
+        job: u64,
+        patch: TablePatch,
+    },
     /// A change to one row of the plugin's results.
     UpdateTableRow {
         plugin: String,
+        job: Option<u64>,
         update: RowUpdate,
     },
 }

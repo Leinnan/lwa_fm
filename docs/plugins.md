@@ -206,9 +206,11 @@ How errors come back:
 
 `dirfleet.fs.usage(path, { newest_skip = { "target" } })` returns `{ bytes, freed, files, newest, errors, parts }`. It counts allocated disk space with hardlinks counted once, doesn't follow symlinks and stays on one filesystem, so its result matches `du`. Adding up `stat` sizes reads about twice the truth on a Cargo `target` folder, where outputs are hardlinked. `freed` is what deleting the folder would free: `bytes`, less files that also have links outside it, which is about 40% of a Cargo `incremental` folder. `newest` is the newest file's time, leaving out folders with the names in `newest_skip`. On Windows `bytes` adds up file sizes, so hardlinks count more than once.
 
-`subtotals = { "target" }` also fills `parts.target` from the same walk, for folders directly under the root. That's much faster than walking `target` again. On macOS file details are read in batches, which takes about 2.5 times less on large folders.
+`subtotals = { "target" }` also fills `parts.target` from the same walk, for folders directly under the root. Each subtotal counts its own hardlinks once, so subtotals can overlap when folders share links. The total counts a file once per row. On macOS file details are read in batches.
 
-`dirfleet.fs.usage_many{ paths, newest_skip, subtotals, on_result }` walks up to 8 folders at once on threads of its own. `on_result(path, usage, error)` runs on the plugin's thread as each folder finishes, in no set order. It returns `true`, or `nil, "cancelled"`.
+`dirfleet.fs.usage_many{ paths, newest_skip, subtotals, on_result }` walks folders on a shared pool of up to eight workers. `on_result(path, usage, error)` runs on the plugin's thread as each folder finishes, in no set order. It returns `true`, or `nil, "cancelled"`.
+
+`dirfleet.fs.scan_folder_usage{ mode, on_batch }` uses the job's current local folder and requires `fs.read`. Use `"subfolders"` for its immediate folders, `"rust"` for outermost Cargo projects, or `"folder"` to remeasure the current folder. The callback runs on the plugin thread and receives measured rows plus progress, unreadable and omitted counts. Discovery and measurement overlap. The final batch has `complete = true`. The call returns `true` on completion or `nil, message` on cancellation or failure.
 
 ### Tables
 
@@ -228,6 +230,8 @@ dirfleet.app.show_table({
   sort = { column = "size", descending = true },
 })
 ```
+
+A running results job can call `dirfleet.app.update_table_rows{ rows, subtitle, progress, complete }` after `show_table`. Each supplied row replaces a row with the same absolute path or adds a new one. Omitted subtitle and progress fields keep their values. Set `complete = true` to clear the progress text. A replacement scan ignores batches from the earlier job.
 
 The dialog does the rest:
 
@@ -256,7 +260,7 @@ The action's form is the confirmation, so it should say exactly what will go, wi
 
 From confirming until new sizes arrive, the row shows what is happening beside its name and its entries are disabled: **Waiting…** behind another job, then the entry's `busy` text, then **Measuring…**. If the action fails, the row says so with the reason in its tooltip and keeps its sizes.
 
-Set `refresh_action` on the table to an action of this plugin that measures one folder again. It is run with `ctx.dir` set to the row's folder when a menu entry's job has ended and the file operations plugins asked for have finished, since `dirfleet.ops` only asks for the deleting to start. It also adds **Measure again** to the menu. The action reports with `dirfleet.app.update_table_row{ path, cells, clear, remove }`.
+Set `refresh_action` on the table to an action of this plugin that measures one folder again. It is run with `ctx.dir` set to the row's folder when a menu entry's job has ended and the file operations plugins asked for have finished, since `dirfleet.ops` only asks for the deleting to start. It also adds **Measure again** to the menu. The action reports with `dirfleet.app.update_table_row{ path, cells, clear, remove, tooltip }`. An empty tooltip clears the previous one.
 
 Calling `show_table` or `update_table_row` from a plugin with no `results = true` action is an error.
 
@@ -281,7 +285,7 @@ The app adds `-hide_banner -nostdin -loglevel error -progress pipe:1`. With `dur
 | Git (`plugins/io.github.leinnan.git`) | Inside a repository: branch, ahead/behind and changes in the bar, Fetch, Pull and Push jobs, Commit… with a message form, and the selected file's status and last commit in the inspector. |
 | Video Converter (`plugins/io.github.leinnan.video-convert`) | **Convert to MP4** on `.mov` and `.avi` writes `name.mp4` next to each file, adding " (2)" when it exists. **Convert video…** asks for format (MP4, MKV, WebM, GIF, MP3), quality, height, whole video or a fragment, audio, and what to do when the file exists. The inspector shows a video's length, resolution, codecs and bit rate. |
 | HEIC Converter (`plugins/io.github.leinnan.heic-convert`) | **Convert to JPEG** on `.heic` and `.heif` writes `name.jpg` next to each file, adding " (2)" when it exists. **Convert photo…** asks for format (JPEG, PNG, TIFF), JPEG quality, longest side (photos are never enlarged), and what to do when the file exists. macOS uses `sips`, which keeps the capture date, location and other metadata. Windows and Linux use FFmpeg 8.1 or newer: JPEG and TIFF lose that metadata, PNG keeps it. |
-| Folder Usage (`plugins/io.github.leinnan.folder-usage`) | **Folder Usage…** scans the current folder in a job and shows a table of its subfolders, or of the Rust projects anywhere below it. Options and results share one dialog, which fills in as each folder finishes, can hide folders below a size, offers **Clear incremental…**, **Clear target…** and **Remove folder…** from a right-click on a row, each with a confirmation listing what goes (Remove folder moves to the Trash unless told otherwise, and refuses the disk root and folders holding your home), can stop or restart with other options, and can be hidden while it runs: the status bar brings it back. Size is real disk use and **target** is the part of it that is Cargo's output. **Last change** is the newest file outside `target`, `.git` and `node_modules`; a fresh clone or checkout resets it. |
+| Folder Usage (`plugins/io.github.leinnan.folder-usage`) | **Folder Usage…** scans the current folder in a job and shows a table of its subfolders, or of the Rust projects anywhere below it. Options and results share one dialog, which fills in as each folder finishes, can hide folders below a size, offers **Clear incremental…**, **Clear target…** and **Remove folder…** from a right-click on a row, each with a confirmation listing what goes (Remove folder moves to the Trash unless told otherwise, and refuses the disk root and folders holding your home), can stop or restart with other options, and can be hidden while it runs: the status bar brings it back. Size is allocated disk use on Unix and logical file size on Windows. The **target** column measures a marked Cargo output folder directly below the row's folder. **Last change** is the newest file outside `target`, `.git` and `node_modules`; a fresh clone or checkout resets it. |
 | Rust Clean (`plugins/io.github.leinnan.rust-clean`) | Inside a Rust project: **Rust: Clear target…** runs `cargo clean`, and **Rust: Clear incremental…** deletes only the `incremental` caches, which Cargo has no flag for. Both show exact paths and sizes first and delete permanently. Paths come from `cargo metadata`, so workspace members clear the workspace's folder. A target folder outside the project is refused, since other projects may share it. When Cargo can't read a project, `<project>/target` is used, but only if it has `CACHEDIR.TAG` or `.rustc_info.json`. Clearing incremental caches during a build can make that build fail; run it again. |
 
 ## Tests

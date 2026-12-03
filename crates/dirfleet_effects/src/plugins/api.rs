@@ -5,8 +5,9 @@
 //! permission raises an error naming it. Failures of the operation itself
 //! return `nil, message`, the Lua convention.
 
+use super::folder_usage;
 use super::permissions::Permission;
-use super::sandbox::Services;
+use super::sandbox::{ContextDirectory, Services};
 use super::{AppRequest, NotifyLevel, PluginMsg, send};
 use crate::child_process::{self, RunError};
 use crate::usage::Options as UsageOptions;
@@ -22,9 +23,6 @@ use std::time::{Duration, Instant};
 const READ_LIMIT: usize = 1024 * 1024;
 /// Most entries `fs.read_dir` and `fs.glob` return.
 const LIST_LIMIT: usize = 10_000;
-/// Folders `fs.usage_many` walks at once. More didn't help on an SSD: 44 s
-/// with 4, 38 s with 8 and 37 s with 12, on 136 projects.
-const USAGE_THREADS: usize = 8;
 /// Bytes of a process's stdout and stderr kept.
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
@@ -303,11 +301,7 @@ fn usage_many(lua: &Lua, options: &Table) -> mlua::Result<MultiValue> {
         .map(|path| absolute(path))
         .collect::<mlua::Result<Vec<_>>>()?;
     let cancel = std::sync::Arc::clone(&services(lua)?.cancel);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(USAGE_THREADS)
-        .thread_name(|index| format!("plugin usage {index}"))
-        .build()
-        .map_err(mlua::Error::external)?;
+    let pool = folder_usage::pool().map_err(mlua::Error::external)?;
     // Set by Cancel or a failing callback; the walks only look at this.
     let stop = AtomicBool::new(false);
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -334,9 +328,8 @@ fn usage_many(lua: &Lua, options: &Table) -> mlua::Result<MultiValue> {
             };
             let path = paths[index].as_str();
             let called = match result {
-                Ok(Some(usage)) => {
-                    on_result.call::<()>((path, usage_table(lua, &usage)?, Value::Nil))
-                }
+                Ok(Some(usage)) => usage_table(lua, &usage)
+                    .and_then(|usage| on_result.call::<()>((path, usage, Value::Nil))),
                 Ok(None) => Ok(()),
                 Err(error) => on_result.call::<()>((path, Value::Nil, error.to_string())),
             };
@@ -351,6 +344,81 @@ fn usage_many(lua: &Lua, options: &Table) -> mlua::Result<MultiValue> {
         return failure(lua, "cancelled");
     }
     Ok(MultiValue::from_vec(vec![Value::Boolean(true)]))
+}
+
+fn scan_folder_usage(lua: &Lua, options: &Table) -> mlua::Result<MultiValue> {
+    let mode = match options.get::<String>("mode")?.as_str() {
+        "subfolders" => folder_usage::Mode::Subfolders,
+        "rust" => folder_usage::Mode::Rust,
+        "folder" => folder_usage::Mode::Folder,
+        _ => return Err(mlua::Error::runtime("unknown folder usage mode")),
+    };
+    let on_batch: Function = options.get("on_batch")?;
+    let cancel = {
+        let services = services(lua)?;
+        if services.job.is_none() {
+            return Err(mlua::Error::runtime("scan_folder_usage requires a job"));
+        }
+        std::sync::Arc::clone(&services.cancel)
+    };
+    let root = lua
+        .app_data_ref::<ContextDirectory>()
+        .and_then(|directory| directory.0.clone())
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| mlua::Error::runtime("scan_folder_usage requires a local folder"))?;
+    let result: Result<_, ScanError> = paused(lua, || {
+        folder_usage::scan(&root, mode, &cancel, |batch| {
+            let update = lua.create_table()?;
+            update.set("discovered", batch.discovered)?;
+            update.set("measured", batch.measured)?;
+            update.set("unreadable", batch.unreadable)?;
+            update.set("omitted", batch.omitted)?;
+            update.set("discovering", batch.discovering)?;
+            update.set("complete", batch.complete)?;
+            let rows = lua.create_table_with_capacity(batch.rows.len(), 0)?;
+            for (index, row) in batch.rows.iter().enumerate() {
+                let item = lua.create_table()?;
+                item.set("path", row.path.to_str())?;
+                item.set("name", row.name.as_str())?;
+                item.set("cargo", row.cargo)?;
+                item.set("cargo_target", row.cargo_target)?;
+                match &row.usage {
+                    Ok(usage) => item.set("usage", usage_table(lua, usage)?)?,
+                    Err(error) => {
+                        item.set("error", error.to_string())?;
+                        item.set("missing", error.kind() == std::io::ErrorKind::NotFound)?;
+                    }
+                }
+                rows.raw_set(index + 1, item)?;
+            }
+            update.set("rows", rows)?;
+            on_batch.call::<()>(update)?;
+            Ok(())
+        })
+    })?;
+    match result {
+        Ok(true) => Ok(MultiValue::from_vec(vec![Value::Boolean(true)])),
+        Ok(false) => failure(lua, "cancelled"),
+        Err(ScanError::Io(error)) => failure(lua, error),
+        Err(ScanError::Lua(error)) => Err(error),
+    }
+}
+
+enum ScanError {
+    Io(std::io::Error),
+    Lua(mlua::Error),
+}
+
+impl From<std::io::Error> for ScanError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<mlua::Error> for ScanError {
+    fn from(error: mlua::Error) -> Self {
+        Self::Lua(error)
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -490,6 +558,13 @@ fn fs_table(lua: &Lua) -> mlua::Result<Table> {
         lua.create_function(move |lua, options: Table| {
             read(lua)?;
             usage_many(lua, &options)
+        })?,
+    )?;
+    table.set(
+        "scan_folder_usage",
+        lua.create_function(move |lua, options: Table| {
+            read(lua)?;
+            scan_folder_usage(lua, &options)
         })?,
     )?;
     let write = |lua: &Lua| require(lua, &Permission::FsWrite);
@@ -1180,6 +1255,11 @@ fn app_table(lua: &Lua) -> mlua::Result<Table> {
             Ok(())
         })?,
     )?;
+    install_results_api(lua, &table)?;
+    Ok(table)
+}
+
+fn install_results_api(lua: &Lua, table: &Table) -> mlua::Result<()> {
     table.set(
         "show_table",
         lua.create_function(|lua, spec: Value| {
@@ -1196,18 +1276,44 @@ fn app_table(lua: &Lua) -> mlua::Result<Table> {
         })?,
     )?;
     table.set(
-        "update_table_row",
-        lua.create_function(|lua, update: Value| {
-            let update: super::RowUpdate = lua.from_value(update)?;
+        "update_table_rows",
+        lua.create_function(|lua, patch: Value| {
+            let patch: dirfleet_core::plugins::TablePatch = lua.from_value(patch)?;
+            if patch
+                .rows
+                .iter()
+                .any(|row| row.payload.as_ref().is_none_or(|path| !path.is_absolute()))
+            {
+                return Err(mlua::Error::runtime("table batch rows need absolute paths"));
+            }
             needs_results_action(lua)?;
-            send(PluginMsg::App(AppRequest::UpdateTableRow {
-                plugin: services(lua)?.code.id().to_owned(),
-                update,
+            let services = services(lua)?;
+            let job = services
+                .job
+                .as_ref()
+                .ok_or_else(|| mlua::Error::runtime("update_table_rows requires a results job"))?;
+            send(PluginMsg::App(AppRequest::PatchTable {
+                plugin: services.code.id().to_owned(),
+                job: job.id,
+                patch,
             }));
             Ok(())
         })?,
     )?;
-    Ok(table)
+    table.set(
+        "update_table_row",
+        lua.create_function(|lua, update: Value| {
+            let update: super::RowUpdate = lua.from_value(update)?;
+            needs_results_action(lua)?;
+            let services = services(lua)?;
+            send(PluginMsg::App(AppRequest::UpdateTableRow {
+                plugin: services.code.id().to_owned(),
+                job: services.job.as_ref().map(|job| job.id),
+                update,
+            }));
+            Ok(())
+        })?,
+    )
 }
 
 fn clipboard_table(lua: &Lua) -> mlua::Result<Table> {

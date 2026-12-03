@@ -68,8 +68,8 @@ const BUNDLED: &[(&str, &[(&str, &str)])] = &[
                 include_str!("../../../../plugins/io.github.leinnan.folder-usage/main.lua"),
             ),
             (
-                "lib/scan.lua",
-                include_str!("../../../../plugins/io.github.leinnan.folder-usage/lib/scan.lua"),
+                "lib/rows.lua",
+                include_str!("../../../../plugins/io.github.leinnan.folder-usage/lib/rows.lua"),
             ),
         ],
     ),

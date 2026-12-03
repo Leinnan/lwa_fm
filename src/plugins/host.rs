@@ -118,6 +118,7 @@ pub struct OpenForm {
 #[derive(Clone)]
 struct RowOrigin {
     panel: String,
+    run: Option<u64>,
     path: PathBuf,
     /// What the row says while the action runs.
     busy: String,
@@ -871,6 +872,7 @@ impl PluginHost {
             Some(PanelClick::Row(RowClick::Refresh(path))) => {
                 let row = RowOrigin {
                     panel: self.panels[index].key(),
+                    run: self.panels[index].job,
                     path,
                     busy: String::new(),
                 };
@@ -884,6 +886,7 @@ impl PluginHost {
             })) => {
                 self.pending_row = Some(RowOrigin {
                     panel: self.panels[index].key(),
+                    run: self.panels[index].job,
                     path: path.clone(),
                     busy: item.busy.clone().unwrap_or_else(|| "Working…".to_owned()),
                 });
@@ -905,7 +908,7 @@ impl PluginHost {
         if let Some(table) = self
             .panels
             .iter_mut()
-            .find(|panel| panel.key() == row.panel)
+            .find(|panel| panel.key() == row.panel && panel.job == row.run)
             .and_then(|panel| panel.table.as_mut())
         {
             table.set_status(row.path.as_path(), status);
@@ -914,7 +917,11 @@ impl PluginHost {
 
     /// Runs the table's `refresh_action` for one row, without announcing it.
     fn measure_row_again(&mut self, row: &RowOrigin) {
-        let Some(panel) = self.panels.iter().find(|panel| panel.key() == row.panel) else {
+        let Some(panel) = self
+            .panels
+            .iter()
+            .find(|panel| panel.key() == row.panel && panel.job == row.run)
+        else {
             return;
         };
         let Some(table) = panel
@@ -1001,12 +1008,46 @@ impl PluginHost {
         }
     }
 
+    pub fn apply_patch(
+        &mut self,
+        plugin: &str,
+        job: u64,
+        patch: dirfleet_core::plugins::TablePatch,
+    ) {
+        if !self.jobs.iter().any(|running| running.id == job) {
+            return;
+        }
+        if let Some(table) = self
+            .panels
+            .iter_mut()
+            .find(|panel| panel.plugin == plugin && panel.job == Some(job))
+            .and_then(|panel| panel.table.as_mut())
+        {
+            table.table_mut().apply_patch(patch);
+        }
+    }
+
     /// Changes one row of the plugin's results.
-    pub fn apply_row(&mut self, plugin: &str, update: super::table::RowUpdate) {
+    pub fn apply_row(&mut self, plugin: &str, job: Option<u64>, update: super::table::RowUpdate) {
+        let origin = if let Some(job) = job {
+            if !self.jobs.iter().any(|running| running.id == job) {
+                return;
+            }
+            self.measure_jobs
+                .iter()
+                .chain(&self.row_jobs)
+                .find(|(id, _)| *id == job)
+                .map(|(_, origin)| origin)
+        } else {
+            None
+        };
         if let Some(table) = self
             .panels
             .iter_mut()
             .filter(|panel| panel.plugin == plugin)
+            .filter(|panel| {
+                origin.is_none_or(|row| panel.key() == row.panel && panel.job == row.run)
+            })
             .filter_map(|panel| panel.table.as_mut())
             .find(|table| table.has_row(update.payload.as_path()))
         {

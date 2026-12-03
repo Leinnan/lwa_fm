@@ -7,6 +7,7 @@ use super::permissions::PermissionSet;
 use super::{CallContext, PluginCode};
 use mlua::{HookTriggers, Lua, LuaOptions, LuaSerdeExt as _, StdLib, Table, Value, VmState};
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -106,6 +107,9 @@ pub struct Services {
     pub budget: Rc<Budget>,
     pub job: Option<JobLink>,
 }
+
+/// The native path for the current call. Lua's display strings can be lossy.
+pub(super) struct ContextDirectory(pub Option<PathBuf>);
 
 /// A loaded plugin: its Lua state and the table `main.lua` returned.
 pub struct Vm {
@@ -365,6 +369,7 @@ impl Vm {
     /// When Lua can't build it.
     pub fn context(&self, context: &CallContext) -> mlua::Result<Table> {
         let lua = &self.lua;
+        lua.set_app_data(ContextDirectory(context.dir.clone()));
         let table = lua.create_table()?;
         if let Some(dir) = &context.dir {
             table.set("dir", dir.to_string_lossy().as_ref())?;

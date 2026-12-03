@@ -1100,6 +1100,35 @@ fn rust_clean_forms_show_size_or_reason() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// Observes both messages while their real hosts still deserialize and validate them.
+fn observe_folder_usage(vm: &Vm) {
+    vm.lua
+        .load(
+            r"
+          local show, patch = dirfleet.app.show_table, dirfleet.app.update_table_rows
+          dirfleet.app.show_table = function(spec)
+            shown = spec
+            shown.rows = {}
+            table_messages, row_records = 1, 0
+            show(spec)
+          end
+          dirfleet.app.update_table_rows = function(batch)
+            table_messages = table_messages + 1
+            row_records = row_records + #batch.rows
+            if #shown.rows == 0 and #batch.rows > 0 and first_measured then first_measured() end
+            for _, row in ipairs(batch.rows) do
+              table.insert(shown.rows, row)
+            end
+            shown.subtitle = batch.subtitle or shown.subtitle
+            if batch.complete then shown.progress = nil else shown.progress = batch.progress end
+            patch(batch)
+          end
+        ",
+        )
+        .exec()
+        .expect("observe the results");
+}
+
 #[cfg(unix)]
 #[test]
 fn folder_usage_table_rows() {
@@ -1121,15 +1150,8 @@ fn folder_usage_table_rows() {
     std::fs::write(dir.join("node_modules/dep/Cargo.toml"), "").expect("writes");
 
     let code = bundled(FOLDER_USAGE);
-    let vm = vm(&code, None);
-    // Sees what the plugin passes; the real function still checks it.
-    vm.lua
-        .load(
-            "local real = dirfleet.app.show_table
-             dirfleet.app.show_table = function(spec) shown = spec; real(spec) end",
-        )
-        .exec()
-        .expect("wraps");
+    let vm = vm(&code, Some(JobLink::new(1)));
+    observe_folder_usage(&vm);
     let run = |show: &str| -> Table {
         let function = vm.handler(&["actions", "scan", "run"]).expect("run");
         let context = CallContext {
@@ -1164,7 +1186,7 @@ fn folder_usage_table_rows() {
 
     let table = run("subfolders");
     let rows: Vec<Table> = table.get("rows").expect("rows");
-    let names: Vec<String> = rows
+    let mut names: Vec<String> = rows
         .iter()
         .map(|row| {
             row.get::<Table>("cells")
@@ -1172,9 +1194,23 @@ fn folder_usage_table_rows() {
                 .expect("name")
         })
         .collect();
+    names.sort();
     assert_eq!(names, ["GAMES", "node_modules", "notes"]);
-    let notes: Table = rows[2].get("cells").expect("cells");
+    let notes = rows
+        .iter()
+        .filter_map(|row| row.get::<Table>("cells").ok())
+        .find(|cells| {
+            cells
+                .get::<String>("name")
+                .as_deref()
+                .is_ok_and(|name| name == "notes")
+        })
+        .expect("notes row");
     assert_eq!(notes.get::<Value>("target").expect("target"), Value::Nil);
+    assert!(matches!(
+        table.get::<Value>("progress").expect("progress"),
+        Value::Nil
+    ));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1248,45 +1284,48 @@ fn real_usage_matches_du() {
 fn real_folder_usage_rows() {
     let dir = PathBuf::from(std::env::var("DIRFLEET_SCAN_DIR").expect("DIRFLEET_SCAN_DIR"));
     let code = bundled(FOLDER_USAGE);
-    let vm = vm(&code, None);
+    let vm = vm(&code, Some(JobLink::new(1)));
+    observe_folder_usage(&vm);
     let started = std::time::Instant::now();
     let stamp = vm
         .lua
         .create_function(move |_, ()| {
-            println!("FIRST ROWS {:.2?}", started.elapsed());
+            println!("FIRST MEASURED {:.3?}", started.elapsed());
             Ok(())
         })
         .expect("function");
-    vm.lua.globals().set("first_rows", stamp).expect("sets");
-    vm.lua
-        .load(
-            "local real = dirfleet.app.show_table
-             dirfleet.app.show_table = function(spec)
-                 if not shown then first_rows() end
-                 shown = spec
-                 real(spec)
-             end",
-        )
-        .exec()
-        .expect("wraps");
+    vm.lua.globals().set("first_measured", stamp).expect("sets");
     let function = vm.handler(&["actions", "scan", "run"]).expect("run");
     let context = CallContext {
         dir: Some(dir),
         ..Default::default()
     };
     let values = vm.lua.create_table().expect("table");
-    values.set("show", "rust").expect("sets");
-    let _: Value = vm
+    let mode = std::env::var("DIRFLEET_SCAN_MODE").unwrap_or_else(|_| "rust".into());
+    values.set("show", mode).expect("sets");
+    let result: Value = vm
         .call(
             &function,
             (vm.context(&context).expect("ctx"), values),
             None,
         )
         .expect("runs");
+    assert!(matches!(result, Value::Nil), "{result:?}");
     let shown: Table = vm.lua.globals().get("shown").expect("shown");
-    println!("FINISHED {:.2?}", started.elapsed());
+    println!("FINISHED {:.3?}", started.elapsed());
+    let messages: u64 = vm
+        .lua
+        .globals()
+        .get("table_messages")
+        .expect("table messages");
+    let row_records: u64 = vm.lua.globals().get("row_records").expect("row records");
+    println!("PUBLISHED {messages} messages, {row_records} row records");
     println!("{}", shown.get::<String>("subtitle").expect("subtitle"));
     let rows: Vec<Table> = shown.get("rows").expect("rows");
+    println!("MEASURED {} rows", rows.len());
+    if std::env::var_os("DIRFLEET_SCAN_SUMMARY_ONLY").is_some() {
+        return;
+    }
     let mut lines: Vec<(i64, String)> = rows
         .iter()
         .map(|row| {
@@ -1311,14 +1350,17 @@ fn real_folder_usage_rows() {
 fn real_scan_cancels_quickly() {
     let dir = PathBuf::from(std::env::var("DIRFLEET_SCAN_DIR").expect("DIRFLEET_SCAN_DIR"));
     let code = bundled(FOLDER_USAGE);
-    let vm = vm(&code, None);
+    let vm = vm(&code, Some(JobLink::new(1)));
     let cancel = Arc::clone(&vm.cancel);
-    let asked = Arc::new(std::sync::Mutex::new(None));
-    let asked_at = Arc::clone(&asked);
+    let delay = std::env::var("DIRFLEET_SCAN_CANCEL_MS")
+        .ok()
+        .and_then(|delay| delay.parse().ok())
+        .unwrap_or(6_000);
     let canceller = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(6));
-        *asked_at.lock().expect("lock") = Some(std::time::Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        let requested = std::time::Instant::now();
         cancel.store(true, std::sync::atomic::Ordering::Release);
+        requested
     });
     let function = vm.handler(&["actions", "scan", "run"]).expect("run");
     let context = CallContext {
@@ -1332,9 +1374,19 @@ fn real_scan_cancels_quickly() {
         (vm.context(&context).expect("ctx"), values),
         None,
     );
-    canceller.join().expect("joins");
-    let waited = asked.lock().expect("lock").expect("asked").elapsed();
-    println!("CANCEL took {waited:.2?}: {result:?}");
+    let finished = std::time::Instant::now();
+    let requested = canceller.join().expect("joins");
+    assert!(
+        finished >= requested,
+        "the scan finished before cancellation"
+    );
+    match result {
+        Ok(Value::Table(outcome)) => assert!(outcome.get::<bool>("skipped").expect("skipped")),
+        Err(error) => assert!(error.contains("cancelled"), "{error}"),
+        result => panic!("expected cancellation, got {result:?}"),
+    }
+    let waited = finished - requested;
+    println!("CANCEL took {waited:.3?}");
     assert!(waited < std::time::Duration::from_secs(2), "{waited:?}");
 }
 

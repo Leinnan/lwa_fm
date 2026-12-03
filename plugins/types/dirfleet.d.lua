@@ -124,6 +124,28 @@
 ---@field paths string[]
 ---@field on_result fun(path: string, usage: FolderUsage?, error: string?) Called as each folder finishes, in no set order.
 
+---@class FolderUsageRow
+---@field path string
+---@field name string
+---@field cargo boolean
+---@field cargo_target boolean
+---@field usage FolderUsage?
+---@field error string?
+---@field missing boolean?
+
+---@class FolderUsageBatch
+---@field rows FolderUsageRow[]
+---@field discovered integer
+---@field measured integer
+---@field unreadable integer
+---@field omitted integer
+---@field discovering boolean
+---@field complete boolean
+
+---@class ScanFolderUsageOptions
+---@field mode "subfolders"|"rust"|"folder"
+---@field on_batch fun(batch: FolderUsageBatch)
+
 ---@class TableColumn
 ---@field id string
 ---@field label string
@@ -132,6 +154,7 @@
 ---@class TableRow
 ---@field path string? Double-clicking the row opens this folder in a new tab.
 ---@field cells table<string, string|number> By column id. A missing cell is blank and sorts last.
+---@field tooltip string? Details shown on hover.
 ---@field menu TableRowAction[]? More entries for the row's context menu.
 
 ---@class TableRowAction
@@ -146,6 +169,13 @@
 ---@field cells table<string, string|number>? Cells to set; others keep their values.
 ---@field clear string[]? Cells to blank.
 ---@field remove boolean? The folder is gone: drop the row.
+---@field tooltip string? Replaces the tooltip. An empty string clears it.
+
+---@class TablePatch
+---@field rows TableRow[]? Complete rows to add or replace by absolute path.
+---@field subtitle string? Replaces the subtitle when supplied.
+---@field progress string? Replaces the progress text when supplied.
+---@field complete boolean? Clears progress.
 
 ---@class TableOptions
 ---@field title string
@@ -230,6 +260,10 @@ function dirfleet.fs.usage(path, options) end
 ---@param options UsageManyOptions
 ---@return true?, string?
 function dirfleet.fs.usage_many(options) end
+--- Discovers and measures folders in the current job's local folder.
+---@param options ScanFolderUsageOptions
+---@return true?, string?
+function dirfleet.fs.scan_folder_usage(options) end
 ---@return true?, string?
 function dirfleet.fs.write_text(path, text) end
 ---@return true?, string?
@@ -290,6 +324,9 @@ function dirfleet.app.open_terminal(dir) end
 --- `results = true` in plugin.toml. Sorted by clicking the headers.
 ---@param options TableOptions
 function dirfleet.app.show_table(options) end
+--- Updates a table owned by the current results job.
+---@param patch TablePatch
+function dirfleet.app.update_table_rows(patch) end
 --- Changes one row of this plugin's results.
 ---@param update TableRowUpdate
 function dirfleet.app.update_table_row(update) end

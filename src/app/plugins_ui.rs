@@ -89,8 +89,15 @@ impl App {
             AppRequest::ShowTable { plugin, job, spec } => {
                 self.plugins.apply_table(&plugin, job, spec);
             }
-            AppRequest::UpdateTableRow { plugin, update } => {
-                self.plugins.apply_row(&plugin, update);
+            AppRequest::PatchTable { plugin, job, patch } => {
+                self.plugins.apply_patch(&plugin, job, patch);
+            }
+            AppRequest::UpdateTableRow {
+                plugin,
+                job,
+                update,
+            } => {
+                self.plugins.apply_row(&plugin, job, update);
             }
             AppRequest::Notify { level, text } => match level {
                 NotifyLevel::Info => {
