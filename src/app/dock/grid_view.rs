@@ -1,16 +1,14 @@
 //! Icon (grid) view of a tab: tile layout, previews, mouse and keyboard handling.
 use super::{
     GRID_TILE_PADDING, GRID_VIEW_PADDING, GridGeometry, MyTabViewer, RowResult, ScrollRequest,
-    TabData, describe_entry, draw_cursor_ring, text_fit, tile_preview_intent,
+    TabData, describe_entry, draw_cursor_ring, text_fit,
 };
 use crate::app::assets::IconSize;
-use crate::app::assets::Preview;
-use crate::app::assets::PreviewIntent;
+use crate::app::assets::IconSizeExt as _;
 use crate::app::assets::entry_has_animated_preview;
 use crate::data::files::EntryRef;
 use egui::Color32;
 use egui::FontId;
-use egui::Id;
 use egui::Sense;
 use egui::Ui;
 use egui::Vec2;
@@ -111,7 +109,7 @@ fn heading_tile(
                 group: u32::try_from(group).unwrap_or(u32::MAX),
             },
         ))
-        .schedule();
+        .schedule(ui.ctx());
     }
 }
 
@@ -139,8 +137,8 @@ impl MyTabViewer<'_> {
             .core_cells
             .get(&tab.id)
             .filter(|cells| {
-                std::sync::Arc::ptr_eq(&cells.listing, &tab.listing)
-                    && cells.order_len == tab.visible_entries.len()
+                std::sync::Arc::ptr_eq(&cells.listing, &tab.rows.listing)
+                    && cells.order_len == tab.rows.order.len()
             })
             .map(|cells| {
                 cells
@@ -154,7 +152,7 @@ impl MyTabViewer<'_> {
             let starts: Vec<usize> = groups.iter().map(|(row, _)| *row).collect();
             std::sync::Arc::new(crate::app::dock::GridLayout::new(
                 &starts,
-                tab.visible_entries.len(),
+                tab.rows.order.len(),
                 columns,
             ))
         });
@@ -165,7 +163,7 @@ impl MyTabViewer<'_> {
             return;
         };
         self.show_full_paths = tab.is_searching() || tab.deep_or_multiple_paths();
-        let entries_len = tab.visible_entries.len();
+        let entries_len = tab.rows.order.len();
         let row_count = layout.as_ref().map_or_else(
             || entries_len.div_ceil(columns),
             |layout| layout.lines.len(),
@@ -189,17 +187,17 @@ impl MyTabViewer<'_> {
             .map(|root| root.to_string_lossy().into_owned());
 
         let mut row_results: Vec<RowResult> = Vec::with_capacity(entries_len.min(64));
-        let inspector_owns_preview = ui
-            .ctx()
-            .data(|data| data.get_temp::<bool>(Id::unique("inspector_owns_preview")))
-            .unwrap_or(false);
-        let mut selected_inline_budget: u32 =
-            u32::from(self.assets.selected_previews_enabled() && !inspector_owns_preview);
 
         let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
         let mut cursor_row = None;
         match header.scroll {
             Some(ScrollRequest::Offset(offset)) => area = area.vertical_scroll_offset(offset),
+            Some(ScrollRequest::Top(row)) => {
+                let line = layout
+                    .as_ref()
+                    .map_or(row / columns, |layout| layout.line_of(row));
+                area = area.vertical_scroll_offset(line as f32 * row_pitch);
+            }
             Some(ScrollRequest::Cursor(cursor)) => {
                 cursor_row = Some(
                     layout
@@ -259,7 +257,6 @@ impl MyTabViewer<'_> {
                                         &metrics,
                                         state,
                                         scope_root.as_deref(),
-                                        &mut selected_inline_budget,
                                     )
                                 };
                                 let response = if is_cut {
@@ -298,6 +295,7 @@ impl MyTabViewer<'_> {
             .saturating_sub(1)
             .max(1);
 
+        note_hovered_tile(tab, &row_results);
         self.process_row_interactions(ui, tab, &header, &row_results);
         self.quick_look_ui(ui.ctx(), tab);
     }
@@ -309,7 +307,7 @@ impl MyTabViewer<'_> {
         columns: usize,
         preview_size: Vec2,
     ) {
-        let row_count = tab.visible_entries.len().div_ceil(columns);
+        let row_count = tab.rows.order.len().div_ceil(columns);
         let pixels_per_point = ctx.pixels_per_point();
         let overscan_rows = visible_rows.len().max(1);
         let prefetch_start = visible_rows.start.saturating_sub(overscan_rows);
@@ -341,7 +339,6 @@ impl MyTabViewer<'_> {
         metrics: &GridMetrics,
         state: TileState,
         scope_root: Option<&str>,
-        selected_inline_budget: &mut u32,
     ) -> egui::Response {
         let (rect, response) = ui.allocate_exact_size(metrics.tile, Sense::click_and_drag());
         let visuals = ui.visuals();
@@ -371,18 +368,7 @@ impl MyTabViewer<'_> {
             egui::pos2(inner.center().x, inner.top() + metrics.preview.y / 2.0),
             metrics.preview,
         );
-        let preview_intent = tile_preview_intent(
-            entry_has_animated_preview(entry),
-            response.hovered()
-                && !(state.selected
-                    && ui
-                        .ctx()
-                        .data(|data| data.get_temp::<bool>(Id::unique("inspector_owns_preview")))
-                        .unwrap_or(false)),
-            state.selected,
-            selected_inline_budget,
-        );
-        self.draw_grid_preview(ui, entry, preview_intent, preview_box, border);
+        self.draw_grid_preview(ui, entry, preview_box, border);
 
         let text_top = preview_box.bottom() + PREVIEW_NAME_GAP;
         let name = text_fit::fit_two_lines(
@@ -451,27 +437,23 @@ impl MyTabViewer<'_> {
     }
 
     /// Draws the preview scaled into `area` and resting on its bottom edge,
-    /// so previews of different shapes line up above the names.
+    /// so previews of different shapes line up above the names. A video or
+    /// GIF plays there while the core has it play (the pointer rests on it,
+    /// or it is the one selected tile).
     fn draw_grid_preview(
         &mut self,
         ui: &Ui,
         entry: &EntryRef<'_>,
-        intent: Option<PreviewIntent>,
         area: egui::Rect,
         border: Color32,
     ) {
-        let animated = intent.and_then(|intent| {
-            match self
-                .assets
-                .request_preview_at_size(ui.ctx(), entry, intent, area.size())
-            {
-                Preview::Ready(texture) => Some((texture, true)),
-                Preview::Pending
-                | Preview::Unavailable { .. }
-                | Preview::Fallback
-                | Preview::Paused => None,
-            }
-        });
+        let animated = entry_has_animated_preview(entry)
+            .then(|| {
+                self.assets
+                    .request_animation_for_size(ui.ctx(), entry, area.size())
+            })
+            .flatten()
+            .map(|texture| (texture, true));
         let texture = animated.or_else(|| {
             self.assets.request_entry_texture_for_size(
                 entry,
@@ -515,4 +497,31 @@ impl MyTabViewer<'_> {
             egui::Image::new(&texture).paint_at(ui, rect);
         }
     }
+}
+
+/// Tells the core which grid tile the pointer is on, while that tile is a
+/// video or GIF: the core plays it once the pointer rests there.
+fn note_hovered_tile(tab: &mut TabData, row_results: &[RowResult]) {
+    let hovered = row_results
+        .iter()
+        .find(|result| result.response.hovered())
+        .map(|result| result.row_index)
+        .filter(|&row| {
+            tab.entry_at(row)
+                .is_some_and(|entry| entry_has_animated_preview(&entry))
+        });
+    if hovered == tab.view.hovered_tile {
+        return;
+    }
+    let id = tab.id.number();
+    for (row, inside) in [(tab.view.hovered_tile, false), (hovered, true)] {
+        if let Some(row) = row.and_then(|row| u32::try_from(row).ok()) {
+            tab.core_events.push(dirfleet_core::app::Event::HoverRow {
+                tab: id,
+                row,
+                inside,
+            });
+        }
+    }
+    tab.view.hovered_tile = hovered;
 }

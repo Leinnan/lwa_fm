@@ -4,7 +4,6 @@ use super::commands::{ActionToPerform, in_window};
 use super::dock::WindowId;
 use super::keymap::Command;
 use crate::shell::context_menu::{self, Outcome};
-use crate::toast;
 use std::path::PathBuf;
 
 /// A native menu waiting for a frame without the app's own menu.
@@ -44,10 +43,13 @@ impl App {
         match context_menu::show(crate::shell::active_window(), &pending.paths) {
             Ok(Outcome::Done) => {}
             Ok(Outcome::Rename) => in_window(pending.window, || {
-                ActionToPerform::RunCommand(Command::Rename).schedule();
+                ActionToPerform::RunCommand(Command::Rename).schedule(ui.ctx());
             }),
             Err(error) => {
-                toast!(Error, "Could not show the Windows context menu: {error}");
+                self.toast(
+                    dirfleet_core::app::ToastKind::Error,
+                    format!("Could not show the Windows context menu: {error}"),
+                );
             }
         }
     }

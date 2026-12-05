@@ -2,17 +2,42 @@ use std::{borrow::Cow, path::PathBuf, str::FromStr};
 
 use egui::Ui;
 
-use crate::{
-    app::commands::ActionToPerform,
-    helper::{DataHolder, KeyWithCommandPressed},
-};
+use crate::{app::commands::ActionToPerform, helper::KeyWithCommandPressed};
 
-#[derive(serde::Deserialize, serde::Serialize, Default, Debug, Clone)]
+#[derive(serde::Deserialize, serde::Serialize, Default, Debug, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct Locations {
     pub locations: Vec<Location>,
 }
+
+/// Where this frame's copy of the core's favorites is kept for drawing.
+fn favorites_id() -> egui::Id {
+    egui::Id::unique("core_favorites")
+}
+
 impl Locations {
+    /// The favorites the core keeps, as of this frame.
+    pub fn favorites(ctx: &egui::Context) -> Self {
+        ctx.data(|data| data.get_temp(favorites_id()))
+            .unwrap_or_default()
+    }
+
+    /// Hands drawing code the core's `favorites` for [`Self::favorites`].
+    pub fn mirror(ctx: &egui::Context, favorites: &[dirfleet_core::app::Bookmark]) {
+        let current = Self {
+            locations: favorites
+                .iter()
+                .map(|favorite| Location {
+                    name: Cow::Owned(favorite.name.clone()),
+                    path: Cow::Owned(favorite.path.clone()),
+                })
+                .collect(),
+        };
+        if Self::favorites(ctx) != current {
+            ctx.data_mut(|data| data.insert_temp(favorites_id(), current));
+        }
+    }
+
     /// Returns a vector of paths for each location.
     pub fn paths(&self) -> Vec<PathBuf> {
         self.locations
@@ -41,7 +66,7 @@ impl Locations {
             if (response.clicked() || new_tab)
                 && let Some(action) = ActionToPerform::path_from_str(&location.path, new_tab)
             {
-                action.schedule();
+                action.schedule(ui.ctx());
             }
             crate::app::file_ops::folder_drop_target(
                 ui,
@@ -52,7 +77,7 @@ impl Locations {
                 let favorites = if removable {
                     self.clone()
                 } else {
-                    ui.data_get_persisted::<Self>().unwrap_or_default()
+                    Self::favorites(ui.ctx())
                 };
                 crate::app::menus::folder_actions(
                     ui,
@@ -65,7 +90,7 @@ impl Locations {
     }
 }
 
-#[derive(serde::Deserialize, serde::Serialize, Default, Debug, Clone)]
+#[derive(serde::Deserialize, serde::Serialize, Default, Debug, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct Location {
     pub name: Cow<'static, str>,

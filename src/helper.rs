@@ -6,10 +6,9 @@ use std::process::{Child, Command, Stdio};
 use egui::util::id_type_map::{SerializableAny, TypeId};
 use egui::{Context, Id, InputState, Ui};
 
-use crate::app::Data;
-use crate::app::dock::CurrentPath;
-
-pub use dirfleet_effects::paths::{canonical_form, canonical_string, normalize_path};
+pub use dirfleet_effects::paths::canonical_form;
+#[cfg(test)]
+pub use dirfleet_effects::paths::normalize_path;
 
 #[allow(dead_code)]
 pub trait DataHolder {
@@ -20,41 +19,6 @@ pub trait DataHolder {
         &self,
         value: T,
     );
-    fn data_get_path<T: 'static + Clone + Default + Any + SerializableAny + Send + Sync>(
-        &self,
-        path: &CurrentPath,
-    ) -> Option<T>;
-    fn data_set_path<T: 'static + Clone + Default + Any + SerializableAny + Send + Sync>(
-        &self,
-        path: &CurrentPath,
-        value: T,
-    );
-
-    fn data_get_path_or_persisted<
-        T: 'static + Clone + Default + Any + SerializableAny + Send + Sync,
-    >(
-        &self,
-        path: &CurrentPath,
-    ) -> Data<T>;
-}
-
-fn path_hash<T: 'static>(path: &CurrentPath) -> Id {
-    Id::unique(path).with(TypeId::of::<T>())
-}
-
-/// A folder's value, or the one an earlier build saved for it, which is then
-/// stored again under this build's key.
-fn get_path_or_import<T: 'static + Clone + Default + Any + SerializableAny + Send + Sync>(
-    data: &mut egui::util::IdTypeMap,
-    path: &CurrentPath,
-) -> Option<T> {
-    let key = path_hash::<T>(path);
-    if let Some(value) = data.get_persisted::<T>(key) {
-        return Some(value);
-    }
-    let value = crate::legacy_import::folder_value::<T>(path)?;
-    data.insert_persisted(key, value.clone());
-    Some(value)
 }
 
 impl DataHolder for Context {
@@ -70,38 +34,6 @@ impl DataHolder for Context {
     ) {
         self.data_mut(|data| data.insert_persisted(Id::unique(TypeId::of::<T>()), value));
     }
-
-    fn data_get_path<T: 'static + Clone + Default + Any + SerializableAny + Send + Sync>(
-        &self,
-        path: &CurrentPath,
-    ) -> Option<T> {
-        self.data_mut(|data| get_path_or_import::<T>(data, path))
-    }
-
-    fn data_set_path<T: Clone + Default + Any + SerializableAny + Send + Sync>(
-        &self,
-        path: &CurrentPath,
-        value: T,
-    ) {
-        self.data_mut(|data| data.insert_persisted::<T>(path_hash::<T>(path), value));
-    }
-
-    fn data_get_path_or_persisted<
-        T: 'static + Clone + Default + Any + SerializableAny + Send + Sync,
-    >(
-        &self,
-        path: &CurrentPath,
-    ) -> Data<T> {
-        self.data_mut(|data| {
-            if let Some(data) = get_path_or_import::<T>(data, path) {
-                return Data::from_local(data);
-            }
-            if let Some(data) = data.get_persisted::<T>(Id::unique(TypeId::of::<T>())) {
-                return Data::from_settings(data);
-            }
-            Data::default()
-        })
-    }
 }
 impl DataHolder for Ui {
     fn data_get_persisted<T: Clone + Default + Any + Send + Sync + SerializableAny>(
@@ -114,38 +46,6 @@ impl DataHolder for Ui {
         value: T,
     ) {
         self.data_mut(|data| data.insert_persisted(Id::unique(TypeId::of::<T>()), value));
-    }
-
-    fn data_get_path<T: 'static + Clone + Default + Any + SerializableAny + Send + Sync>(
-        &self,
-        path: &CurrentPath,
-    ) -> Option<T> {
-        self.data_mut(|data| get_path_or_import::<T>(data, path))
-    }
-
-    fn data_set_path<T: Clone + Default + Any + SerializableAny + Send + Sync>(
-        &self,
-        path: &CurrentPath,
-        value: T,
-    ) {
-        self.data_mut(|data| data.insert_persisted::<T>(path_hash::<T>(path), value));
-    }
-
-    fn data_get_path_or_persisted<
-        T: 'static + Clone + Default + Any + SerializableAny + Send + Sync,
-    >(
-        &self,
-        path: &CurrentPath,
-    ) -> Data<T> {
-        self.data_mut(|data| {
-            if let Some(data) = get_path_or_import::<T>(data, path) {
-                return Data::from_local(data);
-            }
-            if let Some(data) = data.get_persisted::<T>(Id::unique(TypeId::of::<T>())) {
-                return Data::from_settings(data);
-            }
-            Data::default()
-        })
     }
 }
 

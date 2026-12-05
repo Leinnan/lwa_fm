@@ -2547,18 +2547,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "egui_mev_data"
-version = "0.1.0"
-source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
-dependencies = [
- "egui",
- "egui_mev_data_core",
- "egui_mev_theme",
- "egui_mev_widgets",
- "serde_json",
-]
-
-[[package]]
 name = "egui_mev_data_core"
 version = "0.1.0"
 dependencies = [
@@ -2566,15 +2554,6 @@ dependencies = [
  "serde",
  "serde_json",
  "web-time",
-]
-
-[[package]]
-name = "egui_mev_tasks"
-version = "0.1.0"
-source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
-dependencies = [
- "egui",
- "mev_tasks_core",
 ]
 
 [[package]]
@@ -5143,8 +5122,6 @@ dependencies = [
  "egui_mev_app",
  "egui_mev_commands",
  "egui_mev_core",
- "egui_mev_data",
- "egui_mev_tasks",
  "egui_mev_test",
  "egui_mev_theme",
  "egui_mev_widgets",
@@ -5164,7 +5141,6 @@ dependencies = [
  "lucide-icons",
  "mimalloc",
  "mlua",
- "notify",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",

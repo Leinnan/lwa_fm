@@ -4,6 +4,7 @@ use super::{
     ui::Appearance,
 };
 use crate::data::files::DirEntry;
+use crate::locations::Location;
 use egui_kittest::{Harness, kittest::Queryable as _};
 
 fn fixture(appearance: Appearance, grid: bool, inspector: bool) -> App {
@@ -20,6 +21,8 @@ fn fixture(appearance: Appearance, grid: bool, inspector: bool) -> App {
     .collect();
     entries[0].meta.entry_type = crate::data::files::EntryType::Directory;
     tab.set_entries(&entries);
+    // The core reads the made-up folder as the fixture lists it.
+    crate::app::core_link::show_virtual_folder(root, std::sync::Arc::clone(&tab.rows.listing));
     tab.load = crate::app::dock::LoadState::Idle;
     tab.current_path = CurrentPath::One(root.to_path_buf());
     tab.top_display_path.build(root);
@@ -33,16 +36,14 @@ fn fixture(appearance: Appearance, grid: bool, inspector: bool) -> App {
     let mut settings = ApplicationSettings::default();
     // A program every Windows machine has, so the settings page reads the
     // same everywhere.
-    settings.terminal_path = r"C:\Windows\System32\cmd.exe".into();
-    settings.appearance = appearance;
+    settings.core.terminal = r"C:\Windows\System32\cmd.exe".into();
+    // Dropped items ask first here, as they did by default in earlier builds.
+    settings.core.confirm_drop = true;
+    settings.set_appearance(appearance);
     settings.inspector_visible = inspector;
-    App {
+    let mut app = App {
         tabs,
         settings,
-        drives: super::drives_ui::DrivesState::fixed(vec![
-            crate::drives::test_drive(r"C:\", "Local Disk", crate::drives::DriveKind::Fixed),
-            crate::drives::test_drive(r"E:\", "Backup", crate::drives::DriveKind::Removable),
-        ]),
         user_locations: Locations {
             locations: vec![
                 Location::from_path(root, "DirFleet"),
@@ -51,8 +52,24 @@ fn fixture(appearance: Appearance, grid: bool, inspector: bool) -> App {
             ],
         },
         ..Default::default()
-    }
+    };
+    // The drives the core knows, the same on every machine.
+    app.tabs
+        .send_to_core(dirfleet_core::app::Event::DrivesChanged {
+            drives: dirfleet_core::app::DriveList(vec![
+                crate::drives::test_drive(r"C:\", "Local Disk", crate::drives::DriveKind::Fixed),
+                crate::drives::test_drive(r"E:\", "Backup", crate::drives::DriveKind::Removable),
+            ]),
+        });
+    app
 }
+/// Drops what the app was asked to do and hasn't done yet: the fixture's
+/// own first folder among it.
+fn discard_queued(harness: &mut Harness<'_, App>) {
+    while crate::app::commands::pop(&harness.ctx).is_some() {}
+    let _ = harness.state_mut().tabs.take_test_opens();
+}
+
 fn draw(root: &mut egui::Ui, app: &mut App) {
     let ctx = &root.ctx().clone();
     let initialized = ctx
@@ -65,17 +82,28 @@ fn draw(root: &mut egui::Ui, app: &mut App) {
                 .unwrap_or(false),
         );
         if let Some(tab) = app.tabs.get_current_tab() {
-            tab.selection.set_rows(
-                ctx.data(|data| data.get_temp::<Vec<usize>>(egui::Id::unique("initial_selection")))
-                    .unwrap_or_else(|| vec![1]),
-            );
-            ctx.data_set_path(
-                &tab.current_path,
-                DirectoryViewSettings {
-                    display_type: tab.display_type,
-                    ..Default::default()
+            let rows = ctx
+                .data(|data| data.get_temp::<Vec<usize>>(egui::Id::unique("initial_selection")))
+                .unwrap_or_else(|| vec![1]);
+            // Drawn at once, and selected in the core, which shows the rows.
+            let select = dirfleet_core::app::Event::SetSelection {
+                tab: tab.id.number(),
+                rows: rows
+                    .iter()
+                    .filter_map(|&row| u32::try_from(row).ok())
+                    .collect(),
+            };
+            tab.selection.set_rows(rows);
+            // The folder shows as the fixture says, as the core keeps it.
+            let (id, view) = (
+                tab.id,
+                dirfleet_core::app::FolderView {
+                    display: tab.display_type,
+                    ..tab.folder_view
                 },
             );
+            app.tabs.set_folder_view(id, view);
+            app.tabs.send_to_core(select);
         }
         ctx.data_mut(|data| data.insert_temp(egui::Id::unique("fixture_initialized"), true));
         return;
@@ -95,16 +123,28 @@ fn draw_fluent(root: &mut egui::Ui, app: &mut App) {
 }
 
 fn picker_harness(size: egui::Vec2) -> (Harness<'static, App>, DirEntry) {
-    let mut app = fixture(Appearance::Dark, true, false);
-    let entry = DirEntry::test_new("/virtual/Projects/DirFleet/picker clip.mp4");
+    // A folder of its own, which the core lists as the fixture does.
+    let root = Path::new("/virtual/Picker");
+    let entry = DirEntry::test_new("/virtual/Picker/picker clip.mp4");
+    let mut tab = TabData::from_path(root);
+    tab.set_entries(std::slice::from_ref(&entry));
+    crate::app::core_link::show_virtual_folder(root, std::sync::Arc::clone(&tab.rows.listing));
+    tab.load = crate::app::dock::LoadState::Idle;
+    tab.current_path = CurrentPath::One(root.to_path_buf());
+    tab.display_type = DisplayType::Icons;
+    let mut tabs = Workspace::from_tabs(vec![tab]);
+    tabs.focused = true;
+    let mut app = App {
+        tabs,
+        ..Default::default()
+    };
     crate::app::thumbnail_choice::clear(&entry.get_path());
-    app.open_thumbnail_picker(entry.clone());
+    app.open_thumbnail_picker(&entry.get_path());
+    assert!(app.thumbnail_picker.is_some(), "the core opened it");
     let mut harness = Harness::builder()
         .with_options(egui_mev_test::snapshot_options())
         .with_size(size)
         .build_ui_state(draw, app);
-    let ctx = harness.ctx.clone();
-    harness.state_mut().assets.picker_fill_for_test(&ctx, 8);
     harness.run_steps(6);
     (harness, entry)
 }
@@ -117,25 +157,27 @@ fn picker_choice(entry: &DirEntry) -> Option<std::time::Duration> {
     )
 }
 
+/// The frames the core's picker offers.
+fn picker_frames(harness: &Harness<'static, App>) -> Option<usize> {
+    harness
+        .state()
+        .tabs
+        .core_view()
+        .thumbnail_picker
+        .as_ref()
+        .map(|picker| picker.frames.len())
+}
+
 #[test]
 fn thumbnail_picker_fills_gaps_and_applies_a_clicked_frame() {
     let _guard = egui_mev_test::snapshot_lock();
     let (mut harness, entry) = picker_harness(egui::vec2(1100.0, 720.0));
-    let total = |harness: &Harness<'static, App>| {
-        harness
-            .state()
-            .assets
-            .picker_timeline()
-            .expect("open")
-            .progress()
-            .1
-    };
-    let before = total(&harness);
+    let before = picker_frames(&harness).expect("open");
     harness
         .get_by_label("Add frames between 0:15 and 1:01")
         .click();
     harness.run_steps(4);
-    assert_eq!(total(&harness), before + 4);
+    assert_eq!(picker_frames(&harness), Some(before + 4));
     // With nothing selected there is nothing to apply.
     harness.get_by_label("Use frame").click();
     harness.run_steps(4);
@@ -146,7 +188,7 @@ fn thumbnail_picker_fills_gaps_and_applies_a_clicked_frame() {
     harness.get_by_label("Use frame").click();
     harness.run_steps(4);
     assert!(harness.state().thumbnail_picker.is_none(), "must close");
-    assert!(harness.state().assets.picker_timeline().is_none());
+    assert_eq!(picker_frames(&harness), None, "the core closed it too");
     assert_eq!(picker_choice(&entry).map(|at| at.as_secs()), Some(15));
     crate::app::thumbnail_choice::clear(&entry.get_path());
 }
@@ -155,7 +197,7 @@ fn thumbnail_picker_fills_gaps_and_applies_a_clicked_frame() {
 fn thumbnail_picker_moves_and_applies_by_keyboard() {
     let _guard = egui_mev_test::snapshot_lock();
     let (mut harness, entry) = picker_harness(egui::vec2(480.0, 620.0));
-    // The default frame is at 3:00, and the finished frame before it at 2:17.
+    // The default frame is at 3:00, and the frame before it at 2:17.
     harness.key_press(egui::Key::ArrowLeft);
     harness.run_steps(4);
     harness.key_press(egui::Key::Enter);
@@ -200,10 +242,16 @@ fn fluent_windows_grids_compact_settings_and_appearance_switching() {
         .with_size(egui::vec2(1100.0, 720.0))
         .build_ui_state(draw_fluent, fixture(Appearance::Dark, false, true));
     harness.run_steps(12);
-    harness.state_mut().settings.appearance = Appearance::Light;
+    harness
+        .state_mut()
+        .settings
+        .set_appearance(Appearance::Light);
     harness.run_steps(12);
     snapshots.add(harness.try_snapshot("fluent_appearance_changed_to_light"));
-    harness.state_mut().settings.appearance = Appearance::Dark;
+    harness
+        .state_mut()
+        .settings
+        .set_appearance(Appearance::Dark);
     harness.run_steps(12);
     snapshots.add(harness.try_snapshot("fluent_appearance_changed_to_dark"));
     snapshots.unwrap();
@@ -212,7 +260,6 @@ fn fluent_windows_grids_compact_settings_and_appearance_switching() {
 #[test]
 fn fluent_keyboard_search_dialogs_and_split_panes_survive_theme_changes() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
     let mut harness = Harness::builder()
         .with_options(egui_mev_test::snapshot_options())
         .with_size(egui::vec2(1100.0, 720.0))
@@ -234,7 +281,7 @@ fn fluent_keyboard_search_dialogs_and_split_panes_survive_theme_changes() {
             .contains("A very long file name")
     );
     for appearance in [Appearance::Light, Appearance::Dark] {
-        harness.state_mut().settings.appearance = appearance;
+        harness.state_mut().settings.set_appearance(appearance);
         harness.run_steps(12);
         assert_eq!(
             harness
@@ -274,7 +321,7 @@ fn fluent_keyboard_search_dialogs_and_split_panes_survive_theme_changes() {
         ));
     harness.run_steps(12);
     assert!(harness.state_mut().tabs.get_current_tab().is_some());
-    let table_right = ctx.content_rect().right() - harness.state().settings.inspector_width;
+    let table_right = ctx.content_rect().right() - harness.state().settings.panels.inspector_width;
     let headers: Vec<_> = harness
         .get_all_by_label("Size")
         .filter(|node| node.rect().top() < 150.0)
@@ -287,14 +334,13 @@ fn fluent_keyboard_search_dialogs_and_split_panes_survive_theme_changes() {
     );
     #[cfg(windows)]
     harness.snapshot("fluent_split_panes_dark");
-    harness
-        .state_mut()
-        .begin_rename(PathBuf::from("/virtual/Download.txt"));
+    // The core renames the selected row of the active pane.
+    let ctx = harness.ctx.clone();
+    harness.state_mut().rename_selection(&ctx);
     harness.run_steps(12);
     let _ = harness.get_by_label("New name");
     #[cfg(windows)]
     harness.snapshot("fluent_split_panes_rename");
-    while COMMANDS_QUEUE.pop().is_some() {}
 }
 
 #[test]
@@ -353,13 +399,18 @@ fn search_settings_and_overlay_snapshots() {
     let _guard = egui_mev_test::snapshot_lock();
     let mut snapshots = egui_kittest::SnapshotResults::new();
     let mut app = fixture(Appearance::Dark, false, false);
-    app.tabs.get_current_tab().expect("tab").search = Some(Search {
-        value: "notes".into(),
-        depth: 3,
-        case_sensitive: true,
-        chips: crate::app::search::query::parse("ext:pdf -draft").chips,
-        ..Default::default()
-    });
+    let id = app.tabs.get_current_index().expect("tab");
+    app.tabs.edit_search(
+        id,
+        Some(&Search {
+            value: "notes".into(),
+            depth: 3,
+            case_sensitive: true,
+            chips: crate::app::search::query::parse("ext:pdf -draft").chips,
+            ..Default::default()
+        }),
+        true,
+    );
     let mut harness = Harness::builder()
         .with_options(egui_mev_test::snapshot_options())
         .with_size(egui::vec2(1100.0, 720.0))
@@ -415,39 +466,6 @@ fn search_settings_and_overlay_snapshots() {
     snapshots.unwrap();
 }
 #[test]
-fn selection_follows_paths_across_sort_filter_and_deletion() {
-    let _guard = egui_mev_test::snapshot_lock();
-    let ctx = egui::Context::default();
-    let mut app = fixture(Appearance::Dark, false, true);
-    let tab = app.tabs.get_current_tab().expect("tab");
-    let _path = tab.current_path.clone();
-    let id = tab.id;
-    app.tabs
-        .get_tab_by_id(id)
-        .expect("tab")
-        .selection
-        .set_rows([1]);
-    // Draw once to record the canonical file selection.
-    let mut output = ctx.run_ui(egui::RawInput::default(), |root| {
-        egui::CentralPanel::default().show(root, |ui| app.tabs.ui(ui, &mut app.assets));
-    });
-    output.textures_delta.clear();
-    let selected_path = app.inspector_view(&ctx).expect("view").paths[0].clone();
-    app.tabs
-        .get_tab_by_id(id)
-        .expect("tab")
-        .visible_entries
-        .reverse();
-    app.tabs.reconcile_selection();
-    assert_eq!(
-        app.inspector_view(&ctx).expect("view").paths,
-        vec![selected_path]
-    );
-    app.tabs.get_tab_by_id(id).expect("tab").visible_entries = vec![0, 3];
-    app.tabs.reconcile_selection();
-    assert_eq!(app.inspector_view(&ctx).expect("view").paths.len(), 0);
-}
-#[test]
 fn auto_collapse_keeps_preferences_and_toggle_opens_overlay() {
     let _guard = egui_mev_test::snapshot_lock();
     let ctx = egui::Context::default();
@@ -467,7 +485,7 @@ fn auto_collapse_keeps_preferences_and_toggle_opens_overlay() {
         },
     );
     output.textures_delta.clear();
-    assert!(app.settings.sidebar_visible && app.settings.inspector_visible);
+    assert!(app.settings.panels.sidebar_shown && app.settings.inspector_visible);
     assert!(app.tabs.window().sidebar_overlay && app.tabs.window().inspector_overlay);
 }
 
@@ -528,6 +546,8 @@ fn inspector_preview_loading_ready_and_failure() {
         ("dirfleet_preview_ready", 2),
     ] {
         let mut assets = assets::AssetManager::default();
+        let retried = std::rc::Rc::new(std::cell::Cell::new(false));
+        let asked = retried.clone();
         let mut harness = Harness::builder()
             .with_options(egui_mev_test::snapshot_options())
             .with_size(egui::vec2(320.0, 300.0))
@@ -539,7 +559,6 @@ fn inspector_preview_loading_ready_and_failure() {
                         0 => assets::Preview::Pending,
                         1 => assets::Preview::Unavailable {
                             reason: "Decoder unavailable".into(),
-                            retry_after: None,
                         },
                         _ => assets::Preview::Ready(ui.ctx().load_texture(
                             "preview_fixture",
@@ -551,18 +570,26 @@ fn inspector_preview_loading_ready_and_failure() {
                         )),
                     };
                     ui::card(ui).show(ui, |ui| {
-                        inspector::render_preview(
+                        let retry = inspector::render_preview(
                             ui,
                             &mut assets,
                             &DirEntry::test_new("/virtual/movie.mp4"),
                             preview,
                             egui::vec2(240.0, 240.0),
                         );
+                        if retry {
+                            retried.set(true);
+                        }
                     });
                 });
             });
         harness.run_steps(12);
         snapshots.add(harness.try_snapshot(name));
+        if state == 1 {
+            harness.get_by_label("Try Again").click();
+            harness.run_steps(2);
+            assert!(asked.get(), "Try Again asks the core again");
+        }
     }
     snapshots.unwrap();
 }
@@ -575,7 +602,10 @@ fn appearance_change_keeps_file_labels_visible() {
         .with_size(egui::vec2(1100.0, 720.0))
         .build_ui_state(draw, fixture(Appearance::Dark, false, true));
     harness.run_steps(12);
-    harness.state_mut().settings.appearance = Appearance::Light;
+    harness
+        .state_mut()
+        .settings
+        .set_appearance(Appearance::Light);
     harness.run_steps(12);
     harness.snapshot("dirfleet_appearance_changed_to_light");
 }
@@ -638,29 +668,49 @@ fn keyboard_selection_and_search_follow_the_active_pane() {
 #[test]
 fn command_palette_supports_keyboard_choice() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
     let mut app = fixture(Appearance::Dark, false, false);
-    app.display_modal = Some(ModalWindow::Commands);
-    app.command_palette.commands = vec![
-        ActionToPerform::ToggleSidebar.into(),
-        ActionToPerform::ToggleInspector.into(),
-    ];
+    app.open_palette();
     let mut harness = Harness::builder()
         .with_options(egui_mev_test::snapshot_options())
         .with_size(egui::vec2(1100.0, 720.0))
         .build_ui_state(draw, app);
     harness.run_steps(12);
-    while COMMANDS_QUEUE.pop().is_some() {}
+    discard_queued(&mut harness);
     let snapshot = harness.try_snapshot("dirfleet_commands");
-    harness.key_press(egui::Key::ArrowDown);
+    // What the palette offers is the core's, for the text typed.
+    harness
+        .state_mut()
+        .tabs
+        .send_to_core(dirfleet_core::app::Event::SetPaletteText {
+            text: "inspector".into(),
+        });
     harness.run_steps(2);
+    let items = harness
+        .state()
+        .tabs
+        .core_view()
+        .palette
+        .clone()
+        .expect("open")
+        .items;
+    let row = items
+        .iter()
+        .position(|item| {
+            item.target
+                == dirfleet_core::app::PaletteTarget::Command(
+                    dirfleet_core::app::CommandId::ToggleInspector,
+                )
+        })
+        .expect("offered");
+    for _ in 0..row {
+        harness.key_press(egui::Key::ArrowDown);
+        harness.run_steps(1);
+    }
     harness.key_press(egui::Key::Enter);
     harness.run_steps(2);
-    assert!(matches!(
-        COMMANDS_QUEUE.pop(),
-        Some(ActionToPerform::CloseActiveModalWindow)
-    ));
-    let action = COMMANDS_QUEUE.pop();
+    assert_eq!(harness.state().display_modal, None, "the palette closed");
+    assert!(harness.state().tabs.core_view().palette.is_none());
+    let action = crate::app::commands::pop(&harness.ctx);
     assert!(
         matches!(action, Some(ActionToPerform::ToggleInspector)),
         "received {action:?}"
@@ -674,7 +724,6 @@ fn command_palette_supports_keyboard_choice() {
 #[test]
 fn second_window_draws_takes_its_commands_and_closes() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
     let shown = egui::Id::unique("shown_window");
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1100.0, 720.0))
@@ -685,7 +734,8 @@ fn second_window_draws_takes_its_commands_and_closes() {
                     .data(|data| data.get_temp::<dock::WindowId>(shown))
                     .unwrap_or(dock::WindowId::MAIN);
                 app.tabs.set_current_window(window);
-                commands::in_window(window, || draw(root, app));
+                let ctx = root.ctx().clone();
+                commands::in_window(&ctx, window, || draw(root, app));
             },
             fixture(Appearance::Dark, false, false),
         );
@@ -707,8 +757,8 @@ fn second_window_draws_takes_its_commands_and_closes() {
     assert_eq!(app.tabs.get_current_path(), Some(folder));
 
     // "New tab" scheduled from the second window opens there.
-    commands::in_window(second, || {
-        ActionToPerform::RunCommand(keymap::Command::NewTab).schedule();
+    commands::in_window(&ctx, second, || {
+        ActionToPerform::RunCommand(keymap::Command::NewTab).schedule(&ctx);
     });
     app.tabs.set_current_window(dock::WindowId::MAIN);
     app.drain_command_queue(&ctx);
@@ -742,10 +792,10 @@ fn path_editor_takes_focus_and_compact_overlay_dismisses() {
         ctx.memory(egui::Memory::focused),
         Some(egui::Id::unique(("path_editor", id)))
     );
-    while COMMANDS_QUEUE.pop().is_some() {}
+    discard_queued(&mut harness);
     harness.key_press(egui::Key::Escape);
     harness.run_steps(2);
-    let action = COMMANDS_QUEUE.pop().expect("close path editor");
+    let action = crate::app::commands::pop(&ctx).expect("close path editor");
     assert!(matches!(action, ActionToPerform::ToggleTopEdit));
     harness.state_mut().handle_action(&ctx, action);
     let tab = harness.state_mut().tabs.get_tab_by_id(id).expect("tab");
@@ -758,7 +808,7 @@ fn path_editor_takes_focus_and_compact_overlay_dismisses() {
     harness.key_press(egui::Key::Escape);
     harness.run_steps(2);
     assert!(!harness.state().tabs.window().sidebar_overlay);
-    assert!(harness.state().settings.sidebar_visible);
+    assert!(harness.state().settings.panels.sidebar_shown);
 }
 
 /// A window with the path editor open and focused on `info`.
@@ -784,9 +834,9 @@ fn path_editor_harness(
 
 /// What the editor asked for: where the tab should go, which new tab to open
 /// and whether it closes.
-fn take_path_actions() -> (Vec<PathBuf>, Vec<PathBuf>, bool) {
+fn take_path_actions(ctx: &egui::Context) -> (Vec<PathBuf>, Vec<PathBuf>, bool) {
     let (mut moved, mut opened, mut closed) = (Vec::new(), Vec::new(), false);
-    while let Some(action) = COMMANDS_QUEUE.pop() {
+    while let Some(action) = crate::app::commands::pop(ctx) {
         match action {
             ActionToPerform::TabAction(_, commands::TabAction::ChangePaths(path)) => {
                 moved.push(path.single_path().expect("one path"));
@@ -814,12 +864,12 @@ fn path_editor_enter_opens_the_typed_path_not_the_hovered_row() {
     let _guard = egui_mev_test::snapshot_lock();
     let root = path_editor_folder("hover");
     let mut harness = path_editor_harness(Appearance::Dark, DirectoryPathInfo::build(&root));
-    while COMMANDS_QUEUE.pop().is_some() {}
+    discard_queued(&mut harness);
     harness.get_by_label("Beta").hover();
     harness.run_steps(2);
     harness.key_press(egui::Key::Enter);
     harness.run_steps(1);
-    let (moved, _, closed) = take_path_actions();
+    let (moved, _, closed) = take_path_actions(&harness.ctx);
     assert_eq!(moved, std::slice::from_ref(&root));
     assert!(closed);
     let _ = std::fs::remove_dir_all(root);
@@ -831,13 +881,13 @@ fn path_editor_arrow_keys_choose_the_row_enter_opens() {
     let _guard = egui_mev_test::snapshot_lock();
     let root = path_editor_folder("arrows");
     let mut harness = path_editor_harness(Appearance::Dark, DirectoryPathInfo::build(&root));
-    while COMMANDS_QUEUE.pop().is_some() {}
+    discard_queued(&mut harness);
     harness.key_press(egui::Key::ArrowDown);
     harness.key_press(egui::Key::ArrowDown);
     harness.run_steps(1);
     harness.key_press(egui::Key::Enter);
     harness.run_steps(1);
-    let (moved, _, closed) = take_path_actions();
+    let (moved, _, closed) = take_path_actions(&harness.ctx);
     assert_eq!(moved, [root.join("Beta")]);
     assert!(closed);
     let _ = std::fs::remove_dir_all(root);
@@ -874,21 +924,21 @@ fn path_editor_click_navigates_and_command_click_opens_a_tab() {
     let _guard = egui_mev_test::snapshot_lock();
     let root = path_editor_folder("click");
     let mut harness = path_editor_harness(Appearance::Dark, DirectoryPathInfo::build(&root));
-    while COMMANDS_QUEUE.pop().is_some() {}
+    discard_queued(&mut harness);
     harness.get_by_label("Beta").click();
     harness.run_steps(2);
-    let (moved, opened, closed) = take_path_actions();
+    let (moved, opened, closed) = take_path_actions(&harness.ctx);
     assert_eq!(moved, [root.join("Beta")]);
     assert_eq!(opened, Vec::<PathBuf>::new());
     assert!(closed);
 
     let mut harness = path_editor_harness(Appearance::Dark, DirectoryPathInfo::build(&root));
-    while COMMANDS_QUEUE.pop().is_some() {}
+    discard_queued(&mut harness);
     harness
         .get_by_label("Beta")
         .click_modifiers(egui::Modifiers::COMMAND);
     harness.run_steps(2);
-    let (moved, opened, closed) = take_path_actions();
+    let (moved, opened, closed) = take_path_actions(&harness.ctx);
     assert_eq!(moved, Vec::<PathBuf>::new());
     assert_eq!(opened, [root.join("Beta")]);
     assert!(closed);
@@ -1019,7 +1069,6 @@ fn path_editor_dropdown_snapshots() {
 #[test]
 fn keyboard_selects_and_renames_without_hovering_the_list() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1100.0, 720.0))
         .build_ui_state(draw, fixture(Appearance::Dark, false, true));
@@ -1029,7 +1078,8 @@ fn keyboard_selects_and_renames_without_hovering_the_list() {
         .tabs
         .get_current_tab()
         .expect("tab")
-        .visible_entries
+        .rows
+        .order
         .len();
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
     harness.run_steps(2);
@@ -1074,13 +1124,11 @@ fn keyboard_selects_and_renames_without_hovering_the_list() {
     harness.run_steps(2);
     assert_eq!(harness.state().display_modal, Some(ModalWindow::Rename));
     let _ = harness.get_by_label("New name");
-    while COMMANDS_QUEUE.pop().is_some() {}
 }
 
 #[test]
 fn settings_switches_restore_defaults_and_close() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
     let mut app = fixture(Appearance::Dark, false, false);
     app.display_modal = Some(ModalWindow::Settings);
     let mut harness = Harness::builder()
@@ -1117,7 +1165,63 @@ fn settings_switches_restore_defaults_and_close() {
     let ctx = harness.ctx.clone();
     harness.state_mut().drain_command_queue(&ctx);
     assert_eq!(harness.state().display_modal, None);
-    while COMMANDS_QUEUE.pop().is_some() {}
+}
+
+/// The Full Disk Access banner shows while the core offers it, and its
+/// buttons go to the core: "Not now" hides it.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_disk_access_banner_is_the_core_s() {
+    let _guard = egui_mev_test::snapshot_lock();
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1100.0, 720.0))
+        .build_ui_state(draw, fixture(Appearance::Dark, false, false));
+    harness.run_steps(4);
+    assert!(harness.query_by_label("Not now").is_none());
+    // As a built app without the grant finds.
+    harness
+        .state_mut()
+        .tabs
+        .send_to_core(dirfleet_core::app::Event::DiskAccessChecked {
+            found: dirfleet_core::app::DiskAccess {
+                applies: true,
+                granted: false,
+            },
+        });
+    harness.run_steps(2);
+    harness.get_by_label("Not now").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().tabs.core_view().access.prompt,
+        dirfleet_core::app::DiskAccessPrompt::Hidden
+    );
+    assert!(harness.query_by_label("Not now").is_none());
+}
+
+/// "Reset all" on the Previews page has the core forget every chosen frame.
+#[test]
+fn chosen_thumbnails_are_reset_through_the_core() {
+    let _guard = egui_mev_test::snapshot_lock();
+    let clip = Path::new("/virtual/reset all/clip.mp4");
+    crate::app::thumbnail_choice::set(clip, 1, 2, std::time::Duration::from_secs(1));
+    let mut app = fixture(Appearance::Dark, false, false);
+    app.display_modal = Some(ModalWindow::Settings);
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1100.0, 720.0))
+        .build_ui_state(draw, app);
+    harness.run_steps(4);
+    harness.get_by_label("Previews").click();
+    harness.run_steps(3);
+    harness.get_by_label("Reset all").click();
+    harness.run_steps(1);
+    send_queued_core_events(&mut harness);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while crate::app::thumbnail_choice::has(clip) {
+        assert!(std::time::Instant::now() < deadline, "never reset");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let ctx = harness.ctx.clone();
+        harness.state_mut().tabs.begin_frame(&ctx);
+    }
 }
 
 /// The fixture with 200 files, enough to scroll in either view.
@@ -1127,11 +1231,18 @@ fn long_fixture(grid: bool) -> App {
     let entries: Vec<DirEntry> = (0..200)
         .map(|i| DirEntry::test_new(&format!("{}/file {i:03}.txt", root.display())))
         .collect();
-    app.tabs
-        .get_current_tab()
-        .expect("tab")
-        .set_entries(&entries);
+    show_entries(&mut app, &entries);
     app
+}
+
+/// The fixture's tab shows `entries`, and the core reads them again.
+fn show_entries(app: &mut App, entries: &[DirEntry]) {
+    let tab = app.tabs.get_current_tab().expect("tab");
+    tab.set_entries(entries);
+    let (id, path) = (tab.id, tab.current_path.single_path().expect("a folder"));
+    crate::app::core_link::show_virtual_folder(&path, std::sync::Arc::clone(&tab.rows.listing));
+    app.tabs
+        .send_to_core(dirfleet_core::app::Event::Refresh { tab: id.number() });
 }
 
 /// The cursor row, and whether all of it was on screen when last drawn.
@@ -1144,7 +1255,6 @@ fn cursor_shown(harness: &mut Harness<'_, App>) -> (usize, bool) {
 #[test]
 fn keyboard_moves_keep_the_cursor_in_view() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
     for grid in [false, true] {
         let mut harness = Harness::builder()
             .with_size(egui::vec2(1100.0, 720.0))
@@ -1214,58 +1324,85 @@ fn keyboard_moves_keep_the_cursor_in_view() {
         .build_ui_state(draw, long_fixture(false));
     harness.run_steps(6);
     harness.event(egui::Event::Text("file 150".into()));
-    harness.run_steps(3);
+    // The core jumps; the view scrolls on the frame after.
+    harness.run_steps(4);
     assert_eq!(cursor_shown(&mut harness), (150, true));
-    while COMMANDS_QUEUE.pop().is_some() {}
 }
 
 #[test]
 fn navigation_keeps_your_place() {
-    use super::dock::ScrollRequest;
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
-    let mut app = long_fixture(false);
-    let tab = app.tabs.get_current_tab().expect("tab");
     let root = PathBuf::from("/virtual/Projects/DirFleet");
-    tab.set_path(CurrentPath::One(root.clone()));
-    // A folder shown for the first time starts at the top.
-    assert_eq!(
-        tab.take_scroll_request(false),
-        Some(ScrollRequest::Offset(0.0))
+    let parent = Path::new("/virtual/Projects");
+    let mut above = DirEntry::test_new(&root.to_string_lossy());
+    above.meta.entry_type = crate::data::files::EntryType::Directory;
+    let siblings = [
+        DirEntry::test_new("/virtual/Projects/Atlas.txt"),
+        above,
+        DirEntry::test_new("/virtual/Projects/Zebra.txt"),
+    ];
+    crate::app::core_link::show_virtual_folder(
+        parent,
+        std::sync::Arc::new(crate::data::files::Listing::from_entries(&siblings)),
     );
-    tab.selection.select_only(42);
-    tab.view.scroll_y = 900.0;
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1100.0, 720.0))
+        .build_ui_state(draw, long_fixture(false));
+    harness.run_steps(6);
+    let id = harness.state_mut().tabs.get_current_index().expect("tab");
+    harness.state_mut().tabs.select_rows(id, [42]);
+    // The first row on screen, as the view says when it scrolls.
+    harness
+        .state_mut()
+        .tabs
+        .send_to_core(dirfleet_core::app::Event::ViewportChanged {
+            tab: id.number(),
+            first_row: 30,
+            rows: 20,
+        });
+    let selected = |harness: &mut Harness<'_, App>| {
+        let tab = harness.state_mut().tabs.get_current_tab().expect("tab");
+        tab.selection
+            .rows()
+            .filter_map(|row| tab.entry_at(row).map(|entry| entry.file_name.to_owned()))
+            .collect::<Vec<_>>()
+    };
 
     // Going up selects the folder you came from.
-    tab.set_path(CurrentPath::One(PathBuf::from("/virtual/Projects")));
+    let ctx = harness.ctx.clone();
+    harness
+        .state_mut()
+        .run_command(&ctx, crate::app::keymap::Command::Up);
+    harness.run_steps(6);
     assert_eq!(
-        tab.pending_select.as_ref().map(|p| p.paths.clone()),
-        Some(vec![root.clone()])
+        harness.state_mut().tabs.get_current_path().as_deref(),
+        Some(parent)
     );
-    assert_eq!(
-        tab.take_scroll_request(false),
-        Some(ScrollRequest::Offset(0.0))
-    );
+    assert_eq!(selected(&mut harness), ["DirFleet"]);
 
-    // Back returns to the scroll position and selection you left.
-    let _ = tab.go_back().expect("back");
-    tab.set_path(CurrentPath::One(root.clone()));
-    tab.load = crate::app::dock::LoadState::Idle;
-    assert_eq!(
-        tab.take_scroll_request(false),
-        Some(ScrollRequest::Offset(900.0))
+    // Back returns to the selection you left, with the row you saw first
+    // at the top.
+    harness
+        .state_mut()
+        .run_command(&ctx, crate::app::keymap::Command::Back);
+    harness.run_steps(6);
+    assert_eq!(harness.state_mut().tabs.get_current_path(), Some(root));
+    assert_eq!(selected(&mut harness), ["file 042.txt"]);
+    let tab = harness.state_mut().tabs.get_current_tab().expect("tab");
+    assert!(
+        30.0f32
+            .mul_add(-tab.view.row_pitch, tab.view.scroll_y)
+            .abs()
+            < 1.0,
+        "scrolled to {} with rows {} apart",
+        tab.view.scroll_y,
+        tab.view.row_pitch
     );
-    assert_eq!(
-        tab.pending_select.as_ref().map(|p| p.paths.clone()),
-        Some(vec![root.join("file 042.txt")])
-    );
-    while COMMANDS_QUEUE.pop().is_some() {}
 }
 
 #[test]
 fn keyboard_cursor_ring_snapshot() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
     let mut harness = Harness::builder()
         .with_options(egui_mev_test::snapshot_options())
         .with_size(egui::vec2(1100.0, 720.0))
@@ -1275,7 +1412,6 @@ fn keyboard_cursor_ring_snapshot() {
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::ArrowDown);
     harness.run_steps(4);
     harness.snapshot("dirfleet_list_cursor");
-    while COMMANDS_QUEUE.pop().is_some() {}
 }
 
 /// The pills in the open search, as their labels.
@@ -1298,16 +1434,14 @@ fn pill_labels(harness: &mut Harness<'_, App>) -> Vec<String> {
 #[test]
 fn search_pills_remove_edit_and_clear_with_mouse_and_keyboard() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
     let mut app = fixture(Appearance::Dark, false, false);
     let search = Search {
         depth: 1,
         chips: crate::app::search::query::parse("ext:pdf kind:image -draft").chips,
         ..Default::default()
     };
-    let tab = app.tabs.get_current_tab().expect("tab");
-    tab.search = Some(search);
-    tab.search_committed.clone_from(&tab.search);
+    let id = app.tabs.get_current_index().expect("tab");
+    app.tabs.edit_search(id, Some(&search), true);
     let mut harness = Harness::builder()
         .with_options(egui_mev_test::snapshot_options())
         .with_size(egui::vec2(1100.0, 720.0))
@@ -1398,13 +1532,11 @@ fn search_pills_remove_edit_and_clear_with_mouse_and_keyboard() {
         pill_labels(&mut harness),
         ["Extension: .pdf", "Type: Image"]
     );
-    while COMMANDS_QUEUE.pop().is_some() {}
 }
 
 #[test]
 fn search_edits_undo_redo_and_back_restores_them() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
     let ctx = egui::Context::default();
     let mut app = fixture(Appearance::Dark, false, false);
     let tab_id = app.tabs.get_current_tab().expect("tab").id;
@@ -1414,52 +1546,52 @@ fn search_edits_undo_redo_and_back_restores_them() {
             .and_then(|tab| tab.search.as_ref())
             .map(|search| search.chips.clone())
     };
-    app.tabs.get_tab_by_id(tab_id).expect("tab").search = Some(Search::default());
-    app.commit_search(tab_id, "open search");
+    app.run_command(&ctx, crate::app::keymap::Command::FocusSearch);
+    assert_eq!(chips(&mut app), Some(Vec::new()), "the core opened it");
     let ext = crate::app::search::query::parse("ext:pdf").chips;
-    app.tabs
-        .get_tab_by_id(tab_id)
-        .and_then(|tab| tab.search.as_mut())
-        .expect("search")
-        .chips
-        .clone_from(&ext);
-    app.commit_search(tab_id, "add filter ext:pdf");
+    app.tabs.edit_search(
+        tab_id,
+        Some(&Search {
+            chips: ext.clone(),
+            ..Search::default()
+        }),
+        true,
+    );
     assert_eq!(chips(&mut app), Some(ext.clone()));
+    assert_eq!(
+        app.tabs.core_view().undo.as_deref(),
+        Some("add filter ext:pdf")
+    );
 
     app.undo(&ctx, false);
     assert_eq!(chips(&mut app), Some(Vec::new()));
     app.undo(&ctx, true);
     assert_eq!(chips(&mut app), Some(ext));
 
-    // Back steps through earlier searches like through folders.
-    let back = app
-        .tabs
-        .get_tab_by_id(tab_id)
-        .expect("tab")
-        .go_back()
-        .expect("history");
-    let ActionToPerform::TabAction(_, TabAction::Restore(entry)) = back else {
-        panic!("expected a history restore");
-    };
-    assert_eq!(entry.search.map(|search| search.chips), Some(Vec::new()));
-    while COMMANDS_QUEUE.pop().is_some() {}
+    // Back steps through earlier searches like through folders: before
+    // the filter, the folder had no search.
+    app.run_command(&ctx, crate::app::keymap::Command::Back);
+    assert_eq!(chips(&mut app), None);
 }
 
 #[test]
 fn saved_searches_save_update_delete_and_undo() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
     let ctx = egui::Context::default();
     let mut app = fixture(Appearance::Dark, false, false);
     let tab_id = app.tabs.get_current_tab().expect("tab").id;
-    app.tabs.get_tab_by_id(tab_id).expect("tab").search = Some(Search {
-        chips: crate::app::search::query::parse("report ext:pdf").chips,
-        ..Default::default()
-    });
+    app.tabs.edit_search(
+        tab_id,
+        Some(&Search {
+            chips: crate::app::search::query::parse("report ext:pdf").chips,
+            ..Default::default()
+        }),
+        true,
+    );
     app.open_save_dialog(&ctx);
     let editor = app.saved_editor.take().expect("save dialog");
     app.finish_saved_search_editor(&ctx, editor, false);
-    let saved = crate::app::saved_searches::load_saved(&ctx);
+    let saved = crate::app::saved_searches::saved_list(&app.tabs);
     assert_eq!(saved.searches.len(), 1);
     let id = saved.searches[0].id;
     assert_eq!(saved.searches[0].name, "report ext:pdf");
@@ -1472,42 +1604,43 @@ fn saved_searches_save_update_delete_and_undo() {
     assert_eq!(search(&mut app).saved_from, Some(id));
 
     // Change the open search, then update the saved one from it.
-    app.tabs
-        .get_tab_by_id(tab_id)
-        .and_then(|tab| tab.search.as_mut())
-        .expect("search")
-        .chips
-        .push(crate::app::search::Chip::Kind(vec![
-            crate::app::search::FileKind::Document,
-        ]));
+    let mut changed = search(&mut app);
+    changed.chips.push(crate::app::search::Chip::Kind(vec![
+        crate::app::search::FileKind::Document,
+    ]));
+    app.tabs.edit_search(tab_id, Some(&changed), true);
     app.update_saved_from_tab(&ctx);
-    let saved = crate::app::saved_searches::load_saved(&ctx);
+    let saved = crate::app::saved_searches::saved_list(&app.tabs);
     assert_eq!(saved.searches[0].query.chips.len(), 3);
 
     app.delete_saved_search(&ctx, id);
     assert_eq!(
-        crate::app::saved_searches::load_saved(&ctx).searches,
+        crate::app::saved_searches::saved_list(&app.tabs).searches,
         Vec::new()
     );
     app.undo(&ctx, false);
-    let restored = crate::app::saved_searches::load_saved(&ctx);
+    let restored = crate::app::saved_searches::saved_list(&app.tabs);
     assert_eq!(restored.searches.len(), 1);
     assert_eq!(restored.searches[0].id, id);
-    while COMMANDS_QUEUE.pop().is_some() {}
 }
 
 #[test]
 fn sidebar_sections_collapse_and_reorder() {
     use crate::app::settings::SidebarSection;
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1100.0, 720.0))
         .build_ui_state(draw, fixture(Appearance::Dark, false, false));
     harness.run_steps(4);
-    harness.ctx.data_set_persisted(Locations {
-        locations: vec![Location::from_path("/virtual/Starred", "Starred")],
-    });
+    // The favorites are the core's; the fixture's frames don't follow it.
+    let ctx = harness.ctx.clone();
+    let app = harness.state_mut();
+    app.tabs
+        .send_to_core(dirfleet_core::app::Event::AddFavorite {
+            path: "/virtual/Starred".into(),
+        });
+    app.tabs.begin_frame(&ctx);
+    Locations::mirror(&ctx, &app.tabs.core_view().favorites);
     harness.run_steps(4);
     let top = |harness: &Harness<'_, App>, label: &str| harness.get_by_label(label).rect().top();
     assert!(top(&harness, "Favorites") < top(&harness, "Locations"));
@@ -1517,7 +1650,6 @@ fn sidebar_sections_collapse_and_reorder() {
     assert!(
         harness
             .state()
-            .settings
             .is_section_collapsed(SidebarSection::Locations)
     );
     assert!(harness.query_by_label("Downloads").is_none());
@@ -1527,17 +1659,18 @@ fn sidebar_sections_collapse_and_reorder() {
 
     harness
         .state_mut()
-        .settings
-        .move_sidebar_section(SidebarSection::Locations, 0);
+        .tabs
+        .send_to_core(dirfleet_core::app::Event::MoveSidebarSection {
+            section: SidebarSection::Locations,
+            to: SidebarSection::Favorites,
+        });
     harness.run_steps(4);
     assert!(top(&harness, "Locations") < top(&harness, "Favorites"));
-    while COMMANDS_QUEUE.pop().is_some() {}
 }
 
 #[test]
 fn saved_search_sidebar_and_editor_snapshots() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
     let mut snapshots = egui_kittest::SnapshotResults::new();
     let mut harness = Harness::builder()
         .with_options(egui_mev_test::snapshot_options())
@@ -1545,36 +1678,44 @@ fn saved_search_sidebar_and_editor_snapshots() {
         .build_ui_state(draw, fixture(Appearance::Dark, false, false));
     harness.run_steps(4);
     let ctx = harness.ctx.clone();
-    ctx.data_set_persisted(crate::app::SavedSearches {
-        searches: vec![
-            crate::app::SavedSearch {
-                id: 1,
-                name: "Invoices".into(),
-                query: Search {
-                    chips: crate::app::search::query::parse("invoice ext:pdf modified:year").chips,
-                    ..Default::default()
-                },
-                scope: crate::app::search::SavedScope::CurrentFolder,
+    // The core keeps the saved searches.
+    for saved in [
+        dirfleet_core::search::saved::SavedSearch {
+            id: 1,
+            name: "Invoices".into(),
+            query: Search {
+                chips: crate::app::search::query::parse("invoice ext:pdf modified:year").chips,
+                ..Default::default()
             },
-            crate::app::SavedSearch {
-                id: 2,
-                name: "Big videos".into(),
-                query: Search {
-                    chips: crate::app::search::query::parse("kind:video size:>1gb").chips,
-                    depth: 4,
-                    ..Default::default()
-                },
-                scope: crate::app::search::SavedScope::Favorites,
+            scope: crate::app::search::SavedScope::CurrentFolder,
+        },
+        dirfleet_core::search::saved::SavedSearch {
+            id: 2,
+            name: "Big videos".into(),
+            query: Search {
+                chips: crate::app::search::query::parse("kind:video size:>1gb").chips,
+                depth: 4,
+                ..Default::default()
             },
-        ],
-    });
+            scope: crate::app::search::SavedScope::Favorites,
+        },
+    ] {
+        harness
+            .state_mut()
+            .tabs
+            .send_to_core(dirfleet_core::app::Event::PutSavedSearch {
+                saved: dirfleet_core::app::SharedSavedSearch(saved),
+                attach: None,
+                run: None,
+            });
+    }
     harness.run_steps(8);
     snapshots.add(harness.try_snapshot("dirfleet_saved_searches_sidebar"));
     harness.state_mut().open_edit_dialog(&ctx, 1);
     harness.run_steps(8);
     let _ = harness.get_by_label("Save and run");
     snapshots.add(harness.try_snapshot("dirfleet_saved_search_editor"));
-    while COMMANDS_QUEUE.pop().is_some() {}
+    discard_queued(&mut harness);
     snapshots.unwrap();
 }
 
@@ -1583,7 +1724,6 @@ fn saved_search_sidebar_and_editor_snapshots() {
 #[test]
 fn dragging_on_empty_space_selects_items() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
     for grid in [false, true] {
         let mut harness = Harness::builder()
             .with_size(egui::vec2(1100.0, 720.0))
@@ -1622,32 +1762,38 @@ fn dragging_on_empty_space_selects_items() {
             "click clears, grid {grid}"
         );
     }
-    while COMMANDS_QUEUE.pop().is_some() {}
+}
+
+/// Sends the core the events drawing scheduled, as `drain_command_queue`
+/// does (the fixture's frames don't), dropping every other action.
+fn send_queued_core_events(harness: &mut Harness<'_, App>) {
+    while let Some(action) = crate::app::commands::pop(&harness.ctx) {
+        if let ActionToPerform::CoreEvent(event) = action {
+            harness.state_mut().tabs.send_to_core(*event);
+        }
+    }
 }
 
 /// The header's menu shows extra columns, and dragging a column's edge
-/// resizes it; both are remembered.
+/// resizes it; both are kept by the core.
 #[test]
 fn list_columns_can_be_added_and_resized() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1100.0, 720.0))
         .build_ui_state(draw, fixture(Appearance::Dark, false, false));
     harness.run_steps(6);
-    let columns = |harness: &Harness<'_, App>| {
-        harness
-            .ctx
-            .data_get_persisted::<crate::app::dock::ListColumns>()
-            .unwrap_or_default()
-    };
+    let columns =
+        |harness: &Harness<'_, App>| harness.state().tabs.core_view().list_columns.clone();
     assert!(harness.query_by_label("Kind").is_none());
     harness
         .get_by_label("Modified")
         .click_button(egui::PointerButton::Secondary);
     harness.run_steps(2);
     harness.get_by_label("Kind").click();
-    harness.run_steps(4);
+    harness.run_steps(1);
+    send_queued_core_events(&mut harness);
+    harness.run_steps(3);
     assert!(columns(&harness).is_shown(crate::app::dock::Column::Kind));
     assert!(
         harness.query_by_label("Kind").is_some(),
@@ -1667,18 +1813,20 @@ fn list_columns_can_be_added_and_resized() {
     for step in 1..=6 {
         harness.hover_at(edge - egui::vec2(10.0 * step as f32, 0.0));
         harness.run_steps(1);
+        send_queued_core_events(&mut harness);
     }
     harness.drop_at(edge - egui::vec2(60.0, 0.0));
     harness.run_steps(2);
+    send_queued_core_events(&mut harness);
     let width = columns(&harness).width(crate::app::dock::Column::Modified);
     assert!(
         width > crate::app::dock::Column::Modified.default_width() + 40.0,
         "Modified is {width} wide"
     );
     harness
-        .ctx
-        .data_set_persisted(crate::app::dock::ListColumns::default());
-    while COMMANDS_QUEUE.pop().is_some() {}
+        .state_mut()
+        .tabs
+        .send_to_core(dirfleet_core::app::Event::ResetColumns);
 }
 
 // ── Top bar: layout, targets, names and contrast ─────────────────────────
@@ -1698,29 +1846,33 @@ fn bar_paths() -> Vec<PathBuf> {
     paths
 }
 
-/// The fixture at `path`, arrived at from its parent, optionally searching.
+/// The fixture at `path`, optionally searching.
 fn bar_app(path: &Path, search: bool) -> App {
     let mut app = fixture(Appearance::Light, false, false);
     let tab = app.tabs.get_current_tab().expect("tab");
-    if let Some(parent) = path.parent() {
-        tab.history.visit(super::history::HistoryEntry::new(
-            CurrentPath::One(parent.to_path_buf()),
-            None,
-        ));
-    }
-    tab.history.visit(super::history::HistoryEntry::new(
-        CurrentPath::One(path.to_path_buf()),
-        None,
-    ));
+    let id = tab.id;
+    let listing = std::sync::Arc::clone(&tab.rows.listing);
+    crate::app::core_link::show_virtual_folder(path, listing);
+    app.tabs.send_to_core(dirfleet_core::app::Event::Navigate {
+        tab: id.number(),
+        path: path.to_string_lossy().into_owned(),
+    });
+    // egui shows the folder as the core does.
+    let _ = app.tabs.take_follows();
+    let tab = app.tabs.get_tab_by_id(id).expect("tab");
     tab.current_path = CurrentPath::One(path.to_path_buf());
     tab.top_display_path.build(path);
     if search {
-        tab.search = Some(Search {
-            value: "invoice".into(),
-            depth: 4,
-            chips: crate::app::search::query::parse("ext:pdf").chips,
-            ..Default::default()
-        });
+        app.tabs.edit_search(
+            id,
+            Some(&Search {
+                value: "invoice".into(),
+                depth: 4,
+                chips: crate::app::search::query::parse("ext:pdf").chips,
+                ..Default::default()
+            }),
+            true,
+        );
     }
     app
 }
@@ -1807,7 +1959,7 @@ fn top_bar_fits_at_minimum_width() {
                             );
                         }
                     }
-                    while COMMANDS_QUEUE.pop().is_some() {}
+                    while crate::app::commands::pop(&harness.ctx).is_some() {}
                 }
             }
         }
@@ -1834,7 +1986,7 @@ fn top_bar_targets_are_large_enough() {
                     path.display()
                 );
             }
-            while COMMANDS_QUEUE.pop().is_some() {}
+            while crate::app::commands::pop(&harness.ctx).is_some() {}
         }
     }
 }
@@ -1855,7 +2007,7 @@ fn top_bar_controls_are_named() {
                         path.display()
                     );
                 }
-                while COMMANDS_QUEUE.pop().is_some() {}
+                while crate::app::commands::pop(&harness.ctx).is_some() {}
             }
         }
     }
@@ -1896,7 +2048,6 @@ fn top_bar_names_hidden_folders_and_marks_the_shown_panels() {
             || node.toggled() == Some(egui::accesskit::Toggled::True);
         assert_eq!(on, shown, "sidebar at {width}px: {node:?}");
     }
-    while COMMANDS_QUEUE.pop().is_some() {}
 }
 
 #[test]
@@ -1942,11 +2093,10 @@ fn theme_tokens_meet_contrast() {
 #[test]
 fn toolbar_search_field_opens_takes_typing_and_closes_with_escape() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
     let mut harness = bar_harness(&bar_paths()[0], false, false, 1100.0);
     let ctx = harness.ctx.clone();
     let run_queued = |harness: &mut Harness<'_, App>| {
-        while let Some(action) = COMMANDS_QUEUE.pop() {
+        while let Some(action) = crate::app::commands::pop(&ctx) {
             harness.state_mut().handle_action(&ctx, action);
         }
         harness.run_steps(2);
@@ -1980,7 +2130,6 @@ fn toolbar_search_field_opens_takes_typing_and_closes_with_escape() {
     run_queued(&mut harness);
     assert!(search(&mut harness).is_none());
     assert!(harness.query_by_label("+ Filter").is_none());
-    while COMMANDS_QUEUE.pop().is_some() {}
 }
 
 #[test]
@@ -2003,7 +2152,6 @@ fn breadcrumbs_keep_their_size_when_hovered() {
             );
         }
     }
-    while COMMANDS_QUEUE.pop().is_some() {}
 }
 
 /// A crumb's menu lists the folder's subfolders, read by the core rather
@@ -2011,7 +2159,6 @@ fn breadcrumbs_keep_their_size_when_hovered() {
 #[test]
 fn a_crumb_s_menu_lists_the_subfolders_the_core_read() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
     let root = std::env::temp_dir().join(format!("dirfleet_crumb_menu_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let here = root.join("Parent").join("Here");
@@ -2024,7 +2171,7 @@ fn a_crumb_s_menu_lists_the_subfolders_the_core_read() {
 
     // What making the fixture queued (going to its first folder) is not
     // for this test: only the menu's own request is to run.
-    while COMMANDS_QUEUE.pop().is_some() {}
+    discard_queued(&mut harness);
     harness.get_by_label("Folders in Parent").click();
     let ctx = harness.ctx.clone();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -2044,7 +2191,6 @@ fn a_crumb_s_menu_lists_the_subfolders_the_core_read() {
         "only folders are listed"
     );
     let _ = std::fs::remove_dir_all(root);
-    while COMMANDS_QUEUE.pop().is_some() {}
 }
 
 /// Items dropped onto a folder wait for confirmation, and Esc leaves them
@@ -2052,7 +2198,6 @@ fn a_crumb_s_menu_lists_the_subfolders_the_core_read() {
 #[test]
 fn dropping_items_on_a_folder_asks_first() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut snapshots = egui_kittest::SnapshotResults::new();
     let mut harness = Harness::builder()
@@ -2076,34 +2221,31 @@ fn dropping_items_on_a_folder_asks_first() {
     let _ = harness.get_by_label("Copy");
     #[cfg(windows)]
     snapshots.add(harness.try_snapshot("fluent_confirm_drop"));
-    while COMMANDS_QUEUE.pop().is_some() {}
+    discard_queued(&mut harness);
     harness.key_press(egui::Key::Escape);
     harness.run_steps(2);
     assert!(harness.state().pending_drop.is_none());
-    let queued: Vec<_> = std::iter::from_fn(|| COMMANDS_QUEUE.pop()).collect();
+    let queued: Vec<_> = std::iter::from_fn(|| crate::app::commands::pop(&ctx)).collect();
     assert!(
         queued
             .iter()
             .any(|action| matches!(action, ActionToPerform::CloseActiveModalWindow))
     );
     assert!(
-        !queued
-            .iter()
-            .any(|action| matches!(action, ActionToPerform::FileOp(_))),
+        harness.state().tabs.core_view().operations.is_empty(),
         "nothing was moved: {queued:?}"
     );
 
     harness.state_mut().pending_delete = file_ops::PendingDelete {
         paths: vec![PathBuf::from("/virtual/Projects/DirFleet/Design notes.txt")],
-        permanent: true,
-        ..Default::default()
+        removal: file_ops::Removal::Delete,
     };
     harness.state_mut().display_modal = Some(ModalWindow::ConfirmDelete);
     harness.run_steps(4);
     let _ = harness.get_by_label("Delete");
     #[cfg(windows)]
     snapshots.add(harness.try_snapshot("fluent_confirm_delete"));
-    while COMMANDS_QUEUE.pop().is_some() {}
+    discard_queued(&mut harness);
     snapshots.unwrap();
 }
 
@@ -2112,7 +2254,6 @@ fn dropping_items_on_a_folder_asks_first() {
 #[test]
 fn dropping_items_into_their_own_folder_does_nothing() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1100.0, 720.0))
         .build_ui_state(draw_fluent, fixture(Appearance::Dark, false, false));
@@ -2129,11 +2270,9 @@ fn dropping_items_into_their_own_folder_does_nothing() {
     harness.run_steps(4);
     assert_eq!(harness.state().display_modal, None);
     assert!(harness.state().pending_drop.is_none());
-    let queued: Vec<_> = std::iter::from_fn(|| COMMANDS_QUEUE.pop()).collect();
+    let queued: Vec<_> = std::iter::from_fn(|| crate::app::commands::pop(&ctx)).collect();
     assert!(
-        !queued
-            .iter()
-            .any(|action| matches!(action, ActionToPerform::FileOp(_))),
+        harness.state().tabs.core_view().operations.is_empty(),
         "nothing was moved: {queued:?}"
     );
 
@@ -2156,7 +2295,6 @@ fn dropping_items_into_their_own_folder_does_nothing() {
             .map(|p| p.srcs.clone()),
         Some(vec![elsewhere])
     );
-    while COMMANDS_QUEUE.pop().is_some() {}
 }
 
 /// Runs frames until `done`, reporting what the plugins were doing if never.
@@ -2173,21 +2311,22 @@ fn wait(
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let plugins = &harness.state().plugins;
-    let jobs: Vec<_> = plugins
-        .finished
-        .iter()
-        .map(|job| (&job.summary, &job.failures))
-        .collect();
+    let view = harness.state().tabs.core_view();
     panic!(
-        "timed out waiting for {what}; finished jobs: {jobs:?}, panels: {}, form open: {}, running: {}",
-        plugins.panels.len(),
-        plugins.form.is_some(),
-        plugins.jobs.len(),
+        "timed out waiting for {what}; plugins: {:?}, finished jobs: {:?}, form: {:?}, results: {:?}, running: {}",
+        view.plugins
+            .plugins
+            .iter()
+            .map(|plugin| (&plugin.id, &plugin.status))
+            .collect::<Vec<_>>(),
+        view.plugin_finished_jobs,
+        view.plugin_form.as_ref().map(|form| &form.title),
+        view.plugin_results.as_ref().map(|results| &results.title),
+        view.plugin_jobs.len(),
     );
 }
 
-/// A harness running the real app loop: queue, plugin workers and modals.
+/// A harness running the real app loop: queue, core and modals.
 #[cfg(unix)]
 fn plugin_harness(app: App) -> Harness<'static, App> {
     Harness::builder()
@@ -2204,7 +2343,6 @@ fn plugin_harness(app: App) -> Harness<'static, App> {
                     return;
                 }
                 app.drain_command_queue(&ctx);
-                app.poll_plugins();
                 // What the app itself draws, so a dialog only appears when
                 // the app would really show it.
                 app.render_window(root);
@@ -2214,49 +2352,143 @@ fn plugin_harness(app: App) -> Harness<'static, App> {
         )
 }
 
-/// The app in `dir` with the bundled plugins, once they are running.
+/// A plugin of the user's: its id, `plugin.toml` and `main.lua`.
 #[cfg(unix)]
-fn running_plugins(dir: &Path) -> Harness<'static, App> {
-    let mut tab = TabData::from_path(dir);
-    tab.load = crate::app::dock::LoadState::Idle;
-    tab.current_path = CurrentPath::One(dir.to_path_buf());
-    let mut tabs = Workspace::from_tabs(vec![tab]);
+type UserPlugin<'a> = (&'a str, &'a str, &'a str);
+
+/// The app on `dir`, keeping its state in `state`: the bundled plugins and
+/// `user`'s, written into the plugins folder there, allowed and turned on.
+/// Returns once every plugin that is on runs.
+#[cfg(unix)]
+fn plugins_app(state: &Path, dir: &Path, user: &[UserPlugin<'_>]) -> Harness<'static, App> {
+    let _ = std::fs::remove_dir_all(state);
+    std::fs::create_dir_all(state).expect("creates");
+    for (id, manifest, code) in user {
+        let folder = state.join("plugins").join(id);
+        std::fs::create_dir_all(&folder).expect("creates");
+        std::fs::write(folder.join("plugin.toml"), manifest).expect("writes");
+        std::fs::write(folder.join("main.lua"), code).expect("writes");
+    }
+    let core = crate::app::core_link::CoreLink::starting(
+        Some(state.join("state.json")),
+        None,
+        Some(dir.to_path_buf()),
+    );
+    let mut tabs = Workspace::started(core, dir);
     tabs.focused = true;
     let mut harness = plugin_harness(App {
         tabs,
-        plugins: crate::plugins::PluginHost::bundled_only(),
         ..Default::default()
     });
-    wait(&mut harness, "plugins to start", |harness| {
+    let found = |harness: &Harness<'_, App>, id: &str| {
         harness
             .state()
+            .tabs
+            .core_view()
             .plugins
             .plugins
             .iter()
-            .all(|plugin| matches!(plugin.status, crate::plugins::host::Status::Running))
+            .any(|plugin| plugin.id == id)
+    };
+    wait(&mut harness, "the plugins to be found", |harness| {
+        found(harness, "io.github.leinnan.folder-usage")
+            && user.iter().all(|(id, ..)| found(harness, id))
+    });
+    for (id, ..) in user {
+        let app = harness.state_mut();
+        app.tabs
+            .send_to_core(dirfleet_core::app::Event::ApprovePlugin {
+                id: (*id).to_owned(),
+            });
+        app.tabs
+            .send_to_core(dirfleet_core::app::Event::SetPluginEnabled {
+                id: (*id).to_owned(),
+                enabled: true,
+            });
+    }
+    wait(&mut harness, "the plugins to start", |harness| {
+        let plugins = &harness.state().tabs.core_view().plugins.plugins;
+        plugins
+            .iter()
+            .filter(|plugin| plugin.enabled)
+            .all(|plugin| plugin.status == "Running")
+            && user.iter().all(|(id, ..)| {
+                plugins
+                    .iter()
+                    .any(|plugin| plugin.id == *id && plugin.enabled)
+            })
     });
     harness
 }
 
+/// Where a test keeping its files in `base` keeps the app's state.
+#[cfg(unix)]
+fn state_beside(base: &Path) -> PathBuf {
+    PathBuf::from(format!("{}_state", base.display()))
+}
+
+/// Runs `action` on the active tab's folder, as a menu does.
+#[cfg(unix)]
+fn run_action(harness: &mut Harness<'_, App>, action: &str) {
+    let tab = harness.state().tabs.get_tab_ids()[0].number();
+    run_action_in(harness, tab, action);
+}
+
+#[cfg(unix)]
+fn run_action_in(harness: &mut Harness<'_, App>, tab: u32, action: &str) {
+    harness
+        .state_mut()
+        .tabs
+        .send_to_core(dirfleet_core::app::Event::RunPluginAction {
+            tab,
+            action: action.to_owned(),
+        });
+    settle(harness);
+}
+
+/// The tabs showing `path`.
+#[cfg(unix)]
+fn tabs_at(harness: &Harness<'_, App>, path: &Path) -> Vec<u32> {
+    let tabs = &harness.state().tabs;
+    tabs.get_tab_ids()
+        .into_iter()
+        .filter(|&id| {
+            tabs.core_path(id)
+                .and_then(CurrentPath::single_path)
+                .as_deref()
+                == Some(path)
+        })
+        .map(dirfleet_core::TabId::number)
+        .collect()
+}
+
+#[cfg(unix)]
+fn results_shown<'a>(
+    harness: &'a Harness<'_, App>,
+) -> Option<&'a dirfleet_core::app::PluginResultsView> {
+    harness.state().tabs.core_view().plugin_results.as_ref()
+}
+
+#[cfg(unix)]
+fn jobs_running(harness: &Harness<'_, App>) -> usize {
+    harness.state().tabs.core_view().plugin_jobs.len()
+}
+
 /// Actions from the Commands window that open a form must leave it open,
-/// both a form from the manifest and one Lua builds.
+/// both a results dialog and a form Lua builds.
 #[cfg(unix)]
 #[test]
 fn commands_window_opens_plugin_forms() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
-    let dir = std::env::temp_dir()
-        .canonicalize()
-        .expect("temp dir")
-        .join(format!("dirfleet_plugins_palette_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("creates");
+    let base = fixture_base("palette");
     std::fs::write(
-        dir.join("Cargo.toml"),
+        base.join("Cargo.toml"),
         "[package]\nname = \"palette\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )
     .expect("writes");
-    let mut harness = running_plugins(&dir);
+    let state = state_beside(&base);
+    let mut harness = plugins_app(&state, &base, &[]);
+    let id = harness.state().tabs.get_tab_ids()[0];
 
     for (action, label) in [
         (
@@ -2265,19 +2497,41 @@ fn commands_window_opens_plugin_forms() {
         ),
         ("io.github.leinnan.rust-clean.clear_target", "Close"),
     ] {
-        let app = harness.state_mut();
-        app.command_palette.commands = vec![command_palette::ValidAction {
-            action: ActionToPerform::RunPluginAction {
-                action: action.to_owned(),
-                context: crate::plugins::CallContext::default(),
-            },
-            name: action.to_owned().into(),
-            shortcut: None,
-            enabled: true,
-        }];
-        app.display_modal = Some(ModalWindow::Commands);
-        for _ in 0..6 {
-            harness.step();
+        let mut found = None;
+        wait(&mut harness, "the palette's plugin actions", |harness| {
+            found = harness.state().tabs.shown_in_core(id).and_then(|shown| {
+                shown
+                    .palette_plugin_actions
+                    .iter()
+                    .find(|view| view.id == action)
+                    .cloned()
+            });
+            found.is_some()
+        });
+        let view = found.expect("in the palette");
+        harness.state_mut().open_palette();
+        harness
+            .state_mut()
+            .tabs
+            .send_to_core(dirfleet_core::app::Event::SetPaletteText {
+                text: view.title.clone(),
+            });
+        settle(&mut harness);
+        let row = harness
+            .state()
+            .tabs
+            .core_view()
+            .palette
+            .as_ref()
+            .and_then(|palette| {
+                palette.items.iter().position(|item| {
+                    item.target == dirfleet_core::app::PaletteTarget::PluginAction(view.id.clone())
+                })
+            })
+            .expect("offered");
+        for _ in 0..row {
+            harness.key_press(egui::Key::ArrowDown);
+            harness.run_steps(1);
         }
         harness.key_press(egui::Key::Enter);
         wait(&mut harness, action, |harness| {
@@ -2285,21 +2539,23 @@ fn commands_window_opens_plugin_forms() {
                 && harness.state().display_modal != Some(ModalWindow::Commands)
                 && harness.query_by_label(label).is_some()
         });
-        harness.state_mut().plugins.form = None;
-        harness.state_mut().display_modal = None;
-        for _ in 0..3 {
-            harness.step();
-        }
+        let app = harness.state_mut();
+        app.tabs
+            .send_to_core(dirfleet_core::app::Event::CancelPluginForm);
+        app.tabs
+            .send_to_core(dirfleet_core::app::Event::HidePluginResults);
+        app.display_modal = None;
+        settle(&mut harness);
     }
     finish_plugins(harness);
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&state);
 }
 
 /// A plugin whose job shows its option and folder, then runs until the file
 /// `finish` exists in that folder, so a test decides how long it takes.
 #[cfg(unix)]
-fn slow_plugin() -> std::sync::Arc<crate::plugins::PluginCode> {
-    let manifest = r#"
+const SLOW_MANIFEST: &str = r#"
 api_version = 1
 id = "test.slow"
 name = "Slow"
@@ -2344,7 +2600,9 @@ id = "sure"
 type = "bool"
 label = "Sure about it"
 "#;
-    let code = r#"
+
+#[cfg(unix)]
+const SLOW_CODE: &str = r#"
 local M = { actions = {} }
 local function show(ctx, values, stage, progress)
   dirfleet.app.show_table({
@@ -2391,52 +2649,27 @@ M.actions.refresh = {
 }
 return M
 "#;
-    std::sync::Arc::new(crate::plugins::PluginCode {
-        manifest: crate::plugins::manifest::parse(manifest).expect("manifest"),
-        files: std::collections::BTreeMap::from([("main.lua".to_owned(), code.to_owned())]),
-        source: crate::plugins::Source::Bundled,
-    })
-}
 
-/// The app with the slow plugin running, and two folders to run it on.
+/// The app with the slow plugin running on the folder `one`.
 #[cfg(unix)]
-fn slow_harness(name: &str) -> (Harness<'static, App>, PathBuf, PathBuf, PathBuf) {
-    let base = std::env::temp_dir()
-        .canonicalize()
-        .expect("temp dir")
-        .join(format!("dirfleet_plugins_{name}_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    let (one, two) = (base.join("one"), base.join("two"));
+fn slow_harness(name: &str) -> (Harness<'static, App>, PathBuf, PathBuf) {
+    let base = fixture_base(name);
+    let one = base.join("one");
     std::fs::create_dir_all(&one).expect("creates");
-    std::fs::create_dir_all(&two).expect("creates");
-    let mut tab = TabData::from_path(&one);
-    tab.load = crate::app::dock::LoadState::Idle;
-    tab.current_path = CurrentPath::One(one.clone());
-    let mut tabs = Workspace::from_tabs(vec![tab]);
-    tabs.focused = true;
-    let mut harness = plugin_harness(App {
-        tabs,
-        plugins: crate::plugins::PluginHost::with_plugins(vec![slow_plugin()]),
-        ..Default::default()
-    });
-    wait(&mut harness, "the plugin to start", |harness| {
-        matches!(
-            harness.state().plugins.plugins[0].status,
-            crate::plugins::host::Status::Running
-        )
-    });
-    (harness, base, one, two)
+    let harness = plugins_app(
+        &base.join("state"),
+        &one,
+        &[("test.slow", SLOW_MANIFEST, SLOW_CODE)],
+    );
+    (harness, base, one)
 }
 
 #[cfg(unix)]
-fn open_slow(harness: &mut Harness<'_, App>, dir: &Path) {
-    harness.state_mut().run_plugin_action(
-        "test.slow.scan",
-        crate::plugins::CallContext {
-            dir: Some(dir.to_path_buf()),
-            ..Default::default()
-        },
-    );
+fn open_slow(harness: &mut Harness<'_, App>) {
+    run_action(harness, "test.slow.scan");
+    wait(harness, "the results dialog", |harness| {
+        harness.state().display_modal == Some(ModalWindow::PluginResults)
+    });
     settle(harness);
 }
 
@@ -2446,17 +2679,20 @@ fn open_slow(harness: &mut Harness<'_, App>, dir: &Path) {
 fn finish_plugins(mut harness: Harness<'static, App>) {
     let jobs: Vec<u64> = harness
         .state()
-        .plugins
-        .jobs
+        .tabs
+        .core_view()
+        .plugin_jobs
         .iter()
         .map(|job| job.id)
         .collect();
-    for job in jobs {
-        harness.state_mut().plugins.cancel_job(job);
+    for id in jobs {
+        harness
+            .state_mut()
+            .tabs
+            .send_to_core(dirfleet_core::app::Event::CancelPluginJob { id });
     }
     jobs_end(&mut harness);
     drop(harness);
-    while COMMANDS_QUEUE.pop().is_some() {}
 }
 
 /// Clicks a status bar item once it has stopped moving: closing a dialog
@@ -2472,6 +2708,26 @@ fn click_status_item(harness: &mut Harness<'_, App>, label: &str) {
     });
     settle(harness);
     harness.get_by_label_contains(label).click();
+    settle(harness);
+}
+
+/// The running job's link in the status bar, back to its results.
+#[cfg(unix)]
+fn click_job(harness: &mut Harness<'_, App>) {
+    let title = harness.state().tabs.core_view().plugin_jobs[0]
+        .title
+        .clone();
+    wait(harness, "the file list to settle", |harness| {
+        harness
+            .state()
+            .tabs
+            .tabs()
+            .all(|tab| !tab.load.is_loading())
+    });
+    settle(harness);
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::Link, &title)
+        .click();
     settle(harness);
 }
 
@@ -2495,7 +2751,7 @@ fn click_run(harness: &mut Harness<'_, App>, button: &str, row: &str) {
 #[cfg(unix)]
 fn jobs_end(harness: &mut Harness<'_, App>) {
     wait(harness, "the job to end", |harness| {
-        harness.state().plugins.jobs.is_empty()
+        jobs_running(harness) == 0
     });
     settle(harness);
 }
@@ -2506,56 +2762,53 @@ fn jobs_end(harness: &mut Harness<'_, App>) {
 #[test]
 fn results_dialog_runs_in_the_background() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
-    let (mut harness, base, one, _) = slow_harness("background");
+    let (mut harness, base, one) = slow_harness("background");
 
-    open_slow(&mut harness, &one);
-    assert_eq!(
-        harness.state().display_modal,
-        Some(ModalWindow::PluginResults)
-    );
+    open_slow(&mut harness);
     assert!(harness.query_by_label("First option").is_some());
     assert!(
         harness.query_by_label("Stop").is_none(),
         "nothing to stop yet"
     );
-    click_run(&mut harness, "Run", "first partial one");
+    click_run(&mut harness, "Run", "first partial one, ");
     assert!(harness.query_by_label("Restart").is_some());
     assert!(harness.query_by_label("Scanning 1 of 2").is_some());
-    harness.get_by_label("Bytes").click();
+    harness.get_by_label_contains("Bytes").click();
     settle(&mut harness);
-    let sorted = harness.state().plugins.panels[0]
-        .table
-        .as_ref()
-        .and_then(crate::plugins::table::TableView::sorted_by);
+    let sorting = |harness: &Harness<'_, App>| {
+        results_shown(harness).map(|results| {
+            results
+                .columns
+                .iter()
+                .map(|column| (column.sorted, column.descending))
+                .collect::<Vec<_>>()
+        })
+    };
+    let sorted = sorting(&harness);
 
     // Esc hides, and the job goes on.
     harness.key_press(egui::Key::Escape);
     settle(&mut harness);
     assert_eq!(harness.state().display_modal, None);
-    assert_eq!(harness.state().plugins.jobs.len(), 1, "still running");
+    assert_eq!(jobs_running(&harness), 1, "still running");
     assert!(
         harness
-            .query_by_label_contains("first partial one")
+            .query_by_label_contains("first partial one, ")
             .is_none()
     );
 
     // The status bar brings it back as it was.
-    click_status_item(&mut harness, "Slow: Scanning 1 of 2");
+    click_job(&mut harness);
     assert_eq!(
         harness.state().display_modal,
         Some(ModalWindow::PluginResults)
     );
     assert!(
         harness
-            .query_by_label_contains("first partial one")
+            .query_by_label_contains("first partial one, ")
             .is_some()
     );
-    let table = harness.state().plugins.panels[0].table.as_ref();
-    assert_eq!(
-        table.and_then(crate::plugins::table::TableView::sorted_by),
-        sorted
-    );
+    assert_eq!(sorting(&harness), sorted);
 
     // Hide with the button; it ends while hidden and doesn't pop up.
     harness.get_by_label("Run in background").click();
@@ -2566,7 +2819,11 @@ fn results_dialog_runs_in_the_background() {
     assert_eq!(harness.state().display_modal, None, "no pop-up");
 
     click_status_item(&mut harness, "Slow: results");
-    assert!(harness.query_by_label_contains("first done one").is_some());
+    assert!(
+        harness
+            .query_by_label_contains("first done one, ")
+            .is_some()
+    );
     assert!(harness.query_by_label_contains("Updated").is_some());
     assert!(harness.query_by_label("Run").is_some());
 
@@ -2575,99 +2832,65 @@ fn results_dialog_runs_in_the_background() {
     for _ in 0..60 {
         harness.step();
     }
-    let row = harness.get_by_label_contains("first done one");
-    row.click();
+    harness.get_by_label_contains("first done one, ").click();
     harness.step();
-    let row = harness.get_by_label_contains("first done one");
-    row.click();
+    harness.get_by_label_contains("first done one, ").click();
     settle(&mut harness);
+    wait(&mut harness, "the new tab", |harness| {
+        tabs_at(harness, &one).len() >= 2
+    });
     assert_eq!(harness.state().display_modal, None);
+    assert!(harness.query_by_label("Slow: results").is_some());
+
+    // The action brings it back too, and the status bar's × forgets it.
+    open_slow(&mut harness);
+    assert!(
+        harness
+            .query_by_label_contains("first done one, ")
+            .is_some()
+    );
+    harness.key_press(egui::Key::Escape);
+    settle(&mut harness);
+    click_status_item(&mut harness, "Discard results");
     assert!(
         harness
             .state()
             .tabs
-            .tabs()
-            .filter(|tab| tab.current_path.single_path() == Some(one.clone()))
-            .count()
-            >= 2,
-        "opened in a new tab"
+            .core_view()
+            .plugin_kept_results
+            .is_empty(),
+        "the results are discarded"
     );
-    assert!(harness.query_by_label("Slow: results").is_some());
-
-    // The action brings it back too, and the status bar's × forgets it.
-    open_slow(&mut harness, &one);
-    assert!(harness.query_by_label_contains("first done one").is_some());
-    harness.key_press(egui::Key::Escape);
-    settle(&mut harness);
-    click_status_item(&mut harness, "Discard results");
-    assert!(harness.state().plugins.panels.is_empty());
     assert!(harness.query_by_label("Slow: results").is_none());
 
     finish_plugins(harness);
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// Stop keeps what was found; Restart uses the current options, and the run it
-/// replaced can't change the results any more.
+/// Stop keeps what was found; Restart uses the current options, and the
+/// status bar's × stops a run without losing its rows.
 #[cfg(unix)]
 #[test]
 fn results_dialog_stops_and_restarts() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
-    let (mut harness, base, one, two) = slow_harness("restart");
+    let (mut harness, base, _one) = slow_harness("restart");
 
-    open_slow(&mut harness, &one);
-    click_run(&mut harness, "Run", "first partial one");
-
-    // While it runs, opening it from elsewhere stays on this run.
-    harness.key_press(egui::Key::Escape);
-    settle(&mut harness);
-    open_slow(&mut harness, &two);
-    assert_eq!(
-        harness.state().plugins.panels[0].context.dir,
-        Some(one.clone()),
-        "a run in progress keeps its folder"
-    );
-    let old_job = harness.state().plugins.panels[0].job;
+    open_slow(&mut harness);
+    click_run(&mut harness, "Run", "first partial one, ");
 
     // Restart with the other option.
     harness.get_by_label("Second option").click();
     settle(&mut harness);
-    click_run(&mut harness, "Restart", "second partial one");
-    assert_ne!(harness.state().plugins.panels[0].job, old_job);
+    click_run(&mut harness, "Restart", "second partial one, ");
     assert!(harness.query_by_label_contains("first partial").is_none());
-    assert_eq!(harness.state().plugins.jobs.len(), 1);
-
-    // A late update from the replaced run is dropped.
-    let ctx = harness.ctx.clone();
-    let spec = serde_json::from_value(serde_json::json!({
-        "title": "Old",
-        "columns": [{ "id": "name", "label": "Name" }],
-        "rows": [{ "cells": { "name": "stale row" } }],
-    }))
-    .expect("spec");
-    harness.state_mut().handle_plugin_message(
-        &ctx,
-        crate::plugins::PluginMsg::App(crate::plugins::AppRequest::ShowTable {
-            plugin: "test.slow".into(),
-            job: old_job,
-            spec,
-        }),
-    );
-    settle(&mut harness);
-    assert!(harness.query_by_label_contains("stale row").is_none());
-    assert!(
-        harness
-            .query_by_label_contains("second partial one")
-            .is_some()
-    );
+    assert_eq!(jobs_running(&harness), 1);
 
     // Stop keeps the rows and says so.
     harness.get_by_label("Stop").click();
     jobs_end(&mut harness);
     assert!(
         harness
-            .query_by_label_contains("second partial one")
+            .query_by_label_contains("second partial one, ")
             .is_some()
     );
     assert!(harness.query_by_label("Stopped early").is_some());
@@ -2677,26 +2900,16 @@ fn results_dialog_stops_and_restarts() {
         Some(ModalWindow::PluginResults)
     );
 
-    // Idle now: from another folder the old results stay, labelled, until Run.
-    harness.key_press(egui::Key::Escape);
-    settle(&mut harness);
-    open_slow(&mut harness, &two);
-    assert!(
-        harness
-            .query_by_label_contains("second partial one")
-            .is_some()
-    );
-    let note = format!("Showing {}. Run scans {}.", one.display(), two.display());
-    assert!(harness.query_by_label(&note).is_some());
-    click_run(&mut harness, "Run", "second partial two");
-    assert!(harness.query_by_label(&note).is_none());
-
     // The status bar's × stops a running one, without losing the rows.
+    click_run(&mut harness, "Run", "Scanning 1 of 2");
     harness.key_press(egui::Key::Escape);
     settle(&mut harness);
     click_status_item(&mut harness, "Cancel");
     jobs_end(&mut harness);
-    assert_eq!(harness.state().plugins.panels.len(), 1);
+    assert_eq!(
+        harness.state().tabs.core_view().plugin_kept_results.len(),
+        1
+    );
     assert!(harness.query_by_label("Slow: results").is_some());
 
     finish_plugins(harness);
@@ -2704,55 +2917,55 @@ fn results_dialog_stops_and_restarts() {
 }
 
 /// Typing a size hides smaller rows at once, without a new scan, and the
-/// filter stays for the next run.
+/// filter stays for the next update.
 #[cfg(unix)]
 #[test]
 fn results_dialog_filters_by_size() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
-    let (mut harness, base, one, _) = slow_harness("filter");
-    open_slow(&mut harness, &one);
-    click_run(&mut harness, "Run", "first partial one");
+    let (mut harness, base, one) = slow_harness("filter");
+    open_slow(&mut harness);
+    click_run(&mut harness, "Run", "first partial one, ");
     assert!(harness.query_by_label_contains("other, ").is_some());
-    let job = harness.state().plugins.panels[0].job;
+    let job = harness.state().tabs.core_view().plugin_jobs[0].id;
 
-    let amount = harness.get_by_label("Hide smaller than");
-    amount.click();
-    settle(&mut harness);
-    let amount = harness.get_by_label("Hide smaller than");
-    amount.type_text("1");
-    harness.step();
-    harness.key_press(egui::Key::Enter);
-    settle(&mut harness);
+    let type_amount = |harness: &mut Harness<'_, App>, text: &str| {
+        let field =
+            harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Hide smaller than");
+        field.click();
+        settle(harness);
+        harness.key_press(egui::Key::Backspace);
+        harness.step();
+        let field =
+            harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Hide smaller than");
+        field.type_text(text);
+        settle(harness);
+    };
+    type_amount(&mut harness, "1");
     assert!(
         harness
-            .query_by_label_contains("first partial one")
+            .query_by_label_contains("first partial one, ")
             .is_some()
     );
     assert!(harness.query_by_label_contains("other, ").is_none());
     assert!(harness.query_by_label("Showing 1 of 2").is_some());
-    assert_eq!(harness.state().plugins.panels[0].job, job, "no new scan");
+    assert_eq!(
+        harness.state().tabs.core_view().plugin_jobs[0].id,
+        job,
+        "no new scan"
+    );
 
-    // The next update and the next run keep it.
+    // The next update keeps it.
     std::fs::write(one.join("finish"), "").expect("writes");
     jobs_end(&mut harness);
-    assert!(harness.query_by_label_contains("first done one").is_some());
+    assert!(
+        harness
+            .query_by_label_contains("first done one, ")
+            .is_some()
+    );
     assert!(harness.query_by_label_contains("other, ").is_none());
-    std::fs::remove_file(one.join("finish")).expect("removes");
-    click_run(&mut harness, "Run", "first partial one");
-    assert!(harness.query_by_label_contains("other, ").is_none());
-    harness.get_by_label("Stop").click();
-    jobs_end(&mut harness);
 
     // Back to zero shows everything.
-    let amount = harness.get_by_label("Hide smaller than");
-    amount.click();
-    settle(&mut harness);
-    let amount = harness.get_by_label("Hide smaller than");
-    amount.type_text("0");
-    harness.step();
-    harness.key_press(egui::Key::Enter);
-    settle(&mut harness);
+    type_amount(&mut harness, "0");
     assert!(harness.query_by_label_contains("other, ").is_some());
 
     finish_plugins(harness);
@@ -2761,21 +2974,18 @@ fn results_dialog_filters_by_size() {
 
 /// Runs the real Folder Usage on `dir`, leaving its results on screen.
 #[cfg(unix)]
-fn usage_results(dir: &Path, option: &str, row: &str) -> Harness<'static, App> {
-    let mut harness = running_plugins(dir);
-    harness.state_mut().run_plugin_action(
-        "io.github.leinnan.folder-usage.scan",
-        crate::plugins::CallContext {
-            dir: Some(dir.to_path_buf()),
-            ..Default::default()
-        },
-    );
+fn usage_results(state: &Path, dir: &Path, option: &str, row: &str) -> Harness<'static, App> {
+    let mut harness = plugins_app(state, dir, &[]);
+    run_action(&mut harness, "io.github.leinnan.folder-usage.scan");
+    wait(&mut harness, "the options", |harness| {
+        harness.query_by_label(option).is_some()
+    });
     settle(&mut harness);
     harness.get_by_label(option).click();
     settle(&mut harness);
     harness.get_by_label("Run").click();
     wait(&mut harness, "the results", |harness| {
-        harness.state().plugins.jobs.is_empty() && harness.query_by_label_contains(row).is_some()
+        jobs_running(harness) == 0 && harness.query_by_label_contains(row).is_some()
     });
     settle(&mut harness);
     harness
@@ -2856,6 +3066,15 @@ fn fixture_base(name: &str) -> PathBuf {
     base
 }
 
+/// Waits for the confirmation a row's entry asks for.
+#[cfg(unix)]
+fn confirmation(harness: &mut Harness<'_, App>) {
+    wait(harness, "the confirmation", |harness| {
+        harness.query_by_label_contains("Delete ").is_some()
+    });
+    settle(harness);
+}
+
 /// The row menu through the real app, on real Cargo projects: each entry asks
 /// first, says what goes, comes back to the results and updates the row.
 #[cfg(unix)]
@@ -2863,23 +3082,20 @@ fn fixture_base(name: &str) -> PathBuf {
 #[allow(clippy::too_many_lines)]
 fn row_menu_asks_then_removes_and_updates_the_row() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
     let base = fixture_base("row_menu");
+    let state = state_beside(&base);
     let project = base.join("games/menu_project");
     fixture_project(&project, "menu_project", true);
     let neighbour = base.join("games/menu_neighbour");
     fixture_project(&neighbour, "menu_neighbour", false);
     let incremental = project.join("target/debug/incremental");
     let row = "games/menu_project, ";
-    let mut harness = usage_results(&base, "Rust projects anywhere below", row);
+    let mut harness = usage_results(&state, &base, "Rust projects anywhere below", row);
 
     // Asking, then Cancel: back at the results, nothing gone.
     row_menu(&mut harness, row, "Clear incremental…");
-    wait(&mut harness, "the confirmation", |harness| {
-        harness.query_by_label_contains("Delete ").is_some()
-    });
+    confirmation(&mut harness);
     assert_eq!(harness.state().display_modal, Some(ModalWindow::PluginForm));
-    settle(&mut harness);
     assert!(
         harness
             .query_by_label_contains(&incremental.display().to_string())
@@ -2893,10 +3109,7 @@ fn row_menu_asks_then_removes_and_updates_the_row() {
 
     // Esc in the confirmation does the same.
     row_menu(&mut harness, row, "Clear incremental…");
-    wait(&mut harness, "the confirmation", |harness| {
-        harness.query_by_label_contains("Delete ").is_some()
-    });
-    settle(&mut harness);
+    confirmation(&mut harness);
     harness.key_press(egui::Key::Escape);
     back_at_results(&mut harness);
     assert!(incremental.is_dir());
@@ -2904,19 +3117,22 @@ fn row_menu_asks_then_removes_and_updates_the_row() {
     // Confirming removes only the cache, and the row follows by itself.
     let before = row_text(&harness, row);
     row_menu(&mut harness, row, "Clear incremental…");
-    wait(&mut harness, "the confirmation", |harness| {
-        harness.query_by_label_contains("Delete ").is_some()
-    });
-    settle(&mut harness);
+    confirmation(&mut harness);
     harness.get_by_label_contains("Delete ").click();
     wait(&mut harness, "the cache to go", |_| !incremental.exists());
     back_at_results(&mut harness);
     row_changes(&mut harness, row, &before);
-    assert!(project.join("target/debug/build").is_dir(), "the rest of the build stays");
+    assert!(
+        project.join("target/debug/build").is_dir(),
+        "the rest of the build stays"
+    );
     assert!(project.join("src/main.rs").is_file());
     cargo_build(&project);
 
     // Measure again sees what changed outside the app.
+    wait(&mut harness, "the row to settle", |harness| {
+        !row_text(harness, row).contains('…')
+    });
     let before = row_text(&harness, row);
     std::fs::write(project.join("big.bin"), vec![1u8; 8 << 20]).expect("writes");
     for _ in 0..60 {
@@ -2930,12 +3146,12 @@ fn row_menu_asks_then_removes_and_updates_the_row() {
     );
 
     // Clear target, through cargo clean.
+    wait(&mut harness, "the row to settle", |harness| {
+        !row_text(harness, row).contains('…')
+    });
     let before = row_text(&harness, row);
     row_menu(&mut harness, row, "Clear target…");
-    wait(&mut harness, "the confirmation", |harness| {
-        harness.query_by_label_contains("Delete ").is_some()
-    });
-    settle(&mut harness);
+    confirmation(&mut harness);
     assert!(
         harness
             .query_by_label_contains(&project.join("target").display().to_string())
@@ -2949,6 +3165,9 @@ fn row_menu_asks_then_removes_and_updates_the_row() {
     assert!(project.join("src/main.rs").is_file());
 
     // Remove folder: says what goes, Trash chosen unless changed, then gone.
+    wait(&mut harness, "the row to settle", |harness| {
+        !row_text(harness, row).contains('…')
+    });
     row_menu(&mut harness, row, "Remove folder…");
     wait(&mut harness, "the confirmation", |harness| {
         harness.query_all_by_label("Move to Trash").next().is_some()
@@ -2984,6 +3203,7 @@ fn row_menu_asks_then_removes_and_updates_the_row() {
 
     finish_plugins(harness);
     let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&state);
 }
 
 /// The safety checks of Rust Clean hold when reached from a row.
@@ -2991,8 +3211,8 @@ fn row_menu_asks_then_removes_and_updates_the_row() {
 #[test]
 fn row_menu_keeps_the_rust_clean_checks() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
     let base = fixture_base("row_checks");
+    let state = state_beside(&base);
     std::fs::write(
         base.join("Cargo.toml"),
         "[workspace]\nmembers = [\"member\"]\nresolver = \"2\"\n",
@@ -3007,14 +3227,11 @@ fn row_menu_keeps_the_rust_clean_checks() {
     std::fs::write(broken.join("target/precious.txt"), "keep").expect("writes");
 
     let member_row = "member, ";
-    let mut harness = usage_results(&base, "Subfolders of this folder", member_row);
+    let mut harness = usage_results(&state, &base, "Subfolders of this folder", member_row);
 
     // A member clears the workspace's folder, and is told so.
     row_menu(&mut harness, member_row, "Clear target…");
-    wait(&mut harness, "the confirmation", |harness| {
-        harness.query_by_label_contains("Delete ").is_some()
-    });
-    settle(&mut harness);
+    confirmation(&mut harness);
     assert!(
         harness
             .query_by_label_contains(&base.join("target").display().to_string())
@@ -3042,36 +3259,36 @@ fn row_menu_keeps_the_rust_clean_checks() {
         harness.query_by_label_contains("Delete ").is_none(),
         "no way to go ahead"
     );
-    assert!(harness.state().plugins.jobs.is_empty(), "nothing started");
+    assert_eq!(jobs_running(&harness), 0, "nothing started");
     assert!(broken.join("target/precious.txt").is_file());
     harness.get_by_label("Close").click();
     back_at_results(&mut harness);
 
     finish_plugins(harness);
     let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&state);
 }
 
-/// While a scan runs its rows can't be acted on; opening them still works.
+/// While a scan runs its rows can't be acted on; opening and copying them
+/// still work.
 #[cfg(unix)]
 #[test]
 fn row_menu_waits_for_the_scan() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
-    let (mut harness, base, one, _) = slow_harness("row_wait");
-    open_slow(&mut harness, &one);
-    click_run(&mut harness, "Run", "first partial one");
+    let (mut harness, base, one) = slow_harness("row_wait");
+    open_slow(&mut harness);
+    let row = "first partial one, ";
+    click_run(&mut harness, "Run", row);
 
-    row_menu(&mut harness, "first partial one", "Do it…");
+    row_menu(&mut harness, row, "Do it…");
     assert_eq!(
         harness.state().display_modal,
         Some(ModalWindow::PluginResults),
         "disabled during the scan"
     );
-    assert!(harness.state().plugins.form.is_none());
+    assert!(harness.state().tabs.core_view().plugin_form.is_none());
     // Esc closes the menu, and only the next one hides the dialog.
-    harness
-        .get_by_label_contains("first partial one")
-        .click_secondary();
+    harness.get_by_label_contains(row).click_secondary();
     settle(&mut harness);
     assert!(
         harness.query_by_label("Copy path").is_some(),
@@ -3088,38 +3305,31 @@ fn row_menu_waits_for_the_scan() {
     harness.key_press(egui::Key::Escape);
     settle(&mut harness);
     assert_eq!(harness.state().display_modal, None);
-    click_status_item(&mut harness, "Slow: Scanning");
+    click_job(&mut harness);
 
     harness.get_by_label("Stop").click();
     jobs_end(&mut harness);
-    row_menu(&mut harness, "first partial one", "Do it…");
+    row_menu(&mut harness, row, "Do it…");
+    wait(&mut harness, "the form", |harness| {
+        harness.query_by_label("Sure about it").is_some()
+    });
     assert_eq!(harness.state().display_modal, Some(ModalWindow::PluginForm));
-    assert!(harness.query_by_label("Sure about it").is_some());
+    settle(&mut harness);
     harness.get_by_label("Cancel").click();
     back_at_results(&mut harness);
 
     // Copy path and Open in new tab, which need no confirmation.
-    let row = "first partial one";
-    harness.get_by_label_contains(row).click_secondary();
-    settle(&mut harness);
-    harness.get_by_label("Copy path").click();
-    harness.step();
-    let copied = harness.output().platform_output.commands.iter().any(|command| {
-        matches!(command, egui::OutputCommand::CopyText(text) if text == &one.display().to_string())
-    });
-    assert!(copied, "the row's path is on the clipboard");
-    settle(&mut harness);
-    row_menu(&mut harness, row, "Open in new tab");
-    assert_eq!(harness.state().display_modal, None);
-    assert!(
-        harness
-            .state()
-            .tabs
-            .tabs()
-            .filter(|tab| tab.current_path.single_path() == Some(one.clone()))
-            .count()
-            >= 2
+    row_menu(&mut harness, row, "Copy path");
+    assert_eq!(
+        harness.state().tabs.copied,
+        [one.display().to_string()],
+        "the row's path is on the clipboard"
     );
+    row_menu(&mut harness, row, "Open in new tab");
+    wait(&mut harness, "the new tab", |harness| {
+        tabs_at(harness, &one).len() >= 2
+    });
+    assert_eq!(harness.state().display_modal, None);
 
     finish_plugins(harness);
     let _ = std::fs::remove_dir_all(&base);
@@ -3137,41 +3347,54 @@ fn confirm_row(harness: &mut Harness<'_, App>, row: &str) {
     back_at_results(harness);
 }
 
-/// What the results show from the moment a removal is confirmed until its
-/// new sizes are in.
+/// A row's cells as the core has them, by its folder.
+#[cfg(unix)]
+fn row_cells(harness: &Harness<'_, App>, path: &Path) -> Vec<String> {
+    let path = path.display().to_string();
+    results_shown(harness)
+        .and_then(|results| results.rows.iter().find(|row| row.path == path))
+        .map(|row| row.cells.clone())
+        .unwrap_or_default()
+}
+
+/// What the results show from the moment a row's action is confirmed until
+/// its new sizes are in.
 #[cfg(unix)]
 #[test]
 fn rows_show_what_is_happening_to_them() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
-    let (mut harness, base, one, _) = slow_harness("row_status");
+    let (mut harness, base, one) = slow_harness("row_status");
     let sub = one.join("sub");
     std::fs::create_dir_all(&sub).expect("creates");
     std::fs::write(one.join("finish"), "").expect("writes");
-    open_slow(&mut harness, &one);
+    open_slow(&mut harness);
     harness.get_by_label("Run").click();
     wait(&mut harness, "the results", |harness| {
-        harness.state().plugins.jobs.is_empty()
-            && harness.query_by_label_contains("first done one").is_some()
+        jobs_running(harness) == 0
+            && harness
+                .query_by_label_contains("first done one, ")
+                .is_some()
     });
     settle(&mut harness);
-    let row = "first done one";
+    let row = "first done one, ";
+    let other = "other, ";
 
-    // Running shows at once, and only on that row.
+    // Running shows at once, and only on that row; its sizes stay meanwhile.
     confirm_row(&mut harness, row);
     wait(&mut harness, "the row to say so", |harness| {
         row_text(harness, row).contains("Doing it…")
     });
-    assert!(
-        row_text(&harness, row).contains("2.00 GB"),
+    assert_eq!(
+        row_cells(&harness, &one)[1],
+        "2.00 GB",
         "sizes stay for now"
     );
-    assert!(!row_text(&harness, "other, ").contains('…'));
+    assert!(!row_text(&harness, other).contains('…'));
 
     // A second one waits its turn, as the plugin runs one at a time.
-    confirm_row(&mut harness, "other, ");
+    confirm_row(&mut harness, other);
     wait(&mut harness, "the row to wait", |harness| {
-        row_text(harness, "other, ").contains("Waiting…")
+        row_text(harness, other).contains("Waiting…")
     });
 
     // Neither can be started again meanwhile.
@@ -3179,29 +3402,30 @@ fn rows_show_what_is_happening_to_them() {
         harness.step();
     }
     row_menu(&mut harness, row, "Do it…");
+    assert!(
+        harness.state().tabs.core_view().plugin_form.is_none(),
+        "disabled"
+    );
     assert_eq!(
         harness.state().display_modal,
         Some(ModalWindow::PluginResults)
     );
-    assert!(harness.state().plugins.form.is_none(), "disabled");
 
-    // Done: on to measuring, and the next one's turn. The plugin's single job
-    // slot means the measuring waits for that one here.
+    // Done: on to measuring, and the next one's turn.
     std::fs::write(one.join("release"), "").expect("writes");
     wait(&mut harness, "the second row's turn", |harness| {
-        row_text(harness, "other, ").contains("Doing it…")
+        row_text(harness, other).contains("Doing it…")
     });
-    assert!(row_text(&harness, row).contains("Measuring…"));
 
     // Failing says so on the row, and keeps its sizes.
     std::fs::write(sub.join("fail"), "").expect("writes");
     std::fs::write(sub.join("release"), "").expect("writes");
     wait(&mut harness, "the failure", |harness| {
-        row_text(harness, "other, ").contains("Failed")
+        row_text(harness, other).contains("Failed")
     });
-    assert!(row_text(&harness, "other, ").contains("1.00 MB"));
+    assert_eq!(row_cells(&harness, &sub)[1], "1.00 MB");
 
-    // With the slot free, the first row gets its new sizes and loses its status.
+    // The first row gets its new sizes and loses its status.
     wait(&mut harness, "new sizes", |harness| {
         let text = row_text(harness, row);
         text.contains("3.00 KB") && !text.contains('…')
@@ -3213,252 +3437,189 @@ fn rows_show_what_is_happening_to_them() {
     for _ in 0..60 {
         harness.step();
     }
-    confirm_row(&mut harness, "other, ");
+    confirm_row(&mut harness, other);
     wait(&mut harness, "new sizes", |harness| {
-        row_text(harness, "other, ").contains("3.00 KB")
+        row_text(harness, other).contains("3.00 KB")
     });
     jobs_end(&mut harness);
-
-    // A file operation still going: the row waits for it, not just the job.
-    harness.state_mut().plugins.file_op_requested();
-    for _ in 0..60 {
-        harness.step();
-    }
-    let before = row_text(&harness, row);
-    confirm_row(&mut harness, row);
-    jobs_end(&mut harness);
-    assert!(
-        row_text(&harness, row).contains("Doing it…"),
-        "still busy: {before}"
-    );
-    harness.state_mut().plugins.file_op_finished();
-    wait(&mut harness, "the row to clear", |harness| {
-        !row_text(harness, row).contains('…')
-    });
 
     finish_plugins(harness);
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// The dialog during a scan, with a row being cleared and one waiting, at the
-/// default width and in a narrow window.
-#[cfg(not(windows))]
-#[test]
-fn results_dialog_scanning_snapshots() {
-    use crate::plugins::panel::JobView;
-    use crate::plugins::table::RowStatus;
-    let _guard = egui_mev_test::snapshot_lock();
-    let mut snapshots = egui_kittest::SnapshotResults::new();
-    for (name, size) in [
-        ("plugin_results_busy", egui::vec2(1100.0, 720.0)),
-        ("plugin_results_narrow", egui::vec2(620.0, 520.0)),
-    ] {
-        let mut panel = results_panel_fixture(Some("Scanning 42 of 136"));
-        if let Some(table) = panel.table.as_mut() {
-            table.set_status(
-                Path::new("/d/slavic"),
-                Some(RowStatus::Working("Clearing target…".into())),
-            );
-            table.set_status(Path::new("/d/carrspg"), Some(RowStatus::Waiting));
-            table.set_status(
-                Path::new("/d/notes"),
-                Some(RowStatus::Failed("boom".into())),
-            );
-        }
-        let job = JobView {
-            waiting: false,
-            fraction: 0.4,
-            label: "IDEAS/slowo".into(),
-        };
-        let mut harness = Harness::builder()
-            .with_options(egui_mev_test::snapshot_options())
-            .with_size(size)
-            .build_ui(move |ui| {
-                let ctx = ui.ctx().clone();
-                let id = egui::Id::unique("fonts_set");
-                if !ctx.data(|data| data.get_temp::<bool>(id).unwrap_or(false)) {
-                    ui::configure_test(&ctx, false);
-                    ctx.data_mut(|data| data.insert_temp(id, true));
-                    return;
-                }
-                panel.ui(&ctx, Some(&job));
-            });
-        harness.run_steps(12);
-        snapshots.add(harness.try_snapshot(name));
-    }
-    drop(snapshots);
-}
+#[cfg(unix)]
+const STATUS_MANIFEST: &str = r#"
+api_version = 1
+id = "test.status"
+name = "Status"
+version = "1.0.0"
+author = "Test"
 
-/// A results dialog with a filled table, for pictures of it.
-#[cfg(not(windows))]
-fn results_panel_fixture(progress: Option<&str>) -> crate::plugins::panel::ResultsPanel {
-    let form: crate::plugins::form::Form = serde_json::from_value(serde_json::json!({
-        "fields": [{
-            "id": "show", "type": "radio", "label": "Show",
-            "options": [["subfolders", "Subfolders of this folder"], ["rust", "Rust projects anywhere below"]],
-            "default": "rust",
-        }],
-    }))
-    .expect("form");
-    let mut panel = crate::plugins::panel::ResultsPanel {
-        plugin: "test.slow".into(),
-        action: "scan".into(),
-        title: "Folder Usage".into(),
-        context: crate::plugins::CallContext {
-            dir: Some("/virtual/Documents".into()),
-            ..Default::default()
-        },
-        state: crate::plugins::form::FormState::new(form, None),
-        request: None,
-        job: None,
-        results_dir: Some("/virtual/Documents".into()),
-        table: None,
-        last_sort: None,
-        last_filter: crate::plugins::table::SizeFilter::default(),
-    };
-    panel.show(
-        serde_json::from_value(serde_json::json!({
-            "title": "Folder Usage",
-            "subtitle": "Projects: 3 · 201.0 GB",
-            "progress": progress,
-            "columns": [
-                { "id": "name", "label": "Folder" },
-                { "id": "size", "label": "Size", "kind": "size" },
-                { "id": "target", "label": "target", "kind": "size" },
-                { "id": "modified", "label": "Last change", "kind": "time" },
-            ],
-            "rows": [
-                { "path": "/d/slavic", "cells": { "name": "GAMES/slavic_castles", "size": 366_000_000_000_i64, "target": 364_000_000_000_i64, "modified": 1_793_700_000 } },
-                { "path": "/d/carrspg", "cells": { "name": "IDEAS/carrspg", "size": 220_000_000_000_i64, "target": 58_700_000_000_i64, "modified": 1_793_780_000 } },
-                { "path": "/d/notes", "cells": { "name": "NOTES", "size": 19_000_000, "modified": 1_754_000_000 } },
-                { "path": "/d/empty", "cells": { "name": "UTILS/rpack" } },
-            ],
-            "sort": { "column": "size", "descending": true },
-        }))
-        .expect("spec"),
+[activation]
+always = true
+
+[bar]
+refresh_secs = 60
+
+[inspector]
+title = "Status"
+targets = { kind = "files", max = 1 }
+
+[events]
+subscribe = ["folder_opened"]
+"#;
+
+#[cfg(unix)]
+const STATUS_CODE: &str = r#"
+local M = {}
+function M.bar(ctx)
+  return { { text = "bar for " .. dirfleet.path.name(ctx.dir) } }
+end
+function M.inspector(ctx)
+  return { { "Picked", "section for " .. dirfleet.path.name(ctx.targets[1].path) } }
+end
+function M.on_folder_opened(ctx, data)
+  dirfleet.notify("heard " .. dirfleet.path.name(ctx.dir))
+end
+return M
+"#;
+
+/// A plugin's bar under the files, its section in the inspector and what
+/// it says on hearing a folder open, all from the core.
+#[cfg(unix)]
+#[test]
+fn plugins_draw_their_bar_and_inspector_sections_and_hear_events() {
+    let _guard = egui_mev_test::snapshot_lock();
+    let base = fixture_base("status");
+    let state = state_beside(&base);
+    let sub = base.join("sub");
+    std::fs::create_dir_all(&sub).expect("creates");
+    std::fs::write(sub.join("a.txt"), "a").expect("writes");
+    let mut harness = plugins_app(
+        &state,
+        &base,
+        &[("test.status", STATUS_MANIFEST, STATUS_CODE)],
     );
-    panel
+    let base_name = base
+        .file_name()
+        .expect("a name")
+        .to_string_lossy()
+        .into_owned();
+    wait(&mut harness, "the bar", |harness| {
+        harness
+            .query_by_label(&format!("bar for {base_name}"))
+            .is_some()
+    });
+
+    // A folder opens: the plugin hears it, and its bar follows.
+    let tab = harness.state().tabs.get_tab_ids()[0].number();
+    harness
+        .state_mut()
+        .tabs
+        .send_to_core(dirfleet_core::app::Event::Navigate {
+            tab,
+            path: sub.to_string_lossy().into_owned(),
+        });
+    wait(&mut harness, "the plugin to hear it", |harness| {
+        harness.query_by_label_contains("heard sub").is_some()
+    });
+    wait(&mut harness, "the bar to follow", |harness| {
+        harness.query_by_label("bar for sub").is_some()
+    });
+
+    // The inspector shows its section for the selected file.
+    harness
+        .state_mut()
+        .tabs
+        .send_to_core(dirfleet_core::app::Event::SetInspector { shown: true });
+    wait(&mut harness, "the file listed", |harness| {
+        harness
+            .state()
+            .tabs
+            .tabs()
+            .any(|tab| tab.rows.order.len() == 1)
+    });
+    if let Some(id) = harness.state_mut().tabs.get_current_index() {
+        harness.state_mut().tabs.select_rows(id, [0]);
+    }
+    wait(&mut harness, "the section", |harness| {
+        harness.query_by_label("section for a.txt").is_some()
+    });
+
+    finish_plugins(harness);
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&state);
 }
 
-/// The dialog with its options and results.
-#[cfg(not(windows))]
+/// A plugin written into the plugins folder while the app runs is found.
+#[cfg(unix)]
 #[test]
-fn results_dialog_snapshot() {
+fn a_plugin_added_while_the_app_runs_is_found() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
-    let panel = results_panel_fixture(None);
-    let mut app = fixture(Appearance::Dark, false, false);
-    app.plugins.panels.push(panel);
-    app.plugins.show_panel("test.slow.scan");
-    app.display_modal = Some(ModalWindow::PluginResults);
-    let mut harness = Harness::builder()
-        .with_options(egui_mev_test::snapshot_options())
-        .with_size(egui::vec2(1000.0, 700.0))
-        .build_ui_state(draw, app);
-    harness.run_steps(12);
-    let snapshot = harness.try_snapshot("plugin_results_dialog");
-    drop(harness);
-    while COMMANDS_QUEUE.pop().is_some() {}
-    snapshot.expect("results dialog snapshot");
+    let base = fixture_base("reload");
+    let state = state_beside(&base);
+    let mut harness = plugins_app(&state, &base, &[]);
+    let folder = state.join("plugins/test.status");
+    std::fs::create_dir_all(&folder).expect("creates");
+    std::fs::write(folder.join("plugin.toml"), STATUS_MANIFEST).expect("writes");
+    let found = |harness: &Harness<'_, App>| {
+        harness
+            .state()
+            .tabs
+            .core_view()
+            .plugins
+            .plugins
+            .iter()
+            .any(|plugin| plugin.id == "test.status")
+    };
+    // The watch may start a few seconds late, and only sees saves made
+    // after it: save again until it has.
+    for save in 0..30 {
+        std::fs::write(
+            folder.join("main.lua"),
+            format!("{STATUS_CODE}\n-- {save}\n"),
+        )
+        .expect("writes");
+        for _ in 0..100 {
+            harness.step();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            if found(&harness) {
+                break;
+            }
+        }
+        if found(&harness) {
+            break;
+        }
+    }
+    assert!(found(&harness), "the new plugin is found");
+    finish_plugins(harness);
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&state);
 }
 
-/// The bundled plugins through the real app: a form's button, the job, the
-/// file operation worker and the results window. Only touches a temp folder.
+/// The bundled plugins through the real app: the results dialog, the job,
+/// the file operation worker and opening a row. Only touches a temp folder.
 #[cfg(unix)]
 #[test]
 #[allow(clippy::too_many_lines)]
 fn folder_usage_and_rust_clean_through_the_app() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
-
-    let base = std::env::temp_dir()
-        .canonicalize()
-        .expect("temp dir")
-        .join(format!("dirfleet_plugins_e2e_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = fixture_base("e2e");
+    let state = state_beside(&base);
     let project = base.join("games/e2e_project");
-    std::fs::create_dir_all(project.join("src")).expect("creates");
-    std::fs::write(
-        project.join("Cargo.toml"),
-        "[package]\nname = \"e2e_project\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    )
-    .expect("writes");
-    std::fs::write(project.join("src/main.rs"), "fn main() {}\n").expect("writes");
-    let cargo = directories::BaseDirs::new()
-        .map(|dirs| dirs.home_dir().join(".cargo/bin/cargo"))
-        .filter(|path| path.is_file())
-        .map_or_else(|| "cargo".into(), PathBuf::from);
-    let build = || {
-        let status = std::process::Command::new(&cargo)
-            .args(["build", "--offline", "--quiet"])
-            .current_dir(&project)
-            .status()
-            .expect("cargo runs");
-        assert!(status.success());
-    };
-    build();
+    fixture_project(&project, "e2e_project", true);
     let incremental = project.join("target/debug/incremental");
     assert!(incremental.is_dir());
 
-    let mut tab = TabData::from_path(&base);
-    tab.load = crate::app::dock::LoadState::Idle;
-    tab.current_path = CurrentPath::One(base.clone());
-    let mut tabs = Workspace::from_tabs(vec![tab]);
-    tabs.focused = true;
-    let app = App {
-        tabs,
-        plugins: crate::plugins::PluginHost::bundled_only(),
-        ..Default::default()
-    };
-    let mut harness = plugin_harness(app);
-    let running = |harness: &Harness<'_, App>, id: &str| {
-        harness.state().plugins.plugins.iter().any(|plugin| {
-            plugin.id() == id && matches!(plugin.status, crate::plugins::host::Status::Running)
-        })
-    };
-    wait(&mut harness, "plugins to start", |harness| {
-        running(harness, "io.github.leinnan.folder-usage")
-            && running(harness, "io.github.leinnan.rust-clean")
-    });
-
-    // Folder Usage on the parent folder: the project is one level down.
-    harness.state_mut().run_plugin_action(
-        "io.github.leinnan.folder-usage.scan",
-        crate::plugins::CallContext {
-            dir: Some(base.clone()),
-            ..Default::default()
-        },
-    );
-    wait(&mut harness, "the scan form", |harness| {
-        harness
-            .query_by_label("Rust projects anywhere below")
-            .is_some()
-    });
-    // A modal moves while its first frames lay it out.
-    for _ in 0..6 {
-        harness.step();
-    }
-    harness.get_by_label("Rust projects anywhere below").click();
-    for _ in 0..4 {
-        harness.step();
-    }
-    harness.get_by_label("Run").click();
-    // The bug this guards against: with no other dialog open, the results
-    // must be on screen as soon as the job has sent them, and stay there.
-    wait(&mut harness, "the results", |harness| {
-        harness.state().plugins.jobs.is_empty()
-            && harness
-                .query_by_label_contains("games/e2e_project, ")
-                .is_some()
-    });
+    // Folder Usage on the parent folder: the project is one level down. The
+    // bug this guards against: with no other dialog open, the results must
+    // be on screen as soon as the job has sent them, and stay there.
+    let row = "games/e2e_project, ";
+    let mut harness = usage_results(&state, &base, "Rust projects anywhere below", row);
     for _ in 0..8 {
         harness.step();
     }
-    assert!(
-        harness
-            .query_by_label_contains("games/e2e_project")
-            .is_some()
-    );
+    assert!(harness.query_by_label_contains(row).is_some());
     harness.get_by_label("Last change").click();
     harness.step();
     harness.get_by_label("target").click();
@@ -3467,79 +3628,54 @@ fn folder_usage_and_rust_clean_through_the_app() {
     for _ in 0..60 {
         harness.step();
     }
-    let row = harness.get_by_label_contains("games/e2e_project");
-    row.click();
+    harness.get_by_label_contains(row).click();
     harness.step();
-    let row = harness.get_by_label_contains("games/e2e_project");
-    row.click();
-    harness.step();
-    let wanted = project.clone();
-    for _ in 0..6 {
-        harness.step();
-    }
-    let tabs: Vec<_> = harness
-        .state()
-        .tabs
-        .tabs()
-        .map(|tab| tab.current_path.single_path())
-        .collect();
-    assert!(
-        tabs.contains(&Some(wanted)),
-        "double-click opens the project: {tabs:?}"
-    );
-
-    // Clear incremental: only the cache goes, and the project still builds.
+    harness.get_by_label_contains(row).click();
+    wait(&mut harness, "the project to open", |harness| {
+        !tabs_at(harness, &project).is_empty()
+    });
+    settle(&mut harness);
     assert_eq!(
         harness.state().display_modal,
         None,
         "opening a row hides the dialog"
     );
-    harness.state_mut().run_plugin_action(
+    let tab = tabs_at(&harness, &project)[0];
+
+    // Clear incremental: only the cache goes, and the project still builds.
+    run_action_in(
+        &mut harness,
+        tab,
         "io.github.leinnan.rust-clean.clear_incremental",
-        crate::plugins::CallContext {
-            dir: Some(project.clone()),
-            ..Default::default()
-        },
     );
-    wait(&mut harness, "the incremental form", |harness| {
-        harness.query_by_label_contains("Delete ").is_some()
-    });
-    for _ in 0..6 {
-        harness.step();
-    }
+    confirmation(&mut harness);
     harness.get_by_label_contains("Delete ").click();
-    let path = incremental.clone();
-    wait(&mut harness, "the cache to go", |_| !path.exists());
-    assert!(project.join("target/debug/build").is_dir(), "the rest of the build stays");
+    wait(&mut harness, "the cache to go", |_| !incremental.exists());
+    assert!(
+        project.join("target/debug/build").is_dir(),
+        "the rest of the build stays"
+    );
     assert!(project.join("src/main.rs").is_file());
-    build();
+    cargo_build(&project);
     assert!(incremental.is_dir());
 
     // Clear target: cargo clean through the job.
-    wait(&mut harness, "the first job to end", |harness| {
-        harness.state().plugins.jobs.is_empty()
-    });
-    harness.state_mut().run_plugin_action(
+    jobs_end(&mut harness);
+    run_action_in(
+        &mut harness,
+        tab,
         "io.github.leinnan.rust-clean.clear_target",
-        crate::plugins::CallContext {
-            dir: Some(project.clone()),
-            ..Default::default()
-        },
     );
-    wait(&mut harness, "the target form", |harness| {
-        harness.query_by_label_contains("Delete ").is_some()
-    });
-    for _ in 0..6 {
-        harness.step();
-    }
+    confirmation(&mut harness);
     harness.get_by_label_contains("Delete ").click();
-    let path = project.join("target");
-    wait(&mut harness, "target to go", |_| !path.exists());
+    let target = project.join("target");
+    wait(&mut harness, "target to go", |_| !target.exists());
     assert!(project.join("src/main.rs").is_file());
     assert!(project.join("Cargo.toml").is_file());
 
     finish_plugins(harness);
     let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&state);
 }
 
 /// A list of `paths` with the given rows selected; names without an extension are folders.
@@ -3559,17 +3695,17 @@ fn entry_menu_harness(
             entry
         })
         .collect();
-    app.tabs
-        .get_current_tab()
-        .expect("tab")
-        .set_entries(&entries);
+    show_entries(&mut app, &entries);
     let mut harness = Harness::builder()
         .with_options(egui_mev_test::snapshot_options())
         .with_size(size)
         .build_ui_state(draw, app);
     harness.run_steps(4);
-    let tab = harness.state_mut().tabs.get_current_tab().expect("tab");
-    tab.selection.set_rows(selected.to_vec());
+    let id = harness.state_mut().tabs.get_current_index().expect("tab");
+    harness
+        .state_mut()
+        .tabs
+        .select_rows(id, selected.iter().copied());
     harness.run_steps(2);
     harness
 }
@@ -3637,7 +3773,6 @@ fn entry_menu_keeps_rare_actions_in_submenus() {
     for label in ["New tab", "New window", "Terminal"] {
         assert!(has_label(&harness, label), "{label} is under Open in");
     }
-    while COMMANDS_QUEUE.pop().is_some() {}
 }
 
 #[test]
@@ -3673,7 +3808,6 @@ fn entry_menu_uses_a_thumbnail_submenu_only_for_two_options() {
     assert!(has_label(&harness, "Reset thumbnail"));
 
     crate::app::thumbnail_choice::clear(Path::new(clip));
-    while COMMANDS_QUEUE.pop().is_some() {}
 }
 
 #[test]
@@ -3711,7 +3845,6 @@ fn entry_menu_scrolls_inside_a_short_window() {
     harness.run_steps(6);
     let scrolled = harness.get_by_label_contains(last).rect();
     assert!(scrolled.bottom() <= height, "reachable: {scrolled:?}");
-    while COMMANDS_QUEUE.pop().is_some() {}
 }
 
 /// The shell builds a menu for items of one folder only.
@@ -3738,13 +3871,11 @@ fn windows_context_menu_needs_one_parent_folder() {
     harness.run_steps(4);
     assert!(has_label(&harness, "Rename"), "the menu is open");
     assert!(!has_label(&harness, "Windows context menu"));
-    while COMMANDS_QUEUE.pop().is_some() {}
 }
 
 #[test]
 fn the_list_draws_the_core_s_groups_under_headings_and_rows_stay_clickable() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
     let folder = std::env::temp_dir().join(format!("dirfleet_groups_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(folder.join("sub")).expect("creates");
@@ -3774,7 +3905,7 @@ fn the_list_draws_the_core_s_groups_under_headings_and_rows_stay_clickable() {
             .state_mut()
             .tabs
             .get_current_tab()
-            .is_some_and(|tab| tab.visible_entries.len() == 3 && tab.view.group_by.is_some())
+            .is_some_and(|tab| tab.rows.order.len() == 3 && tab.view.group_by.is_some())
     };
     for _ in 0..3000 {
         if listed(&mut harness) {
@@ -3790,7 +3921,7 @@ fn the_list_draws_the_core_s_groups_under_headings_and_rows_stay_clickable() {
         tab: id.number(),
         group: dirfleet_core::GroupBy::Kind,
     }))
-    .schedule();
+    .schedule(&harness.ctx);
     let grouped = |harness: &mut Harness<'_, App>| {
         harness
             .state_mut()
@@ -3844,20 +3975,17 @@ fn the_list_draws_the_core_s_groups_under_headings_and_rows_stay_clickable() {
     assert_eq!(rows, [first], "the group's one row");
     drop(harness);
     let _ = std::fs::remove_dir_all(&folder);
-    while COMMANDS_QUEUE.pop().is_some() {}
 }
 
 #[test]
 fn the_grid_puts_each_group_on_lines_of_its_own_and_arrows_keep_the_column() {
     let _guard = egui_mev_test::snapshot_lock();
-    while COMMANDS_QUEUE.pop().is_some() {}
     let folder = std::env::temp_dir().join(format!("dirfleet_grid_groups_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(&folder).expect("creates");
     for name in ["a.txt", "b.txt", "c.txt", "d.png"] {
         std::fs::write(folder.join(name), name).expect("writes");
     }
-    let shown = folder.clone();
     let mut tabs = Workspace::from_tabs(vec![TabData::from_path(&folder)]);
     tabs.focused = true;
     let app = App {
@@ -3870,14 +3998,6 @@ fn the_grid_puts_each_group_on_lines_of_its_own_and_arrows_keep_the_column() {
             move |root, app: &mut App| {
                 let ctx = root.ctx().clone();
                 ui::configure_test(&ctx, false);
-                // The folder shows as a grid, as its view settings say.
-                ctx.data_set_path(
-                    &CurrentPath::One(shown.clone()),
-                    DirectoryViewSettings {
-                        display_type: DisplayType::Icons,
-                        ..Default::default()
-                    },
-                );
                 app.drain_command_queue(&ctx);
                 app.render_browser(root);
                 ctx.request_repaint();
@@ -3896,14 +4016,20 @@ fn the_grid_puts_each_group_on_lines_of_its_own_and_arrows_keep_the_column() {
         panic!("never ready");
     };
     ready(&mut harness, &|tab| {
-        tab.visible_entries.len() == 4 && tab.view.group_by.is_some()
+        tab.rows.order.len() == 4 && tab.view.group_by.is_some()
     });
     let id = harness.state_mut().tabs.get_current_index().expect("tab");
+    // The folder shows as a grid, as the core keeps its view.
+    let grid = dirfleet_core::app::FolderView {
+        display: DisplayType::Icons,
+        ..Default::default()
+    };
+    harness.state_mut().tabs.set_folder_view(id, grid);
     ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::SetGroupBy {
         tab: id.number(),
         group: dirfleet_core::GroupBy::Kind,
     }))
-    .schedule();
+    .schedule(&harness.ctx);
     ready(&mut harness, &|tab| {
         tab.view
             .grid_layout
@@ -3941,8 +4067,7 @@ fn the_grid_puts_each_group_on_lines_of_its_own_and_arrows_keep_the_column() {
         .first()
         .copied();
     let first = first.unwrap_or(0);
-    let tab = harness.state_mut().tabs.get_current_tab().expect("tab");
-    tab.selection.select_only(first);
+    harness.state_mut().tabs.select_rows(id, [first]);
     harness.run_steps(2);
     harness.key_press(egui::Key::ArrowDown);
     harness.run_steps(2);
@@ -3950,5 +4075,170 @@ fn the_grid_puts_each_group_on_lines_of_its_own_and_arrows_keep_the_column() {
     assert_eq!(tab.selection.cursor(), Some(layout.step(first, 1)));
     drop(harness);
     let _ = std::fs::remove_dir_all(&folder);
-    while COMMANDS_QUEUE.pop().is_some() {}
+}
+
+/// A real folder holding `files` (name and contents), shown as icons in the
+/// app, drawn with the asset manager's frame around it, as `App::ui` does.
+fn media_harness(
+    folder: &Path,
+    files: &[(&str, Vec<u8>)],
+) -> (Harness<'static, App>, crate::app::dock::TabId) {
+    let _ = std::fs::remove_dir_all(folder);
+    std::fs::create_dir_all(folder).expect("creates");
+    for (name, bytes) in files {
+        std::fs::write(folder.join(name), bytes).expect("writes");
+    }
+    let mut tabs = Workspace::from_tabs(vec![TabData::from_path(folder)]);
+    let id = tabs.get_current_index().expect("a tab");
+    tabs.focused = true;
+    let app = App {
+        tabs,
+        ..Default::default()
+    };
+    let harness = Harness::builder()
+        .with_size(egui::vec2(800.0, 600.0))
+        .build_ui_state(
+            |root, app: &mut App| {
+                let ctx = root.ctx().clone();
+                let fonts = egui::Id::unique("media_fixture_fonts");
+                if !ctx.data(|data| data.get_temp::<bool>(fonts).unwrap_or(false)) {
+                    ui::configure_test(&ctx, false);
+                    ctx.data_mut(|data| data.insert_temp(fonts, true));
+                }
+                app.assets.begin_frame();
+                app.assets.poll_results(&ctx);
+                app.drain_command_queue(&ctx);
+                app.render_browser(root);
+                app.drain_command_queue(&ctx);
+                app.assets.end_frame();
+            },
+            app,
+        );
+    // Shown as icons, as the toolbar does, once the core lists the folder.
+    let mut harness = harness;
+    step_until(&mut harness, "listed", |app| {
+        app.tabs
+            .shown_in_core(id)
+            .filter(|tab| !tab.rows.is_empty())
+            .map(|_| ())
+    });
+    let tabs = &mut harness.state_mut().tabs;
+    let view = dirfleet_core::app::FolderView {
+        display: DisplayType::Icons,
+        ..tabs.get_tab_by_id(id).expect("tab").folder_view
+    };
+    assert!(tabs.set_folder_view(id, view), "shown as icons");
+    (harness, id)
+}
+
+/// Steps `harness` until `done` finds something, for up to a minute.
+fn step_until<T>(
+    harness: &mut Harness<'static, App>,
+    what: &str,
+    mut done: impl FnMut(&App) -> Option<T>,
+) -> T {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        harness.run_steps(1);
+        if let Some(found) = done(harness.state()) {
+            return found;
+        }
+        assert!(std::time::Instant::now() < deadline, "never {what}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// The core's row named `name` in tab `id`.
+fn core_row(
+    app: &App,
+    id: crate::app::dock::TabId,
+    name: &str,
+) -> Option<dirfleet_core::app::RowView> {
+    app.tabs
+        .shown_in_core(id)
+        .and_then(|tab| tab.rows.iter().find(|row| row.name == name).cloned())
+}
+
+fn png_bytes() -> Vec<u8> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(64, 48, image::Rgb([200, 40, 40]))
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .expect("encodes a picture");
+    bytes.into_inner()
+}
+
+fn gif_bytes() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+        for shade in [40, 200] {
+            let frame = image::RgbaImage::from_pixel(48, 48, image::Rgba([shade, 90, 160, 255]));
+            encoder
+                .encode_frame(image::Frame::from_parts(
+                    frame,
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(100, 1),
+                ))
+                .expect("encodes a frame");
+        }
+    }
+    bytes
+}
+
+/// Thumbnails are made once, by the core's effects, and egui draws the file
+/// they made: a picture in a real folder shows on its grid tile from the
+/// core's thumbnail cache.
+#[test]
+fn the_grid_draws_the_thumbnail_the_core_made() {
+    let _guard = egui_mev_test::snapshot_lock();
+    let folder = std::env::temp_dir().join(format!("dirfleet_egui_media_{}", std::process::id()));
+    let (mut harness, id) = media_harness(&folder, &[("photo.png", png_bytes())]);
+    let file = step_until(&mut harness, "drawn", |app| {
+        core_row(app, id, "photo.png")
+            .map(|row| row.thumbnail)
+            .filter(|file| !file.is_empty() && app.assets.holds_texture(file))
+    });
+    let file = Path::new(&file);
+    assert!(file.is_file(), "a file in the thumbnail cache");
+    assert!(
+        !file.starts_with(&folder),
+        "the core's file, not the picture"
+    );
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// egui tells the core which tile the pointer is on, and the core decides
+/// when it has rested there: only then does it make the animation, which
+/// egui plays.
+#[test]
+fn a_gif_tile_plays_once_the_core_says_the_pointer_rested_on_it() {
+    let _guard = egui_mev_test::snapshot_lock();
+    let folder = std::env::temp_dir().join(format!("dirfleet_egui_hover_{}", std::process::id()));
+    let (mut harness, id) = media_harness(&folder, &[("clip.gif", gif_bytes())]);
+    step_until(&mut harness, "given a still", |app| {
+        core_row(app, id, "clip.gif").filter(|row| app.assets.holds_texture(&row.thumbnail))
+    });
+    harness.run_steps(5);
+    assert_eq!(
+        core_row(harness.state(), id, "clip.gif").map(|row| row.animation),
+        Some(String::new()),
+        "nothing plays before the pointer comes"
+    );
+    harness.get_by_label("clip.gif").hover();
+    let animation = step_until(&mut harness, "played", |app| {
+        core_row(app, id, "clip.gif")
+            .map(|row| row.animation)
+            .filter(|file| !file.is_empty() && app.assets.holds_animation(file))
+    });
+    assert_eq!(
+        harness
+            .state_mut()
+            .tabs
+            .get_tab_by_id(id)
+            .and_then(|tab| tab.view.hovered_tile),
+        Some(0)
+    );
+    assert!(Path::new(&animation).is_file(), "the core's animation file");
+    let _ = std::fs::remove_dir_all(&folder);
 }

@@ -2,26 +2,25 @@
 //! views select, open and navigate the same way.
 use super::{MyTabViewer, RowResult, TabData, ViewHeader, ViewState};
 use crate::app::file_ops::{DraggedPaths, folder_drop_target};
+use dirfleet_core::app::Event;
 use egui::{Id, Key, Modifiers, Pos2, Rect, Ui};
-use egui_mev_core::selection::{SelectMods, Selection};
+use egui_mev_core::selection::SelectMods;
 use egui_mev_widgets::select_mods;
 
-/// How long typed characters keep extending the type-to-select prefix.
-const TYPE_TO_SELECT_TIMEOUT: f64 = 1.0;
-
 /// A drag selection in progress: where it started, in content coordinates
-/// (so scrolling while dragging keeps the start in place), and what was
-/// selected before it (kept when Ctrl or Shift was held).
+/// (so scrolling while dragging keeps the start in place), what was
+/// selected before it (kept when Ctrl or Shift was held), and the rows last
+/// sent to the core.
 #[derive(Clone)]
 struct Marquee {
     origin: Pos2,
-    base: Selection,
+    base: Vec<u32>,
+    sent: Vec<u32>,
 }
 
-#[derive(Clone, Default)]
-struct TypeToSelect {
-    prefix: String,
-    last_input: f64,
+/// A row as the core numbers it.
+fn row_number(row: usize) -> u32 {
+    u32::try_from(row).unwrap_or(u32::MAX)
 }
 
 impl MyTabViewer<'_> {
@@ -57,14 +56,9 @@ impl MyTabViewer<'_> {
                 }
             } else if response.double_clicked() {
                 // Ctrl+double-click opens a folder in a new tab.
-                Self::activate_entry(
-                    &entry,
-                    tab.id,
-                    mods.command,
-                    tab.current_path.single_path().as_deref(),
-                );
+                Self::activate_entry(ui.ctx(), &entry, row_index, tab.id, mods.command);
             } else if response.middle_clicked() && !entry.is_file() {
-                Self::activate_entry(&entry, tab.id, true, None);
+                Self::activate_entry(ui.ctx(), &entry, row_index, tab.id, true);
             } else if response.clicked() {
                 clicked = Some((row_index, mods));
             } else if response.secondary_clicked() && !tab.selection.contains(row_index) {
@@ -96,7 +90,12 @@ impl MyTabViewer<'_> {
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
             {
-                crate::app::file_ops::app_drop_target(ui, response, &entry.get_path());
+                crate::app::file_ops::app_drop_target(
+                    ui,
+                    response,
+                    &entry.get_path(),
+                    self.track_opens,
+                );
             }
             self.show_entry_context_menu(
                 response,
@@ -107,17 +106,31 @@ impl MyTabViewer<'_> {
                 &header.favorites,
             );
         }
+        let id = tab.id.number();
         if let Some((row, mods)) = clicked {
-            tab.selection.click(row, mods);
+            tab.core_events.push(Event::Click {
+                tab: id,
+                row: row_number(row),
+                command: mods.command,
+                shift: mods.shift,
+            });
         }
         if let Some(row) = select_for_menu {
-            tab.selection.select_only(row);
+            tab.core_events.push(Event::ContextClick {
+                tab: id,
+                row: row_number(row),
+            });
         }
         if header.background.clicked() && !mods.command && !mods.shift {
-            tab.selection.deselect_all();
+            tab.core_events.push(Event::ClearSelection { tab: id });
         }
         Self::drag_select(ui, tab, &header.background, mods);
-        Self::show_background_menu(&header.background, tab, &header.favorites);
+        let folder_actions = self
+            .core_cells
+            .get(&tab.id)
+            .map(|cells| cells.folder_plugin_actions.as_slice())
+            .unwrap_or_default();
+        Self::show_background_menu(&header.background, tab, &header.favorites, folder_actions);
         // Dropping onto empty space puts items in the folder being shown.
         if let Some(folder) = tab.current_path.single_path() {
             folder_drop_target(ui, &header.background, &folder);
@@ -137,19 +150,18 @@ impl MyTabViewer<'_> {
             && let Some(start) = ui.input(|input| input.pointer.press_origin())
         {
             let base = if mods.command || mods.shift {
-                tab.selection.clone()
+                tab.selection.rows().map(row_number).collect()
             } else {
-                let mut base = tab.selection.clone();
-                base.deselect_all();
-                base
+                Vec::new()
             };
             let marquee = Marquee {
                 origin: to_content(&tab.view, area, start),
                 base,
+                sent: Vec::new(),
             };
             ui.data_mut(|data| data.insert_temp(id, marquee));
         }
-        let Some(marquee) = ui.data(|data| data.get_temp::<Marquee>(id)) else {
+        let Some(mut marquee) = ui.data(|data| data.get_temp::<Marquee>(id)) else {
             return;
         };
         if !background.dragged() {
@@ -160,9 +172,22 @@ impl MyTabViewer<'_> {
             return;
         };
         let content = Rect::from_two_pos(marquee.origin, to_content(&tab.view, area, pointer));
-        let mut selection = marquee.base;
-        selection.add_rows(rows_in(&tab.view, content, tab.visible_entries.len()));
-        tab.selection = selection;
+        let mut rows = marquee.base.clone();
+        rows.extend(
+            rows_in(&tab.view, content, tab.rows.order.len())
+                .into_iter()
+                .map(row_number),
+        );
+        rows.sort_unstable();
+        rows.dedup();
+        if rows != marquee.sent {
+            marquee.sent.clone_from(&rows);
+            tab.core_events.push(Event::SetSelection {
+                tab: tab.id.number(),
+                rows,
+            });
+            ui.data_mut(|data| data.insert_temp(id, marquee));
+        }
 
         let shown = content.translate(egui::vec2(0.0, area.top() - tab.view.scroll_y));
         let accent = ui.visuals().selection.bg_fill;
@@ -179,6 +204,7 @@ impl MyTabViewer<'_> {
     /// Keyboard navigation for the focused view. `columns` is 1 for the list;
     /// `page_rows` is how many full rows fit on screen. Runs before the rows
     /// are drawn, so a key press is shown (and scrolled to) in the same frame.
+    #[allow(clippy::too_many_lines)]
     pub(super) fn handle_keyboard_navigation(
         &self,
         ui: &Ui,
@@ -189,7 +215,7 @@ impl MyTabViewer<'_> {
         if !self.focused || self.active_tab != tab.id || ui.ctx().text_edit_focused() {
             return;
         }
-        let len = tab.visible_entries.len();
+        let len = tab.rows.order.len();
         if len == 0 {
             return;
         }
@@ -218,6 +244,7 @@ impl MyTabViewer<'_> {
         });
 
         if let Some(key) = key {
+            let id = tab.id.number();
             let mods = select_mods(modifiers);
             let current = tab.selection.cursor().filter(|&row| row < len);
             // A grouped grid goes by its lines: up and down keep the cell.
@@ -258,16 +285,27 @@ impl MyTabViewer<'_> {
                 Key::Escape if tab.quick_look => tab.quick_look = false,
                 Key::Enter if !modifiers.alt => {
                     tab.quick_look = false;
-                    Self::activate_selection(tab, modifiers.command);
+                    Self::activate_selection(ui.ctx(), tab, modifiers.command);
                 }
-                Key::Space if modifiers.command => tab.selection.toggle_cursor(),
+                Key::Space if modifiers.command => {
+                    if let Some(row) = current {
+                        tab.core_events.push(Event::Click {
+                            tab: id,
+                            row: row_number(row),
+                            command: true,
+                            shift: false,
+                        });
+                    }
+                }
                 Key::A if modifiers.matches_exact(Modifiers::COMMAND) => {
-                    tab.selection.select_all(len);
+                    tab.core_events.push(Event::SelectAll { tab: id });
                 }
                 Key::I if modifiers.matches_exact(Modifiers::COMMAND | Modifiers::SHIFT) => {
-                    tab.selection.invert(len);
+                    tab.core_events.push(Event::InvertSelection { tab: id });
                 }
-                Key::Escape if !tab.selection.is_empty() => tab.selection.deselect_all(),
+                Key::Escape if !tab.selection.is_empty() => {
+                    tab.core_events.push(Event::ClearSelection { tab: id });
+                }
                 _ if modifiers.alt => {}
                 _ => {
                     // With no cursor yet, the first navigation key lands on the
@@ -278,93 +316,59 @@ impl MyTabViewer<'_> {
                         None => target(0).map(|_| 0),
                     };
                     if let Some(row) = row {
-                        tab.selection.move_cursor(row, mods);
+                        tab.core_events.push(Event::MoveCursor {
+                            tab: id,
+                            row: row_number(row),
+                            command: mods.command,
+                            shift: mods.shift,
+                        });
                     }
                 }
             }
             return;
         }
-        self.type_to_select(ui, tab);
+        Self::type_to_select(ui, tab);
     }
 
-    /// Jumps to the next entry whose name starts with the typed prefix.
-    fn type_to_select(&self, ui: &Ui, tab: &mut TabData) {
-        let (typed, now) = ui.input(|i| {
-            let typed: String = if i.modifiers.command || i.modifiers.alt {
-                String::new()
-            } else {
-                i.events
-                    .iter()
-                    .filter_map(|event| match event {
-                        egui::Event::Text(text) => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect()
-            };
-            (typed, i.time)
+    /// Typed letters jump to the next name starting with what was typed in
+    /// the last second (the core keeps the prefix).
+    fn type_to_select(ui: &Ui, tab: &mut TabData) {
+        let typed: String = ui.input(|i| {
+            if i.modifiers.command || i.modifiers.alt {
+                return String::new();
+            }
+            i.events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect()
         });
         if typed.is_empty() {
             return;
         }
-        let id = Id::unique("type_to_select").with(self.active_tab);
-        let mut state: TypeToSelect = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-        let continuing = now - state.last_input < TYPE_TO_SELECT_TIMEOUT;
-        if !continuing {
-            state.prefix.clear();
-        }
-        {
-            use unicode_normalization::UnicodeNormalization;
-            // Folded like `Listing::folded_names`.
-            state
-                .prefix
-                .extend(typed.nfc().flat_map(char::to_lowercase));
-        }
-        state.last_input = now;
-        // Repeating the same character cycles through matches, as in Explorer.
-        let repeated_char = state.prefix.chars().count() > 1 && {
-            let mut chars = state.prefix.chars();
-            let first = chars.next();
-            chars.all(|c| Some(c) == first)
-        };
-        let needle: String = if repeated_char {
-            state.prefix.chars().take(1).collect()
-        } else {
-            state.prefix.clone()
-        };
-        let len = tab.visible_entries.len();
-        let start = match tab.selection.cursor() {
-            Some(row) if !continuing || repeated_char => row + 1,
-            Some(row) => row,
-            None => 0,
-        };
-        let folded = tab.listing.folded_names();
-        let found = (0..len).map(|offset| (start + offset) % len).find(|&row| {
-            tab.visible_entries
-                .get(row)
-                .is_some_and(|&index| folded.get(index as usize).starts_with(&needle))
+        tab.core_events.push(Event::TypeSelect {
+            tab: tab.id.number(),
+            text: typed,
         });
-        if let Some(row) = found {
-            tab.selection.select_only(row);
-        }
-        ui.data_mut(|d| d.insert_temp(id, state));
     }
 
     /// Opens every selected entry: files with their default application, a
     /// single folder in this tab, several folders (or `new_tab`) in new tabs.
-    pub(super) fn activate_selection(tab: &TabData, new_tab: bool) {
+    pub(super) fn activate_selection(ctx: &egui::Context, tab: &TabData, new_tab: bool) {
         if tab.current_path.is_trash() {
             return;
         }
         let entries: Vec<_> = tab
             .selection
             .rows()
-            .filter_map(|row| tab.entry_at(row))
+            .filter_map(|row| Some((row, tab.entry_at(row)?)))
             .collect();
-        let folders = entries.iter().filter(|entry| !entry.is_file()).count();
+        let folders = entries.iter().filter(|(_, entry)| !entry.is_file()).count();
         let folders_in_new_tabs = new_tab || folders > 1;
-        let folder = tab.current_path.single_path();
-        for entry in &entries {
-            Self::activate_entry(entry, tab.id, folders_in_new_tabs, folder.as_deref());
+        for (row, entry) in &entries {
+            Self::activate_entry(ctx, entry, *row, tab.id, folders_in_new_tabs);
         }
     }
 }

@@ -3,31 +3,18 @@
 //! folders and the dialogs that operations need (rename, confirm, conflicts).
 
 use super::App;
-use super::commands::{ActionToPerform, ModalWindow, TabAction};
+use super::commands::{ActionToPerform, ModalWindow};
 use super::ui::{self, DialogButton};
-use super::undo::{UndoItem, UndoStack};
 use crate::app::dock::TabId;
 use crate::clipboard;
-use crate::fileops::{self, ConflictPolicy, FileOp, Origin, Outcome, display_name};
-use crate::helper::DataHolder;
-use crate::toast;
+use crate::fileops::{self, Outcome, display_name};
+#[cfg(test)]
+use crate::fileops::{FileOp, Origin};
 use dirfleet_core::app::{BatchCase, BatchFields, BatchScope, BatchSource, BatchSources, Event};
 use egui::{Context, Ui};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
-
-/// What to do with the items an operation created once it finishes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum AfterOp {
-    #[default]
-    Nothing,
-    /// Select the created items in the tab that started the operation.
-    Select,
-    /// Select the single created item and start renaming it.
-    SelectAndRename,
-}
 
 #[derive(Debug, Clone)]
 pub struct RunningOp {
@@ -41,15 +28,6 @@ pub struct RunningOp {
     /// and how fast.
     pub detail: String,
     pub can_pause: bool,
-}
-
-#[derive(Debug, Clone)]
-struct Submitted {
-    tab_id: Option<TabId>,
-    after: AfterOp,
-    done_message: String,
-    /// Paths the operation touches, so ejecting a drive can find it.
-    paths: Vec<PathBuf>,
 }
 
 /// A finished operation, for the Activity list.
@@ -67,64 +45,14 @@ pub struct FinishedOp {
 pub struct FileOps {
     /// Recently finished operations, newest last.
     pub finished: std::collections::VecDeque<FinishedOp>,
-    /// File operations and search edits, in one history.
-    pub undo: UndoStack,
     pub running: Vec<RunningOp>,
-    submitted: HashMap<u64, Submitted>,
+    /// The items each waiting or running operation works on, by id.
+    running_paths: Vec<(u64, Vec<PathBuf>)>,
     /// The id of the latest outcome followed up.
     seen: u64,
-    /// The errors of the latest operations, as egui's toasts said them, so
-    /// the core's toast of the same is not shown again.
-    said: std::collections::VecDeque<String>,
 }
 
 impl FileOps {
-    /// Whether egui's own toast already said `text` of an operation.
-    pub fn said_error(&self, text: &str) -> bool {
-        self.said.iter().any(|said| said == text)
-    }
-
-    fn say_error(&mut self, text: String) {
-        self.said.push_back(text);
-        if self.said.len() > 10 {
-            self.said.pop_front();
-        }
-    }
-
-    /// Queues `op` in the core. Returns its id, or `None` when the core
-    /// refused it (nothing can be written inside an archive; it says why).
-    fn submit(
-        &mut self,
-        tabs: &mut crate::app::dock::Workspace,
-        op: FileOp,
-        origin: Origin,
-        tab_id: Option<TabId>,
-        after: AfterOp,
-    ) -> Option<u64> {
-        let done_message = op.describe_done();
-        let paths = op.paths().into_iter().map(Path::to_path_buf).collect();
-        let before = tabs.core_view().shared_operations.last_id;
-        tabs.send_to_core(dirfleet_core::app::Event::RunOperation {
-            tab: tab_id.map(TabId::number),
-            operation: dirfleet_core::app::ShellOperation { op, origin },
-        });
-        let id = tabs.core_view().shared_operations.last_id;
-        if id == before {
-            return None;
-        }
-        self.submitted.insert(
-            id,
-            Submitted {
-                tab_id,
-                after,
-                done_message,
-                paths,
-            },
-        );
-        self.sync(tabs.core_view());
-        Some(id)
-    }
-
     /// Takes the running operations from the core's view, and returns the
     /// outcomes of those finished since the last call, oldest first.
     fn sync(&mut self, view: &dirfleet_core::app::ViewModel) -> Vec<Outcome> {
@@ -141,6 +69,8 @@ impl FileOps {
                 can_pause: op.can_pause,
             })
             .collect();
+        self.running_paths
+            .clone_from(&view.shared_operations.running);
         let new: Vec<Outcome> = view
             .shared_operations
             .finished
@@ -153,28 +83,16 @@ impl FileOps {
         }
         new
     }
-
-    /// Running operations that touch anything below `mount`.
-    pub fn running_on(&self, mount: &Path) -> Vec<u64> {
-        self.running
-            .iter()
-            .map(|op| op.id)
-            .filter(|id| {
-                self.submitted.get(id).is_some_and(|submitted| {
-                    submitted
-                        .paths
-                        .iter()
-                        .any(|path| crate::drives::is_under(path, mount))
-                })
-            })
-            .collect()
-    }
 }
 
-/// State of the rename dialog.
+/// The rename dialog, while the core renames a row of `tab`: the name as
+/// typed, and what the row was when the dialog opened.
 #[derive(Debug, Clone)]
 pub struct RenameState {
-    path: PathBuf,
+    tab: TabId,
+    row: u32,
+    original: String,
+    folder: bool,
     name: String,
     initialized: bool,
 }
@@ -204,15 +122,6 @@ pub struct BatchRename {
 #[allow(clippy::literal_string_with_formatting_args)]
 const PATTERN: &str = "{name} ({n}){ext}";
 
-/// A copy or move waiting for the user to decide how to handle conflicts.
-#[derive(Debug, Clone)]
-pub struct PendingTransfer {
-    srcs: Vec<PathBuf>,
-    dst: PathBuf,
-    moving: bool,
-    conflicts: Vec<String>,
-}
-
 /// State of the "Move to… / Copy to…" folder prompt.
 #[derive(Debug, Clone)]
 pub struct ChooseFolder {
@@ -233,16 +142,34 @@ impl ChooseFolder {
     }
 }
 
-/// Items the user asked to delete permanently, waiting for confirmation.
+/// Items the user asked to remove, waiting for confirmation.
 #[derive(Debug, Clone, Default)]
 pub struct PendingDelete {
     pub paths: Vec<PathBuf>,
-    /// Delete permanently; otherwise move to the Recycle Bin.
-    pub permanent: bool,
-    /// Rows of the Recycle Bin view to delete for good, instead of `paths`.
-    pub trash: Option<Vec<crate::fileops::trash_bin::TrashKey>>,
-    /// Empty the whole Recycle Bin.
-    pub empty_trash: bool,
+    pub removal: Removal,
+}
+
+/// How the items of a [`PendingDelete`] go once confirmed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Removal {
+    /// The selection goes to the Recycle Bin.
+    #[default]
+    Trash,
+    /// Items dragged onto the Recycle Bin go there.
+    Dropped,
+    /// The selection is deleted for good.
+    Delete,
+    /// The selected rows of the Recycle Bin view are deleted for good.
+    Purge,
+    /// Everything in the Recycle Bin is deleted for good.
+    EmptyTrash,
+}
+
+impl Removal {
+    /// Whether nothing can bring the items back.
+    const fn permanent(self) -> bool {
+        matches!(self, Self::Delete | Self::Purge | Self::EmptyTrash)
+    }
 }
 
 /// Items dropped onto a folder, waiting for the user to confirm the move or copy.
@@ -251,14 +178,6 @@ pub struct PendingDrop {
     pub(super) srcs: Vec<PathBuf>,
     dst: PathBuf,
     moving: bool,
-}
-
-/// Items to select once the tab's listing contains them.
-#[derive(Debug, Clone)]
-pub struct PendingSelect {
-    pub paths: Vec<PathBuf>,
-    pub rename: bool,
-    pub since: Instant,
 }
 
 impl App {
@@ -271,18 +190,6 @@ impl App {
             .rows()
             .filter_map(|row| tab.entry_at(row).map(|entry| entry.get_path()))
             .collect()
-    }
-
-    /// The item a single-item command (rename) acts on: the focused row if it
-    /// is selected, otherwise the first selected row.
-    fn primary_selected_path(&mut self) -> Option<PathBuf> {
-        let tab = self.tabs.get_current_tab()?;
-        let row = tab
-            .selection
-            .cursor()
-            .filter(|&row| tab.selection.contains(row))
-            .or_else(|| tab.selection.rows().next())?;
-        tab.entry_at(row).map(|entry| entry.get_path())
     }
 
     /// Whether the active tab shows a folder on a server, where the core
@@ -304,7 +211,6 @@ impl App {
         if self.on_server()
             && let Some(tab) = self.tabs.get_current_index()
         {
-            self.tabs.sync_selections();
             let tab = tab.number();
             self.tabs.send_to_core(if mode == clipboard::Mode::Cut {
                 dirfleet_core::app::Event::CutSelection { tab }
@@ -323,7 +229,10 @@ impl App {
         }
         self.core_clip = None;
         if let Err(error) = clipboard::write_files(&paths, mode) {
-            toast!(Error, "Could not use the clipboard: {error}");
+            self.toast(
+                dirfleet_core::app::ToastKind::Error,
+                format!("Could not use the clipboard: {error}"),
+            );
             return;
         }
         self.cut_sequence = clipboard::sequence_number();
@@ -356,7 +265,10 @@ impl App {
             return;
         }
         let Some((paths, mode)) = clipboard::read_files() else {
-            toast!(Info, "There are no files on the clipboard.");
+            self.toast(
+                dirfleet_core::app::ToastKind::Info,
+                "There are no files on the clipboard.".to_owned(),
+            );
             return;
         };
         let moving = mode == clipboard::Mode::Cut;
@@ -378,10 +290,27 @@ impl App {
         self.tabs.get_current_tab()?.current_path.single_path()
     }
 
-    pub(crate) fn submit_file_op(&mut self, _ctx: &Context, op: FileOp, after: AfterOp) {
-        let tab_id = self.tabs.get_current_tab().map(|tab| tab.id);
-        self.file_ops
-            .submit(&mut self.tabs, op, Origin::User, tab_id, after);
+    /// Queues `op` in the core for the active tab, as the user's: tests
+    /// make on disk what they then look at. The core selects what the
+    /// operation made and says how it went.
+    #[cfg(test)]
+    pub(crate) fn submit_file_op(&mut self, ctx: &Context, op: FileOp) {
+        let tab = self.tabs.get_current_index().map(TabId::number);
+        self.tabs.send_to_core(Event::RunOperation {
+            tab,
+            operation: dirfleet_core::app::ShellOperation {
+                op,
+                origin: Origin::User,
+            },
+        });
+        self.follow_file_ops(ctx);
+    }
+
+    /// Sends `event` for the active tab, made from its number.
+    fn send_for_tab(&mut self, event: impl FnOnce(u32) -> Event) {
+        if let Some(tab) = self.tabs.get_current_index() {
+            self.tabs.send_to_core(event(tab.number()));
+        }
     }
 
     /// Stops the file operation `id`, waiting or running.
@@ -390,15 +319,67 @@ impl App {
             .send_to_core(dirfleet_core::app::Event::CancelOperation { id });
     }
 
-    /// Follows up the file operations the core finished since the last call.
-    pub(crate) fn follow_file_ops(&mut self) {
+    /// Follows up the file operations the core finished since the last
+    /// call, and opens or closes the dialogs for what the core asks: a
+    /// rename in place, and names that clash.
+    pub(crate) fn follow_file_ops(&mut self, ctx: &egui::Context) {
         for outcome in self.file_ops.sync(self.tabs.core_view()) {
-            self.finish_file_op(outcome);
-            self.plugins.file_op_finished();
+            self.finish_file_op(ctx, &outcome);
+        }
+        self.follow_core_rename(ctx);
+        let clash = self.tabs.core_view().conflict.is_some();
+        if clash && self.display_modal.is_none() {
+            self.display_modal = Some(ModalWindow::Conflict);
         }
     }
 
-    pub(crate) fn trash_selection(&mut self, ctx: &Context) {
+    /// Opens the rename dialog when the core starts renaming a row of the
+    /// active tab, and closes it once the core is done with it.
+    fn follow_core_rename(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.tabs.get_current_index() else {
+            return;
+        };
+        let renaming = self
+            .tabs
+            .shown_in_core(id)
+            .and_then(|tab| tab.renaming.as_ref())
+            .map(|renaming| (renaming.row, renaming.name.clone()));
+        match (renaming, &self.rename) {
+            (Some((row, _)), Some(state)) if state.tab == id && state.row == row => {}
+            (Some((row, name)), _) => {
+                let Some(tab) = self.tabs.get_tab_by_id(id) else {
+                    return;
+                };
+                let entry = tab.entry_at(row as usize);
+                let path = entry
+                    .as_ref()
+                    .map_or_else(PathBuf::new, dirfleet_core::listing::EntryRef::get_path);
+                let folder = entry.is_some_and(|entry| {
+                    entry.meta.entry_type == crate::data::files::EntryType::Directory
+                }) && !crate::fs_enum::is_package(&path);
+                self.rename = Some(RenameState {
+                    tab: id,
+                    row,
+                    original: name.clone(),
+                    folder,
+                    name,
+                    initialized: false,
+                });
+                if self.display_modal.is_none() {
+                    self.display_modal = Some(ModalWindow::Rename);
+                }
+            }
+            (None, Some(_)) => {
+                self.rename = None;
+                if self.display_modal == Some(ModalWindow::Rename) {
+                    ActionToPerform::CloseActiveModalWindow.schedule(ctx);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    pub(crate) fn trash_selection(&mut self, _ctx: &Context) {
         // A server has no Trash: what is removed there is gone, so ask.
         if self.on_server() {
             self.confirm_delete_selection();
@@ -408,15 +389,14 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        if self.settings.confirm_trash {
+        if self.settings.core.confirm_trash {
             self.pending_delete = PendingDelete {
                 paths,
-                permanent: false,
-                ..PendingDelete::default()
+                removal: Removal::Trash,
             };
             self.display_modal = Some(ModalWindow::ConfirmDelete);
         } else {
-            self.submit_file_op(ctx, FileOp::Trash(paths), AfterOp::Nothing);
+            self.send_for_tab(|tab| Event::TrashSelection { tab });
         }
     }
 
@@ -425,20 +405,20 @@ impl App {
         if !paths.is_empty() {
             self.pending_delete = PendingDelete {
                 paths,
-                permanent: true,
-                ..PendingDelete::default()
+                removal: Removal::Delete,
             };
             self.display_modal = Some(ModalWindow::ConfirmDelete);
         }
     }
 
     /// F2: rename the item, or open batch rename for several items.
-    pub(crate) fn rename_selection(&mut self) {
+    pub(crate) fn rename_selection(&mut self, ctx: &egui::Context) {
         let paths = self.selected_paths();
         if paths.len() > 1 {
             self.start_batch_rename();
-        } else if let Some(path) = self.primary_selected_path() {
-            self.begin_rename(path);
+        } else if !paths.is_empty() {
+            self.send_for_tab(|tab| Event::StartRename { tab });
+            self.follow_core_rename(ctx);
         }
     }
 
@@ -459,8 +439,8 @@ impl App {
             .rows()
             .filter_map(|row| tab.entry_at(row).map(source))
             .collect();
-        let taken = (0..tab.listing.len())
-            .map(|index| tab.listing.entry(index).get_path())
+        let taken = (0..tab.rows.listing.len())
+            .map(|index| tab.rows.listing.entry(index).get_path())
             .collect();
         let id = tab.id;
         self.tabs.send_to_core(Event::StartBatchRenameOf {
@@ -498,7 +478,7 @@ impl App {
     }
 
     /// Ends the dialog: the core renames the items, or (`apply` false) not.
-    pub(crate) fn end_batch_rename(&mut self, apply: bool) {
+    pub(crate) fn end_batch_rename(&mut self, ctx: &egui::Context, apply: bool) {
         let Some(state) = self.batch_rename.take() else {
             return;
         };
@@ -508,7 +488,7 @@ impl App {
         } else {
             Event::CancelBatchRename { tab }
         });
-        ActionToPerform::CloseActiveModalWindow.schedule();
+        ActionToPerform::CloseActiveModalWindow.schedule(ctx);
     }
 
     /// Draws the dialog for `ModalWindow::BatchRename` from the core's view.
@@ -520,7 +500,7 @@ impl App {
             .and_then(|state| self.batch_view(state.tab))
         else {
             self.batch_rename = None;
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
             return;
         };
         let Some(state) = &mut self.batch_rename else {
@@ -684,53 +664,63 @@ impl App {
             });
         self.set_batch_fields(fields);
         if confirm {
-            self.end_batch_rename(true);
+            self.end_batch_rename(ctx, true);
         } else if cancel || modal.should_close() || escape_pressed(ctx) {
-            self.end_batch_rename(false);
+            self.end_batch_rename(ctx, false);
         }
     }
 
-    pub(crate) fn begin_rename(&mut self, path: PathBuf) {
-        self.rename = Some(RenameState {
-            name: display_name(&path),
-            path,
-            initialized: false,
+    /// Renames the item at `path` in the active tab: the core selects its
+    /// row and renames it.
+    pub(crate) fn begin_rename(&mut self, ctx: &egui::Context, path: &Path) {
+        let Some(tab) = self.tabs.get_current_tab() else {
+            return;
+        };
+        let row = (0..tab.rows.order.len()).find(|&row| {
+            tab.entry_at(row)
+                .is_some_and(|entry| entry.get_path() == path)
         });
-        self.display_modal = Some(ModalWindow::Rename);
-    }
-
-    pub(crate) fn new_item(&mut self, ctx: &Context, folder: bool) {
-        let Some(parent) = self.current_folder() else {
-            toast!(Info, "Open a single folder to create items in it.");
+        let Some(row) = row.and_then(|row| u32::try_from(row).ok()) else {
             return;
         };
-        let op = if folder {
-            FileOp::NewFolder { parent }
-        } else {
-            FileOp::NewFile { parent }
-        };
-        self.submit_file_op(ctx, op, AfterOp::SelectAndRename);
+        self.send_for_tab(|tab| Event::Click {
+            tab,
+            row,
+            command: false,
+            shift: false,
+        });
+        self.send_for_tab(|tab| Event::StartRename { tab });
+        self.follow_core_rename(ctx);
     }
 
-    pub(crate) fn duplicate_selection(&mut self, ctx: &Context) {
-        if self.on_server()
-            && let Some(tab) = self.tabs.get_current_index()
-        {
-            self.tabs.sync_selections();
-            self.tabs
-                .send_to_core(dirfleet_core::app::Event::Duplicate { tab: tab.number() });
+    /// A new folder or file in the active tab's folder, renamed once the
+    /// core has made it.
+    pub(crate) fn new_item(&mut self, _ctx: &Context, folder: bool) {
+        if self.current_folder().is_none() {
+            self.toast(
+                dirfleet_core::app::ToastKind::Info,
+                "Open a single folder to create items in it.".to_owned(),
+            );
             return;
         }
-        let paths = self.selected_paths();
-        if !paths.is_empty() {
-            self.submit_file_op(ctx, FileOp::Duplicate(paths), AfterOp::Select);
-        }
+        self.send_for_tab(|tab| {
+            if folder {
+                Event::NewFolder { tab }
+            } else {
+                Event::NewTextFile { tab }
+            }
+        });
     }
 
-    /// Copies or moves `srcs` into `dst`, asking first when names collide.
+    pub(crate) fn duplicate_selection(&mut self, _ctx: &Context) {
+        self.send_for_tab(|tab| Event::Duplicate { tab });
+    }
+
+    /// Copies or moves `srcs` into `dst`. The core asks first when names
+    /// clash (its conflict dialog), and selects what it made.
     pub(crate) fn transfer(
         &mut self,
-        ctx: &Context,
+        _ctx: &Context,
         srcs: Vec<PathBuf>,
         dst: PathBuf,
         moving: bool,
@@ -738,24 +728,12 @@ impl App {
         if srcs.is_empty() {
             return;
         }
-        let conflicts: Vec<String> = srcs
-            .iter()
-            .filter(|src| src.parent() != Some(dst.as_path()))
-            .filter_map(|src| src.file_name())
-            .filter(|name| dst.join(name).symlink_metadata().is_ok())
-            .map(|name| name.to_string_lossy().into_owned())
-            .collect();
-        if conflicts.is_empty() {
-            self.submit_transfer(ctx, srcs, dst, moving, ConflictPolicy::KeepBoth);
-        } else {
-            self.pending_transfer = Some(PendingTransfer {
-                srcs,
-                dst,
-                moving,
-                conflicts,
-            });
-            self.display_modal = Some(ModalWindow::Conflict);
-        }
+        self.send_for_tab(|tab| Event::TransferItems {
+            tab,
+            paths: srcs,
+            folder: dst,
+            copy: !moving,
+        });
     }
 
     /// Items dropped onto a folder: asks first, unless turned off in settings.
@@ -774,7 +752,7 @@ impl App {
         if srcs.is_empty() {
             return;
         }
-        if self.settings.confirm_drop {
+        if self.settings.core.confirm_drop {
             self.pending_drop = Some(PendingDrop { srcs, dst, moving });
             self.display_modal = Some(ModalWindow::ConfirmDrop);
         } else {
@@ -783,92 +761,47 @@ impl App {
     }
 
     /// Items dropped onto the Recycle Bin: asks first, like a drop on a folder.
-    pub(crate) fn drop_to_trash(&mut self, ctx: &Context, paths: Vec<PathBuf>) {
+    pub(crate) fn drop_to_trash(&mut self, _ctx: &Context, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
-        if self.settings.confirm_drop || self.settings.confirm_trash {
+        if self.settings.core.confirm_drop || self.settings.core.confirm_trash {
             self.pending_delete = PendingDelete {
                 paths,
-                permanent: false,
-                ..PendingDelete::default()
+                removal: Removal::Dropped,
             };
             self.display_modal = Some(ModalWindow::ConfirmDelete);
         } else {
-            self.submit_file_op(ctx, FileOp::Trash(paths), AfterOp::Nothing);
+            self.drop_on_trash(&paths);
         }
     }
 
-    fn submit_transfer(
-        &mut self,
-        ctx: &Context,
-        srcs: Vec<PathBuf>,
-        dst: PathBuf,
-        moving: bool,
-        policy: ConflictPolicy,
-    ) {
-        let op = if moving {
-            FileOp::Move { srcs, dst, policy }
-        } else {
-            FileOp::Copy { srcs, dst, policy }
-        };
-        self.submit_file_op(ctx, op, AfterOp::Select);
+    fn drop_on_trash(&mut self, paths: &[PathBuf]) {
+        let paths = paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        self.send_for_tab(|tab| Event::DropOnTrash { tab, paths });
     }
 
-    /// Ctrl+Z / Ctrl+Y: reverts (or re-applies) the latest change, whether it
-    /// was a file operation, a search edit or a change to saved searches.
+    /// Ctrl+Z / Ctrl+Y: the core reverts (or re-applies) the latest change,
+    /// whether it was a file operation, a search edit or a change to saved
+    /// searches; egui follows where it puts the tab.
     pub(crate) fn undo(&mut self, ctx: &Context, redo: bool) {
-        let (item, origin) = if redo {
-            (self.file_ops.undo.pop_redo(), Origin::Redo)
+        self.tabs.send_to_core(if redo {
+            dirfleet_core::app::Event::Redo
         } else {
-            (self.file_ops.undo.pop_undo(), Origin::Undo)
-        };
-        let Some(item) = item else {
-            toast!(Info, "Nothing to {}.", if redo { "redo" } else { "undo" });
-            return;
-        };
-        let verb = if redo { "Redid" } else { "Undid" };
-        match item {
-            UndoItem::File(undo) => {
-                let tab_id = self.tabs.get_current_tab().map(|tab| tab.id);
-                self.file_ops.submit(
-                    &mut self.tabs,
-                    FileOp::Undo(undo),
-                    origin,
-                    tab_id,
-                    AfterOp::Select,
-                );
-            }
-            UndoItem::Search {
-                tab,
-                ref before,
-                ref after,
-                ref label,
-            } => {
-                let state = if redo { after.clone() } else { before.clone() };
-                toast!(Info, "{verb} {label}");
-                self.restore_search(tab, state);
-                self.file_ops.undo.record(origin, item);
-            }
-            UndoItem::SavedSearches {
-                ref before,
-                ref after,
-                ref label,
-            } => {
-                let list = if redo { after.clone() } else { before.clone() };
-                toast!(Info, "{verb} {label}");
-                ctx.data_set_persisted(super::SavedSearches { searches: list });
-                self.file_ops.undo.record(origin, item);
-            }
-        }
+            dirfleet_core::app::Event::Undo
+        });
+        self.follow_core(ctx);
     }
 
-    fn finish_file_op(&mut self, outcome: Outcome) {
-        let submitted = self.file_ops.submitted.remove(&outcome.id);
+    /// Keeps a finished operation for the Activity list, and moves what
+    /// egui keeps by path along with what it renamed or moved. The core
+    /// says how it went, reads the folders again and selects what it made.
+    fn finish_file_op(&mut self, ctx: &egui::Context, outcome: &Outcome) {
         self.file_ops.finished.push_back(FinishedOp {
-            message: submitted
-                .as_ref()
-                .map_or_else(|| outcome.description.clone(), |s| s.done_message.clone()),
+            message: outcome.description.clone(),
             errors: outcome.errors.clone(),
             cancelled: outcome.cancelled,
             when: Instant::now(),
@@ -879,99 +812,16 @@ impl App {
         match &outcome.undo {
             // The undo renames back: from the new name to the old one.
             Some(crate::fileops::Undo::Rename { from, to }) => {
-                crate::app::open_history::rename(to, from);
+                crate::app::open_history::rename(ctx, to, from);
                 crate::app::thumbnail_choice::rename(to, from);
             }
             Some(crate::fileops::Undo::Moves(pairs)) => {
                 for (now, was) in pairs {
-                    crate::app::open_history::rename(was, now);
+                    crate::app::open_history::rename(ctx, was, now);
                     crate::app::thumbnail_choice::rename(was, now);
                 }
             }
             _ => {}
-        }
-        if let Some(undo) = outcome.undo.clone() {
-            self.file_ops
-                .undo
-                .record(outcome.origin, UndoItem::File(undo));
-        }
-        self.refresh_tabs_showing(&outcome.affected_dirs, outcome.trash_changed);
-        self.plugins.folders_changed(&outcome.affected_dirs);
-        if self.plugins.wants("file_op_finished") {
-            let paths = |paths: &[std::path::PathBuf]| -> Vec<String> {
-                paths
-                    .iter()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .collect()
-            };
-            self.plugins.emit(
-                "file_op_finished",
-                &crate::plugins::CallContext::default(),
-                &serde_json::json!({
-                    "description": outcome.description,
-                    "errors": outcome.errors,
-                    "cancelled": outcome.cancelled,
-                    "affected_dirs": paths(&outcome.affected_dirs),
-                    "created": paths(&outcome.created),
-                }),
-            );
-        }
-
-        if let Some(first) = outcome.errors.first() {
-            let more = outcome.errors.len() - 1;
-            let text = if more == 0 {
-                first.clone()
-            } else {
-                format!("{first} (and {more} more)")
-            };
-            toast!(Error, "{text}");
-            self.file_ops.say_error(text);
-        } else if outcome.cancelled {
-            toast!(Info, "Cancelled: {}", outcome.description);
-        } else if let Some(submitted) = &submitted
-            && matches!(outcome.origin, Origin::User)
-            && outcome.undo.is_some()
-            && submitted.after != AfterOp::SelectAndRename
-        {
-            toast!(Success, "{} · Ctrl+Z to undo", submitted.done_message);
-        }
-
-        let Some(submitted) = submitted else {
-            return;
-        };
-        if submitted.after == AfterOp::Nothing || outcome.created.is_empty() {
-            return;
-        }
-        let tab = match submitted.tab_id {
-            Some(id) => self.tabs.get_tab_by_id(id),
-            None => self.tabs.get_current_tab(),
-        };
-        if let Some(tab) = tab {
-            tab.pending_select = Some(PendingSelect {
-                paths: outcome.created,
-                rename: submitted.after == AfterOp::SelectAndRename,
-                since: Instant::now(),
-            });
-        }
-    }
-
-    /// Reloads every tab whose folders include one of `dirs`.
-    fn refresh_tabs_showing(&self, dirs: &[PathBuf], trash_changed: bool) {
-        let ids: Vec<TabId> = self
-            .tabs
-            .tabs()
-            .filter(|tab| {
-                tab.current_path
-                    .get_paths()
-                    .iter()
-                    .any(|shown| dirs.iter().any(|dir| same_dir(shown, dir)))
-                    || tab.search_depth() > 1
-                    || (trash_changed && tab.current_path.is_trash())
-            })
-            .map(|tab| tab.id)
-            .collect();
-        for id in ids {
-            TabAction::RequestFilesRefresh.schedule_tab(id);
         }
     }
 
@@ -1031,7 +881,10 @@ impl App {
                 self.transfer(ctx, dropped, folder, false);
             }
         } else {
-            toast!(Info, "Open a single folder to drop files into it.");
+            self.toast(
+                dirfleet_core::app::ToastKind::Info,
+                "Open a single folder to drop files into it.".to_owned(),
+            );
         }
     }
 
@@ -1059,7 +912,11 @@ impl App {
         egui::DragAndDrop::clear_payload(ctx);
         let paths: Vec<PathBuf> = payload.0.iter().filter(|p| p.exists()).cloned().collect();
         if let Err(error) = crate::native_drag::start(&paths) {
-            toast!(Error, "Could not drag the files: {error}");
+            crate::app::commands::show_toast(
+                ctx,
+                dirfleet_core::app::ToastKind::Error,
+                format!("Could not drag the files: {error}"),
+            );
         }
         ctx.request_repaint();
     }
@@ -1122,13 +979,11 @@ impl App {
                         });
                     });
                 }
-                if let Some(next) = self.file_ops.undo.peek_undo() {
+                if let Some(next) = self.tabs.core_view().undo.clone() {
                     ui.separator();
-                    if ui
-                        .button(format!("Undo {} (Ctrl+Z)", next.label()))
-                        .clicked()
-                    {
-                        ActionToPerform::RunCommand(super::keymap::Command::Undo).schedule();
+                    if ui.button(format!("Undo {next} (Ctrl+Z)")).clicked() {
+                        ActionToPerform::RunCommand(super::keymap::Command::Undo)
+                            .schedule(ui.ctx());
                         ui.close();
                     }
                 }
@@ -1165,7 +1020,8 @@ impl App {
         if !op.detail.is_empty() {
             ui.weak(&op.detail);
         }
-        let send = |event: Event| ActionToPerform::CoreEvent(Box::new(event)).schedule();
+        let ctx = ui.ctx().clone();
+        let send = move |event: Event| ActionToPerform::CoreEvent(Box::new(event)).schedule(&ctx);
         let id = op.id;
         if op.state == OperationState::Waiting
             && ui::icon_button(ui, lucide_icons::Icon::Play, "Start now", false).clicked()
@@ -1184,20 +1040,36 @@ impl App {
             }
         }
         if ui::icon_button(ui, lucide_icons::Icon::X, "Cancel", false).clicked() {
-            ActionToPerform::CancelFileOp(id).schedule();
+            ActionToPerform::CancelFileOp(id).schedule(ui.ctx());
         }
     }
 
     /// Draws the dialog for `ModalWindow::Rename`.
     pub(crate) fn rename_ui(&mut self, ctx: &Context) {
+        let Some((tab, row)) = self.rename.as_ref().map(|state| (state.tab, state.row)) else {
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
+            return;
+        };
+        // What the core said of the name it was given.
+        let core_error = self
+            .tabs
+            .shown_in_core(tab)
+            .and_then(|view| view.renaming.as_ref())
+            .and_then(|renaming| renaming.error.clone());
+        let taken: Vec<String> = self.tabs.get_tab_by_id(tab).map_or_else(Vec::new, |tab| {
+            (0..tab.rows.order.len())
+                .filter(|&other| other != row as usize)
+                .filter_map(|other| tab.entry_at(other).map(|entry| entry.get_path()))
+                .map(|path| display_name(&path))
+                .collect()
+        });
         let Some(state) = &mut self.rename else {
-            ActionToPerform::CloseActiveModalWindow.schedule();
             return;
         };
         let mut commit = false;
         let mut cancel = false;
-        let original = display_name(&state.path);
-        let error = rename_error(&state.path, &original, &state.name);
+        let original = state.original.clone();
+        let error = rename_error(&original, &state.name, &taken);
         let modal = egui::Modal::new(egui::Id::unique(ModalWindow::Rename))
             .frame(ui::dialog_frame(ctx))
             .show(ctx, |ui| {
@@ -1215,17 +1087,12 @@ impl App {
                 if !state.initialized {
                     state.initialized = true;
                     response.request_focus();
-                    select_stem(
-                        ctx,
-                        id,
-                        &state.name,
-                        state.path.is_dir() && !crate::fs_enum::is_package(&state.path),
-                    );
+                    select_stem(ctx, id, &state.name, state.folder);
                 }
                 if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     commit = true;
                 }
-                if let Some(error) = error {
+                if let Some(error) = error.or(core_error.as_deref()) {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
                 let can_rename = error.is_none() && state.name != original;
@@ -1249,14 +1116,41 @@ impl App {
             cancel = unchanged;
         }
         if commit {
-            let from = state.path.clone();
-            let to = from.with_file_name(&state.name);
-            self.rename = None;
-            self.submit_file_op(ctx, FileOp::Rename { from, to }, AfterOp::Select);
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            self.commit_rename(ctx);
         } else if cancel || modal.should_close() || escape_pressed(ctx) {
+            self.tabs
+                .send_to_core(Event::CancelRename { tab: tab.number() });
             self.rename = None;
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
+        }
+    }
+
+    /// Gives the core the name typed in the rename dialog. The dialog stays
+    /// while the core finds fault with it.
+    pub(crate) fn commit_rename(&mut self, ctx: &egui::Context) {
+        let Some(state) = &self.rename else {
+            return;
+        };
+        let event = Event::Rename {
+            tab: state.tab.number(),
+            name: state.name.clone(),
+        };
+        self.tabs.send_to_core(event);
+        self.follow_core_rename(ctx);
+    }
+
+    /// Answers the core's question of how clashing names go.
+    pub(crate) fn answer_conflict(
+        &mut self,
+        ctx: &egui::Context,
+        choice: dirfleet_core::app::ConflictChoice,
+    ) {
+        self.tabs.send_to_core(Event::ResolveConflict { choice });
+        // The next copy waiting may clash too: the dialog stays for it.
+        if self.tabs.core_view().conflict.is_none()
+            && self.display_modal == Some(ModalWindow::Conflict)
+        {
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
         }
     }
 
@@ -1265,8 +1159,8 @@ impl App {
         let mut confirmed = false;
         let mut cancel = false;
         let paths = &self.pending_delete.paths;
-        let permanent = self.pending_delete.permanent;
-        let empty_trash = self.pending_delete.empty_trash;
+        let permanent = self.pending_delete.removal.permanent();
+        let empty_trash = self.pending_delete.removal == Removal::EmptyTrash;
         let modal = egui::Modal::new(egui::Id::unique(ModalWindow::ConfirmDelete))
             .frame(ui::dialog_frame(ctx))
             .show(ctx, |ui| {
@@ -1316,20 +1210,17 @@ impl App {
             });
         if confirmed {
             let pending = std::mem::take(&mut self.pending_delete);
-            let op = if pending.empty_trash {
-                FileOp::EmptyTrash
-            } else if let Some(keys) = pending.trash {
-                FileOp::PurgeTrashed(keys)
-            } else if pending.permanent {
-                FileOp::Delete(pending.paths)
-            } else {
-                FileOp::Trash(pending.paths)
-            };
-            self.submit_file_op(ctx, op, AfterOp::Nothing);
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            match pending.removal {
+                Removal::EmptyTrash => self.tabs.send_to_core(Event::EmptyTrash),
+                Removal::Purge => self.send_for_tab(|tab| Event::PurgeSelection { tab }),
+                Removal::Dropped => self.drop_on_trash(&pending.paths),
+                Removal::Delete => self.send_for_tab(|tab| Event::DeleteSelection { tab }),
+                Removal::Trash => self.send_for_tab(|tab| Event::TrashSelection { tab }),
+            }
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
         } else if cancel || modal.should_close() || escape_pressed(ctx) {
             self.pending_delete = PendingDelete::default();
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
         }
     }
 
@@ -1337,7 +1228,7 @@ impl App {
     /// onto a folder, and are moved or copied only once confirmed.
     pub(crate) fn confirm_drop_ui(&mut self, ctx: &Context) {
         let Some(pending) = &self.pending_drop else {
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
             return;
         };
         let mut choice = None;
@@ -1392,18 +1283,18 @@ impl App {
             self.transfer(ctx, pending.srcs, pending.dst, moving);
             // Name conflicts open their own dialog in place of this one.
             if self.display_modal == Some(ModalWindow::ConfirmDrop) {
-                ActionToPerform::CloseActiveModalWindow.schedule();
+                ActionToPerform::CloseActiveModalWindow.schedule(ctx);
             }
         } else if cancel || modal.should_close() || escape_pressed(ctx) {
             self.pending_drop = None;
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
         }
     }
 
     /// Draws the dialog for `ModalWindow::ChooseFolder`.
     pub(crate) fn choose_folder_ui(&mut self, ctx: &Context) {
         let Some(state) = &mut self.choose_folder else {
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
             return;
         };
         let mut confirm = false;
@@ -1454,62 +1345,63 @@ impl App {
                 self.transfer(ctx, state.srcs, target, state.moving);
             }
             if self.display_modal == Some(ModalWindow::ChooseFolder) {
-                ActionToPerform::CloseActiveModalWindow.schedule();
+                ActionToPerform::CloseActiveModalWindow.schedule(ctx);
             }
         } else if cancel || modal.should_close() || escape_pressed(ctx) {
             self.choose_folder = None;
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
         }
     }
 
-    /// Draws the dialog for `ModalWindow::Conflict`.
+    /// Draws the dialog for `ModalWindow::Conflict`: the core's question
+    /// of how clashing names go for the copy or move waiting on it.
     pub(crate) fn conflict_ui(&mut self, ctx: &Context) {
-        let Some(pending) = &self.pending_transfer else {
-            ActionToPerform::CloseActiveModalWindow.schedule();
+        use dirfleet_core::app::ConflictChoice;
+        let Some(conflict) = self.tabs.core_view().conflict.clone() else {
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
             return;
         };
         let mut choice = None;
-        let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::unique(ModalWindow::Conflict))
             .frame(ui::dialog_frame(ctx))
             .show(ctx, |ui| {
                 ui.set_width((ctx.content_rect().width() - 64.0).clamp(300.0, 460.0));
                 ui.heading("Replace or skip items");
-                ui.label(match pending.conflicts.as_slice() {
-                    [one] => format!(
-                        "The destination \"{}\" already has an item named \"{one}\".",
-                        display_name(&pending.dst)
-                    ),
-                    many => format!(
-                        "The destination \"{}\" already has {} items with the same names.",
-                        display_name(&pending.dst),
-                        many.len()
-                    ),
+                let folder = display_name(Path::new(&conflict.folder));
+                ui.label(if conflict.count == 1 {
+                    format!(
+                        "The destination \"{folder}\" already has an item named \"{}\".",
+                        conflict.name
+                    )
+                } else {
+                    format!(
+                        "The destination \"{folder}\" already has {} items with the same names.",
+                        conflict.count
+                    )
                 });
                 ui.add_space(12.0);
                 let size = [ui.available_width(), ui::control_height(ui)];
-                for (label, policy) in [
+                for (label, answer) in [
                     (
                         "Replace the items in the destination",
-                        ConflictPolicy::Replace,
+                        ConflictChoice::Replace,
                     ),
-                    ("Skip these items", ConflictPolicy::Skip),
-                    ("Keep both (rename the new items)", ConflictPolicy::KeepBoth),
+                    ("Skip these items", ConflictChoice::Skip),
+                    ("Keep both (rename the new items)", ConflictChoice::KeepBoth),
                 ] {
                     if ui.add_sized(size, egui::Button::new(label)).clicked() {
-                        choice = Some(policy);
+                        choice = Some(answer);
                     }
                 }
-                cancel = ui::dialog_buttons(ui, false, &[DialogButton::plain("Cancel")]).is_some();
+                if ui::dialog_buttons(ui, false, &[DialogButton::plain("Cancel")]).is_some() {
+                    choice = Some(ConflictChoice::Cancel);
+                }
             });
-        if let Some(policy) = choice
-            && let Some(pending) = self.pending_transfer.take()
-        {
-            self.submit_transfer(ctx, pending.srcs, pending.dst, pending.moving, policy);
-            ActionToPerform::CloseActiveModalWindow.schedule();
-        } else if cancel || modal.should_close() || escape_pressed(ctx) {
-            self.pending_transfer = None;
-            ActionToPerform::CloseActiveModalWindow.schedule();
+        if choice.is_none() && (modal.should_close() || escape_pressed(ctx)) {
+            choice = Some(ConflictChoice::Cancel);
+        }
+        if let Some(choice) = choice {
+            self.answer_conflict(ctx, choice);
         }
     }
 }
@@ -1568,14 +1460,14 @@ pub fn folder_drop_target(ui: &Ui, response: &egui::Response, dst: &Path) {
             dst: dst.to_path_buf(),
             moving,
         }
-        .schedule();
+        .schedule(ui.ctx());
     }
 }
 
 /// Makes `response` accept dragged items onto the application `app`: they
 /// are opened with it, as Finder does, instead of moved into the bundle.
 #[cfg(target_os = "macos")]
-pub fn app_drop_target(ui: &Ui, response: &egui::Response, app: &Path) {
+pub fn app_drop_target(ui: &Ui, response: &egui::Response, app: &Path, track_opens: bool) {
     let Some(hovered) = response.dnd_hover_payload::<DraggedPaths>() else {
         return;
     };
@@ -1591,7 +1483,7 @@ pub fn app_drop_target(ui: &Ui, response: &egui::Response, app: &Path) {
     if let Some(payload) = response.dnd_release_payload::<DraggedPaths>() {
         crate::shell::open_files_with(app, &payload.0);
         for path in &payload.0 {
-            crate::app::open_history::opened(path);
+            crate::app::open_history::opened(ui.ctx(), path, track_opens);
         }
     }
 }
@@ -1611,19 +1503,6 @@ fn ago(when: Instant) -> String {
     }
 }
 
-/// Paths in the same form as Explorer's "Copy as path": one quoted path per
-/// line, or a single unquoted path.
-pub fn paths_as_text(paths: &[PathBuf]) -> String {
-    match paths {
-        [one] => one.display().to_string(),
-        many => many
-            .iter()
-            .map(|path| format!("\"{}\"", path.display()))
-            .collect::<Vec<_>>()
-            .join("\r\n"),
-    }
-}
-
 /// Equal paths, ignoring case where the disks usually do (Windows, macOS).
 fn same_dir(a: &Path, b: &Path) -> bool {
     a == b
@@ -1631,16 +1510,18 @@ fn same_dir(a: &Path, b: &Path) -> bool {
             && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase())
 }
 
-/// Why `name` can't be used for renaming `path`, if it can't.
-fn rename_error(path: &Path, original: &str, name: &str) -> Option<&'static str> {
+/// Why `name` can't replace `original`, if it can't: `taken` are the
+/// names of the other items in the folder. Changing only the case of a
+/// name is a respelling, never a clash.
+fn rename_error(original: &str, name: &str, taken: &[String]) -> Option<&'static str> {
     if name == original {
         return None;
     }
     if let Err(error) = fileops::validate_name(name) {
         return Some(error);
     }
-    let target = path.with_file_name(name);
-    if target.symlink_metadata().is_ok() && !fileops::is_respelling(path, &target) {
+    let lower = name.to_lowercase();
+    if lower != original.to_lowercase() && taken.iter().any(|other| other.to_lowercase() == lower) {
         return Some("An item with this name already exists.");
     }
     None
@@ -1663,11 +1544,7 @@ fn select_stem(ctx: &Context, id: egui::Id, name: &str, is_dir: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::commands::COMMANDS_QUEUE;
-    use super::{
-        AfterOp, App, BatchFields, Context, FileOp, Instant, ModalWindow, already_in, drop_moves,
-        paths_as_text,
-    };
+    use super::{App, BatchFields, Context, FileOp, Instant, ModalWindow, already_in, drop_moves};
     use egui::Modifiers;
     use std::path::{Path, PathBuf};
 
@@ -1697,18 +1574,8 @@ mod tests {
     }
 
     #[test]
-    fn copy_as_path_quotes_multiple_paths() {
-        assert_eq!(paths_as_text(&[PathBuf::from("a b")]), "a b");
-        assert_eq!(
-            paths_as_text(&[PathBuf::from("a"), PathBuf::from("b")]),
-            "\"a\"\r\n\"b\""
-        );
-    }
-
-    #[test]
     fn file_operations_run_in_the_core_s_queue_and_undo_through_it() {
         let _guard = egui_mev_test::snapshot_lock();
-        while COMMANDS_QUEUE.pop().is_some() {}
         let folder =
             std::env::temp_dir().join(format!("dirfleet_egui_fileops_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
@@ -1734,7 +1601,6 @@ mod tests {
             FileOp::NewFolder {
                 parent: folder.clone(),
             },
-            AfterOp::Nothing,
         );
         assert_eq!(app.file_ops.running.len(), 1, "the core's queue has it");
         run(&mut app, &|app| app.file_ops.finished.len() == 1);
@@ -1748,21 +1614,84 @@ mod tests {
         assert!(made.is_dir());
         assert!(app.file_ops.running.is_empty());
         assert!(
-            app.file_ops.undo.peek_undo().is_some(),
-            "egui records the undo"
+            app.tabs.core_view().undo.is_some(),
+            "the core records the undo"
         );
 
         app.undo(&ctx, false);
         run(&mut app, &|app| app.file_ops.finished.len() == 2);
         assert!(!made.exists(), "undone through the core too");
         let _ = std::fs::remove_dir_all(&folder);
-        while COMMANDS_QUEUE.pop().is_some() {}
+    }
+
+    /// New items, renaming and copies whose names clash go through the
+    /// core: it renames what it made, and asks how clashing names go.
+    #[test]
+    fn new_items_renames_and_clashing_copies_are_the_core_s() {
+        use dirfleet_core::app::ConflictChoice;
+        let _guard = egui_mev_test::snapshot_lock();
+        let folder =
+            std::env::temp_dir().join(format!("dirfleet_egui_flow_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("b")).expect("creates");
+        std::fs::write(folder.join("a.txt"), "a").expect("writes");
+        std::fs::write(folder.join("b").join("a.txt"), "old").expect("writes");
+        let mut app = App {
+            tabs: crate::app::dock::Workspace::from_tabs(vec![
+                crate::app::dock::TabData::from_path(&folder),
+            ]),
+            ..Default::default()
+        };
+        let ctx = Context::default();
+        let run = |app: &mut App, what: &str, done: &dyn Fn(&mut App) -> bool| {
+            let deadline = Instant::now() + std::time::Duration::from_secs(60);
+            while !done(app) {
+                assert!(Instant::now() < deadline, "never {what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                app.drain_command_queue(&ctx);
+                app.follow_file_ops(&ctx);
+            }
+        };
+        run(&mut app, "listed", &|app| {
+            app.tabs
+                .get_current_tab()
+                .is_some_and(|tab| tab.rows.order.len() == 2)
+        });
+
+        // A new folder is renamed as soon as the core shows it.
+        app.new_item(&ctx, true);
+        run(&mut app, "asked for a name", &|app| app.rename.is_some());
+        assert_eq!(app.display_modal, Some(ModalWindow::Rename));
+        let state = app.rename.as_mut().expect("renaming");
+        assert!(state.folder);
+        "Made".clone_into(&mut state.name);
+        app.commit_rename(&ctx);
+        run(&mut app, "renamed", &|_| folder.join("Made").is_dir());
+        run(&mut app, "closed the dialog", &|app| app.rename.is_none());
+
+        // A copy into a folder that has the name asks, and keeps both.
+        app.transfer(&ctx, vec![folder.join("a.txt")], folder.join("b"), false);
+        run(&mut app, "asked about the clash", &|app| {
+            app.display_modal == Some(ModalWindow::Conflict)
+        });
+        let conflict = app.tabs.core_view().conflict.clone().expect("a clash");
+        assert_eq!((conflict.count, conflict.name.as_str()), (1, "a.txt"));
+        app.answer_conflict(&ctx, ConflictChoice::KeepBoth);
+        run(&mut app, "copied", &|_| {
+            std::fs::read_dir(folder.join("b")).map_or(0, Iterator::count) == 2
+        });
+        assert_eq!(
+            std::fs::read_to_string(folder.join("b").join("a.txt")).ok(),
+            Some("old".to_owned()),
+            "the item already there is kept"
+        );
+        assert!(folder.join("a.txt").is_file(), "copied, not moved");
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
     fn batch_rename_is_the_core_s_and_renames_on_disk() {
         let _guard = egui_mev_test::snapshot_lock();
-        while COMMANDS_QUEUE.pop().is_some() {}
         let folder =
             std::env::temp_dir().join(format!("dirfleet_egui_batch_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
@@ -1788,14 +1717,11 @@ mod tests {
         run(&mut app, "listed", &|app| {
             app.tabs
                 .get_current_tab()
-                .is_some_and(|tab| tab.visible_entries.len() == 2)
+                .is_some_and(|tab| tab.rows.order.len() == 2)
         });
-        app.tabs
-            .get_current_tab()
-            .expect("tab")
-            .selection
-            .set_rows([0, 1]);
-        app.rename_selection();
+        let id = app.tabs.get_current_index().expect("tab");
+        app.tabs.select_rows(id, [0, 1]);
+        app.rename_selection(&ctx);
         assert_eq!(app.display_modal, Some(ModalWindow::BatchRename));
         let id = app.tabs.get_current_index().expect("tab");
         assert_eq!(app.batch_view(id).expect("open").total, 2);
@@ -1807,16 +1733,15 @@ mod tests {
         });
         let view = app.batch_view(id).expect("open");
         assert_eq!((view.changes, view.problems), (2, 0));
-        app.end_batch_rename(true);
+        app.end_batch_rename(&ctx, true);
         run(&mut app, "renamed", &|app| app.file_ops.finished.len() == 1);
         assert!(folder.join("a.md").is_file() && folder.join("b.md").is_file());
         assert!(app.batch_view(id).is_none());
         assert!(
-            app.file_ops.undo.peek_undo().is_some(),
-            "egui can undo what the core renamed"
+            app.tabs.core_view().undo.is_some(),
+            "the core can undo what it renamed"
         );
         let _ = std::fs::remove_dir_all(&folder);
-        while COMMANDS_QUEUE.pop().is_some() {}
     }
 
     #[test]
@@ -1824,7 +1749,6 @@ mod tests {
         use dirfleet_core::app::{Event, OperationState};
         use egui_kittest::{Harness, kittest::Queryable as _};
         let _guard = egui_mev_test::snapshot_lock();
-        while COMMANDS_QUEUE.pop().is_some() {}
         let op = |state, can_pause| super::RunningOp {
             id: 7,
             description: "Copying 2 items".into(),
@@ -1842,7 +1766,7 @@ mod tests {
             harness.get_by_label(label).click();
             harness.run();
             let mut sent = Vec::new();
-            while let Some(action) = COMMANDS_QUEUE.pop() {
+            while let Some(action) = crate::app::commands::pop(&harness.ctx) {
                 if let super::ActionToPerform::CoreEvent(event) = action {
                     sent.push(*event);
                 }
@@ -1875,19 +1799,17 @@ mod tests {
     #[test]
     fn queue_and_verify_settings_reach_the_core() {
         let _guard = egui_mev_test::snapshot_lock();
-        while COMMANDS_QUEUE.pop().is_some() {}
         let mut app = App::default();
         let ctx = Context::default();
-        app.settings.queue_mode = dirfleet_core::app::QueueMode::OneAtATime;
-        app.settings.verify_copies = true;
-        app.settings.browse_archives = false;
-        app.settings.folder_sizes = true;
+        app.settings.core.queue_mode = dirfleet_core::app::QueueMode::OneAtATime;
+        app.settings.core.verify_copies = true;
+        app.settings.core.browse_archives = false;
+        app.settings.core.folder_sizes = true;
         app.drain_command_queue(&ctx);
         let core = &app.tabs.core_view().settings;
         assert_eq!(core.queue_mode, dirfleet_core::app::QueueMode::OneAtATime);
         assert!(core.verify_copies);
         assert!(!core.browse_archives);
         assert!(core.folder_sizes);
-        while COMMANDS_QUEUE.pop().is_some() {}
     }
 }

@@ -12,10 +12,8 @@
 use crate::data::{files::EntryRef, time::TimestampSeconds};
 use bincode::{Decode, Encode};
 use dirfleet_effects::open_history::{OpenHistory, OpenRecord as Kept};
-use foldhash::{HashMap, HashMapExt};
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     sync::{Arc, LazyLock},
 };
 
@@ -56,11 +54,22 @@ fn legacy_records(tree: &sled::Tree) -> Vec<(PathBuf, Kept)> {
         .collect()
 }
 
+/// Where the history is kept: beside the core's state, once the app has
+/// said ([`keep_beside`]). Tests say nothing and never touch the real one.
+static FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Keeps the history beside the core's `state` file, where the core's
+/// handlers keep theirs. Called once, at start, before anything is opened.
+pub fn keep_beside(state: Option<&Path>) {
+    if let Some(state) = state {
+        let _ = FILE.set(state.with_file_name("open_history.json"));
+    }
+}
+
 /// The history, shared with the core's handlers (the same file is the
 /// same history).
 static HISTORY: LazyLock<Arc<OpenHistory>> = LazyLock::new(|| {
-    // Tests set no state file: they never touch the real history.
-    let file = crate::app::core_state_file().map(|state| state.with_file_name("open_history.json"));
+    let file = FILE.get().cloned();
     let fresh = file.as_ref().is_some_and(|file| !file.exists());
     let history = OpenHistory::shared(file);
     #[cfg(not(test))]
@@ -72,35 +81,38 @@ static HISTORY: LazyLock<Arc<OpenHistory>> = LazyLock::new(|| {
     history
 });
 
-/// Bumped on every change, so views can tell their order may be stale.
-static GENERATION: AtomicU64 = AtomicU64::new(0);
-
-fn changed() {
-    GENERATION.fetch_add(1, Ordering::Relaxed);
+/// Where the context counts the changes this app made to the history, so
+/// views can tell their order may be stale.
+fn generation_id() -> egui::Id {
+    egui::Id::unique("dirfleet_open_history_generation")
 }
 
-pub fn generation() -> u64 {
-    GENERATION.load(Ordering::Relaxed)
+fn changed(ctx: &egui::Context) {
+    ctx.data_mut(|data| *data.get_temp_mut_or_default::<u64>(generation_id()) += 1);
 }
 
-static TRACKING: AtomicBool = AtomicBool::new(true);
-
-/// Turns recording on or off (the "Remember opened files" setting).
-pub fn set_tracking(enabled: bool) {
-    TRACKING.store(enabled, Ordering::Relaxed);
+/// The history itself, as the core's handlers read it.
+#[cfg(test)]
+pub fn history() -> Arc<OpenHistory> {
+    Arc::clone(&HISTORY)
 }
 
-/// Notes that the user opened `path`, when it is a file and recording is on.
-pub fn opened(path: &Path) {
-    if TRACKING.load(Ordering::Relaxed) && path.is_file() {
-        record(path);
+pub fn generation(ctx: &egui::Context) -> u64 {
+    ctx.data(|data| data.get_temp::<u64>(generation_id()).unwrap_or(0))
+}
+
+/// Notes that the user opened `path`, when it is a file and `tracking`
+/// (the core's "Remember opened files" setting).
+pub fn opened(ctx: &egui::Context, path: &Path, tracking: bool) {
+    if tracking && path.is_file() {
+        record(ctx, path);
     }
 }
 
 /// Notes that `path` was just opened.
-pub fn record(path: &Path) {
+pub fn record(ctx: &egui::Context, path: &Path) {
     HISTORY.record(&[path.to_path_buf()]);
-    changed();
+    changed(ctx);
 }
 
 #[must_use]
@@ -118,7 +130,7 @@ pub fn of_entry(entry: &EntryRef<'_>) -> Option<OpenRecord> {
 }
 
 /// Forgets `paths`; returns whether any had a record.
-pub fn forget<'a>(paths: impl IntoIterator<Item = &'a Path>) -> bool {
+pub fn forget<'a>(ctx: &egui::Context, paths: impl IntoIterator<Item = &'a Path>) -> bool {
     let paths: Vec<PathBuf> = paths
         .into_iter()
         .filter(|path| HISTORY.get(path).is_some())
@@ -128,38 +140,19 @@ pub fn forget<'a>(paths: impl IntoIterator<Item = &'a Path>) -> bool {
         return false;
     }
     HISTORY.forget(&paths);
-    changed();
+    changed(ctx);
     true
 }
 
 /// Moves the record of `from` (a file, or every file below a folder) to `to`.
-pub fn rename(from: &Path, to: &Path) {
+pub fn rename(ctx: &egui::Context, from: &Path, to: &Path) {
     HISTORY.rename(&[(from.to_path_buf(), to.to_path_buf())]);
-    changed();
+    changed(ctx);
 }
 
-pub fn clear() {
+pub fn clear(ctx: &egui::Context) {
     HISTORY.clear();
-    changed();
-}
-
-#[must_use]
-pub fn is_empty() -> bool {
-    HISTORY.is_empty()
-}
-
-/// The records of every file in `dir`, by name; `None` when there are none.
-/// Lets a whole listing be looked up with one lock and one path lookup.
-#[must_use]
-pub fn records_in(dir: &Path) -> Option<HashMap<String, OpenRecord>> {
-    let records = HISTORY.records_in(dir)?;
-    let mut by_name = HashMap::with_capacity(records.len());
-    by_name.extend(
-        records
-            .into_iter()
-            .map(|(name, record)| (name, OpenRecord::from(record))),
-    );
-    Some(by_name)
+    changed(ctx);
 }
 
 /// "Date opened": the later of the app's record and the filesystem's last
@@ -208,9 +201,10 @@ mod tests {
 
     #[test]
     fn egui_s_records_are_the_ones_the_core_sorts_by() {
+        let ctx = egui::Context::default();
         let path = Path::new("/shared_history/report.pdf");
-        record(path);
-        record(path);
+        record(&ctx, path);
+        record(&ctx, path);
         assert_eq!(get(path).map(|record| record.count), Some(2));
         let listing = dirfleet_core::listing::Listing::from_entries(&[
             crate::data::files::DirEntry::test_new("/shared_history/report.pdf"),
@@ -219,7 +213,7 @@ mod tests {
         let keys = dirfleet_effects::sort::OpeningHistory::keys(&**HISTORY, &listing);
         let counts: Vec<u32> = keys.iter().map(|(count, _)| *count).collect();
         assert_eq!(counts, [2, 0]);
-        assert!(forget([path]));
+        assert!(forget(&ctx, [path]));
     }
 
     #[test]
@@ -235,13 +229,14 @@ mod tests {
 
     #[test]
     fn renaming_a_folder_moves_the_records_below_it() {
-        record(Path::new("/rename_src/sub/x.txt"));
-        rename(Path::new("/rename_src"), Path::new("/rename_dst"));
+        let ctx = egui::Context::default();
+        record(&ctx, Path::new("/rename_src/sub/x.txt"));
+        rename(&ctx, Path::new("/rename_src"), Path::new("/rename_dst"));
         assert!(get(Path::new("/rename_src/sub/x.txt")).is_none());
         assert_eq!(
             get(Path::new("/rename_dst/sub/x.txt")).map(|record| record.count),
             Some(1)
         );
-        assert!(forget([Path::new("/rename_dst/sub/x.txt")]));
+        assert!(forget(&ctx, [Path::new("/rename_dst/sub/x.txt")]));
     }
 }

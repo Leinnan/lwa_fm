@@ -5,9 +5,8 @@
 //! What the app around it decides is set at start: where the cache and
 //! downloaded tools live ([`configure`]), how notices reach the user
 //! ([`set_notifier`]) and which video frame the user chose as a thumbnail
-//! ([`set_chosen_frames`]). The shared effect handlers set the folders and
-//! the choices too, for shells that leave them to the core; what the app
-//! sets itself wins, whichever comes first.
+//! ([`set_chosen_frames`]). The effect handlers set the folders (from what
+//! the shell gives them) and the choices; nothing else does.
 #![allow(
     clippy::missing_errors_doc,
     clippy::missing_panics_doc,
@@ -52,74 +51,26 @@ pub struct MediaDirs {
     pub data: PathBuf,
 }
 
-/// Who set a [`Preferred`] value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SetBy {
-    /// The app itself, which knows best.
-    Shell,
-    /// The shared effect handlers, which any app may run (egui runs the core
-    /// beside its own media code): only what no shell said.
-    Handlers,
-}
+static DIRS: RwLock<Option<MediaDirs>> = RwLock::new(None);
 
-/// A setting the app decides, which the shared effect handlers also fill in
-/// for apps that leave it to them. The app's word wins in whichever order
-/// the two come, so building the core before the app's own parts can't
-/// replace the app's choice.
-struct Preferred<T> {
-    value: RwLock<Option<(T, SetBy)>>,
-}
-
-impl<T> Preferred<T> {
-    const fn new() -> Self {
-        Self {
-            value: RwLock::new(None),
-        }
-    }
-
-    /// The app's own value: always taken.
-    fn set(&self, value: T) {
-        *self.value.write().unwrap_or_else(PoisonError::into_inner) = Some((value, SetBy::Shell));
-    }
-
-    /// The handlers' value: taken unless the app set one.
-    fn set_default(&self, value: T) {
-        let mut slot = self.value.write().unwrap_or_else(PoisonError::into_inner);
-        if !matches!(*slot, Some((_, SetBy::Shell))) {
-            *slot = Some((value, SetBy::Handlers));
-        }
-    }
-
-    fn with<R>(&self, read: impl FnOnce(Option<&T>) -> R) -> R {
-        let slot = self.value.read().unwrap_or_else(PoisonError::into_inner);
-        read(slot.as_ref().map(|(value, _)| value))
-    }
-}
-
-static DIRS: Preferred<MediaDirs> = Preferred::new();
-
-/// Sets where the cache and downloaded tools live, replacing what the shared
-/// handlers set. It must come before the first thumbnail.
+/// Sets where the cache and downloaded tools live. The effect handlers do
+/// this as they are made; it must come before the first thumbnail.
 pub fn configure(dirs: MediaDirs) {
-    DIRS.set(dirs);
-}
-
-/// [`configure`] for the shared handlers: only if the app didn't.
-pub(crate) fn configure_default(dirs: MediaDirs) {
-    DIRS.set_default(dirs);
+    *DIRS.write().unwrap_or_else(PoisonError::into_inner) = Some(dirs);
 }
 
 /// The configured folders, or ones in the temporary folder.
 pub fn dirs() -> MediaDirs {
-    DIRS.with(|dirs| {
-        dirs.cloned().unwrap_or_else(|| {
+    DIRS.read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .unwrap_or_else(|| {
             let root = std::env::temp_dir().join("dirfleet-media");
             MediaDirs {
                 cache: root.clone(),
                 data: root,
             }
         })
-    })
 }
 
 /// How serious a notice is.
@@ -152,29 +103,26 @@ pub(crate) fn notify(level: Notice, text: &str) {
 }
 
 type ChosenFrames = dyn Fn(&Path, u128, u64) -> Option<Duration> + Send + Sync;
-static CHOSEN_FRAMES: Preferred<Box<ChosenFrames>> = Preferred::new();
+static CHOSEN_FRAMES: RwLock<Option<Box<ChosenFrames>>> = RwLock::new(None);
 
-/// Sets where the frame a user chose as a video's thumbnail is looked up.
+/// Sets where the frame a user chose as a video's thumbnail is looked up:
+/// the effects' thumbnail choices do, as they are installed.
 ///
-/// The lookup maps `(path, revision, size)` to the moment in the video. It
-/// replaces what the shared handlers set, so an app keeping its own choices
-/// is always asked.
+/// The lookup maps `(path, revision, size)` to the moment in the video.
 pub fn set_chosen_frames(
     lookup: impl Fn(&Path, u128, u64) -> Option<Duration> + Send + Sync + 'static,
 ) {
-    CHOSEN_FRAMES.set(Box::new(lookup));
-}
-
-/// [`set_chosen_frames`] for the shared handlers: only if the app didn't.
-pub(crate) fn set_default_chosen_frames(
-    lookup: impl Fn(&Path, u128, u64) -> Option<Duration> + Send + Sync + 'static,
-) {
-    CHOSEN_FRAMES.set_default(Box::new(lookup));
+    *CHOSEN_FRAMES
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(lookup));
 }
 
 /// The frame chosen as the video's thumbnail, if any.
 pub fn chosen_frame(path: &Path, revision: u128, size: u64) -> Option<Duration> {
-    CHOSEN_FRAMES.with(|lookup| lookup?(path, revision, size))
+    CHOSEN_FRAMES
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()?(path, revision, size)
 }
 
 pub const VIDEO_PREVIEW_FRAMES: u32 = 12;
@@ -816,38 +764,6 @@ pub fn animated_preview_file_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_apps_setting_outranks_the_handlers_in_either_order() {
-        #[allow(
-            clippy::redundant_closure_for_method_calls,
-            reason = "`Option::copied` is ambiguous between `&T` and `&mut T` here"
-        )]
-        fn read(setting: &Preferred<&'static str>) -> Option<&'static str> {
-            setting.with(|value| value.copied())
-        }
-
-        // The core's handlers come first (egui builds its workspace first).
-        let handlers_first = Preferred::new();
-        handlers_first.set_default("handlers");
-        assert_eq!(read(&handlers_first), Some("handlers"));
-        handlers_first.set("app");
-        assert_eq!(read(&handlers_first), Some("app"));
-        // A second core started later must not take it back.
-        handlers_first.set_default("handlers again");
-        assert_eq!(read(&handlers_first), Some("app"));
-
-        let app_first = Preferred::new();
-        app_first.set("app");
-        app_first.set_default("handlers");
-        assert_eq!(read(&app_first), Some("app"));
-
-        // An app that leaves it to the handlers gets theirs, the latest.
-        let handlers_only = Preferred::new();
-        handlers_only.set_default("first");
-        handlers_only.set_default("second");
-        assert_eq!(read(&handlers_only), Some("second"));
-    }
 
     fn revision_of(path: &Path) -> (u128, u64) {
         let metadata = fs::metadata(path).expect("fixture metadata");

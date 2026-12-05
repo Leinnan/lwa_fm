@@ -54,15 +54,18 @@ pub fn fit_to_window<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
 pub fn open_folder_items(ui: &mut Ui, path: &Path, labels: [&str; 3]) {
     let [tab, window, terminal] = labels;
     if ui.button(tab).clicked() {
-        ActionToPerform::NewTab(path.to_path_buf()).schedule();
+        ActionToPerform::NewTab(path.to_path_buf()).schedule(ui.ctx());
         ui.close();
     }
     if ui.button(window).clicked() {
-        ActionToPerform::NewWindow(path.to_path_buf()).schedule();
+        ActionToPerform::NewWindow(path.to_path_buf()).schedule(ui.ctx());
         ui.close();
     }
     if ui.button(terminal).clicked() {
-        ActionToPerform::OpenInTerminal(path.to_path_buf()).schedule();
+        ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::OpenTerminalAt {
+            path: path.to_string_lossy().into_owned(),
+        }))
+        .schedule(ui.ctx());
         ui.close();
     }
 }
@@ -72,11 +75,11 @@ pub fn favorite_toggle(ui: &mut Ui, path: &Path, favorites: &Locations) {
     let key = path.to_string_lossy();
     if favorites.locations.iter().any(|f| f.path == key) {
         if ui.button("Remove from favorites").clicked() {
-            ActionToPerform::RemoveFromFavorites(key.into_owned().into()).schedule();
+            ActionToPerform::RemoveFromFavorites(key.into_owned().into()).schedule(ui.ctx());
             ui.close();
         }
     } else if ui.button("Add to favorites").clicked() {
-        ActionToPerform::AddToFavorites(key.into_owned().into()).schedule();
+        ActionToPerform::AddToFavorites(key.into_owned().into()).schedule(ui.ctx());
         ui.close();
     }
 }
@@ -86,7 +89,7 @@ pub fn favorite_toggle(ui: &mut Ui, path: &Path, favorites: &Locations) {
 pub fn folder_actions(ui: &mut Ui, path: &Path, favorites: &Locations, open: bool) {
     if open && ui.button("Open").clicked() {
         if let Some(action) = ActionToPerform::path_from_str(path.to_string_lossy(), false) {
-            action.schedule();
+            action.schedule(ui.ctx());
         }
         ui.close();
     }
@@ -96,20 +99,16 @@ pub fn folder_actions(ui: &mut Ui, path: &Path, favorites: &Locations, open: boo
         ["Open in new tab", "Open in new window", "Open in terminal"],
     );
     if ui.button(system_file_manager_label()).clicked() {
-        // Opening a package would launch it; show it in Finder instead.
-        if crate::fs_enum::is_package(path) {
-            #[cfg(target_os = "macos")]
-            if let Err(error) = crate::shell::display_in_explorer(path) {
-                crate::toast!(Error, "{error}");
-            }
-        } else {
-            ActionToPerform::SystemOpen(path.to_string_lossy().into_owned().into()).schedule();
-        }
+        // The core shows a package (which opening would launch) instead.
+        ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::OpenInFileManager {
+            path: path.to_string_lossy().into_owned(),
+        }))
+        .schedule(ui.ctx());
         ui.close();
     }
     ui.separator();
     if ui.button("Paste into folder").clicked() {
-        ActionToPerform::PasteInto(path.to_path_buf()).schedule();
+        ActionToPerform::PasteInto(path.to_path_buf()).schedule(ui.ctx());
         ui.close();
     }
     if ui.button("Copy as path").clicked() {

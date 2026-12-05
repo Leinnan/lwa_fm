@@ -22,7 +22,12 @@ pub fn migrate_legacy_paths() {
     let Some(dirs) = project_dirs() else {
         return;
     };
-    let mut moves = Vec::new();
+    // The plugins are the core's, kept beside its state as other shells
+    // keep them; earlier builds read them from the config folder.
+    let mut moves = vec![(
+        dirs.config_dir.join("plugins"),
+        dirs.data_dir.join("plugins"),
+    )];
     if let Some(old) = eframe::storage_dir(APP_NAME) {
         moves.push((old.join("app.ron"), dirs.data_dir.join("app.ron")));
     }
@@ -33,7 +38,7 @@ pub fn migrate_legacy_paths() {
         moves.extend([
             (
                 old.config_dir().join("plugins"),
-                dirs.config_dir.join("plugins"),
+                dirs.data_dir.join("plugins"),
             ),
             (
                 old.data_dir().join("plugin-data"),

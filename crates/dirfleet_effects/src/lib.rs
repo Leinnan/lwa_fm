@@ -25,6 +25,8 @@ pub mod fs_ops;
 pub mod hash_cache;
 pub mod hashing;
 mod list;
+/// What a listing shows with a view, as the core orders it.
+pub use list::{display_order, display_order_with};
 pub mod listing_cache;
 pub mod listing_io;
 mod local_time;
@@ -116,74 +118,163 @@ pub struct Handlers {
     places: Arc<dyn Fn(Effect) + Send + Sync>,
 }
 
+/// What the effect handlers answer through: every request type the core
+/// sends to them. The crux bridge of each shell is one.
+pub trait Sinks:
+    ResolveSink<ListDir>
+    + ResolveSink<OrderListing>
+    + ResolveSink<ListTrash>
+    + ResolveSink<TrashOp>
+    + ResolveSink<Watch>
+    + ResolveSink<SearchWalk>
+    + ResolveSink<Delay>
+    + ResolveSink<UserFolders>
+    + ResolveSink<WatchDrives>
+    + ResolveSink<Eject>
+    + ResolveSink<SystemOp>
+    + ResolveSink<RunFileOp>
+    + ResolveSink<FindConflicts>
+    + ResolveSink<ClipboardOp>
+    + ResolveSink<ChildDirs>
+    + ResolveSink<FolderSize>
+    + ResolveSink<ProbeMedia>
+    + ResolveSink<FindDuplicates>
+    + ResolveSink<StillThere>
+    + ResolveSink<CompareFolders>
+    + ResolveSink<Recompare>
+    + ResolveSink<HashFile>
+    + ResolveSink<Materialize>
+    + ResolveSink<Connect>
+    + ResolveSink<ReadSidecar>
+    + ResolveSink<LoadState>
+    + ResolveSink<Thumbnail>
+    + ResolveSink<MediaNotices>
+    + ResolveSink<Clock>
+    + ResolveSink<DiskAccessCheck>
+    + ResolveSink<TerminalCheck>
+    + ResolveSink<ClipboardChanges>
+    + ResolveSink<LocalOffsets>
+    + ResolveSink<TagOp>
+    + ResolveSink<ListTagged>
+    + ResolveSink<ThumbnailChoiceOp>
+    + ResolveSink<PickerTiming>
+    + ResolveSink<PickerFrame>
+    + ResolveSink<LoadPlugins>
+    + ResolveSink<PluginMessages>
+    + ResolveSink<CheckActivation>
+    + ResolveSink<WatchPlugins>
+    + Send
+    + Sync
+    + 'static
+{
+}
+
+impl<T> Sinks for T where
+    T: ResolveSink<ListDir>
+        + ResolveSink<OrderListing>
+        + ResolveSink<ListTrash>
+        + ResolveSink<TrashOp>
+        + ResolveSink<Watch>
+        + ResolveSink<SearchWalk>
+        + ResolveSink<Delay>
+        + ResolveSink<UserFolders>
+        + ResolveSink<WatchDrives>
+        + ResolveSink<Eject>
+        + ResolveSink<SystemOp>
+        + ResolveSink<RunFileOp>
+        + ResolveSink<FindConflicts>
+        + ResolveSink<ClipboardOp>
+        + ResolveSink<ChildDirs>
+        + ResolveSink<FolderSize>
+        + ResolveSink<ProbeMedia>
+        + ResolveSink<FindDuplicates>
+        + ResolveSink<StillThere>
+        + ResolveSink<CompareFolders>
+        + ResolveSink<Recompare>
+        + ResolveSink<HashFile>
+        + ResolveSink<Materialize>
+        + ResolveSink<Connect>
+        + ResolveSink<ReadSidecar>
+        + ResolveSink<LoadState>
+        + ResolveSink<Thumbnail>
+        + ResolveSink<MediaNotices>
+        + ResolveSink<Clock>
+        + ResolveSink<DiskAccessCheck>
+        + ResolveSink<TerminalCheck>
+        + ResolveSink<ClipboardChanges>
+        + ResolveSink<LocalOffsets>
+        + ResolveSink<TagOp>
+        + ResolveSink<ListTagged>
+        + ResolveSink<ThumbnailChoiceOp>
+        + ResolveSink<PickerTiming>
+        + ResolveSink<PickerFrame>
+        + ResolveSink<LoadPlugins>
+        + ResolveSink<PluginMessages>
+        + ResolveSink<CheckActivation>
+        + ResolveSink<WatchPlugins>
+        + Send
+        + Sync
+        + 'static
+{
+}
+
+/// What a shell tells the effect handlers about itself.
+#[derive(Debug, Clone, Default)]
+pub struct HandlerOptions {
+    /// Where the app's state is kept between launches; without one nothing
+    /// is loaded or saved, and no plugin of the user's loads.
+    pub state_file: Option<PathBuf>,
+    /// Where thumbnails are cached and downloaded tools go. By default the
+    /// user's cache folder under the name of the state file's folder, and
+    /// beside the state file.
+    pub media_dirs: Option<media::MediaDirs>,
+    /// Where the user's plugins are and plugins keep their storage. By
+    /// default `plugins` and `plugin-data` beside the state file.
+    #[cfg(feature = "plugins")]
+    pub plugin_dirs: Option<plugins::PluginDirs>,
+}
+
 impl Handlers {
-    /// `state_file` is where the app's state is kept between launches;
-    /// without one nothing is loaded or saved. With one, thumbnails are
-    /// cached in the user's cache folder under the name of the state file's
-    /// folder, and downloaded tools go beside the state file; `FFmpeg` is
-    /// then fetched at start when it is missing, unless the
-    /// `DIRFLEET_NO_DOWNLOADS` environment variable is set (tests set it).
+    /// [`Handlers::with_options`] with only a state file.
+    pub fn new<R: Sinks>(sink: &Weak<R>, state_file: Option<PathBuf>) -> Self {
+        Self::with_options(
+            sink,
+            HandlerOptions {
+                state_file,
+                ..HandlerOptions::default()
+            },
+        )
+    }
+
+    /// `options.state_file` is where the app's state is kept between
+    /// launches; without one nothing is loaded or saved. With one, thumbnails
+    /// are cached in the user's cache folder under the name of the state
+    /// file's folder, and downloaded tools go beside the state file, unless
+    /// the options say where; `FFmpeg` is then fetched at start when it is
+    /// missing, unless the `DIRFLEET_NO_DOWNLOADS` environment variable is
+    /// set (tests set it).
     #[allow(clippy::too_many_lines, reason = "a line or two for each handler")]
-    pub fn new<R>(sink: &Weak<R>, state_file: Option<PathBuf>) -> Self
-    where
-        R: ResolveSink<ListDir>
-            + ResolveSink<OrderListing>
-            + ResolveSink<ListTrash>
-            + ResolveSink<TrashOp>
-            + ResolveSink<Watch>
-            + ResolveSink<SearchWalk>
-            + ResolveSink<Delay>
-            + ResolveSink<UserFolders>
-            + ResolveSink<WatchDrives>
-            + ResolveSink<Eject>
-            + ResolveSink<SystemOp>
-            + ResolveSink<RunFileOp>
-            + ResolveSink<FindConflicts>
-            + ResolveSink<ClipboardOp>
-            + ResolveSink<ChildDirs>
-            + ResolveSink<FolderSize>
-            + ResolveSink<ProbeMedia>
-            + ResolveSink<FindDuplicates>
-            + ResolveSink<StillThere>
-            + ResolveSink<CompareFolders>
-            + ResolveSink<Recompare>
-            + ResolveSink<HashFile>
-            + ResolveSink<Materialize>
-            + ResolveSink<Connect>
-            + ResolveSink<ReadSidecar>
-            + ResolveSink<LoadState>
-            + ResolveSink<Thumbnail>
-            + ResolveSink<MediaNotices>
-            + ResolveSink<Clock>
-            + ResolveSink<DiskAccessCheck>
-            + ResolveSink<TerminalCheck>
-            + ResolveSink<ClipboardChanges>
-            + ResolveSink<LocalOffsets>
-            + ResolveSink<TagOp>
-            + ResolveSink<ListTagged>
-            + ResolveSink<ThumbnailChoiceOp>
-            + ResolveSink<PickerTiming>
-            + ResolveSink<PickerFrame>
-            + ResolveSink<LoadPlugins>
-            + ResolveSink<PluginMessages>
-            + ResolveSink<CheckActivation>
-            + ResolveSink<WatchPlugins>
-            + Send
-            + Sync
-            + 'static,
-    {
+    pub fn with_options<R: Sinks>(sink: &Weak<R>, options: HandlerOptions) -> Self {
+        let HandlerOptions {
+            state_file,
+            media_dirs,
+            #[cfg(feature = "plugins")]
+            plugin_dirs,
+        } = options;
+        #[cfg(not(feature = "plugins"))]
+        let plugin_dirs = ();
         let keeps_files = state_file.is_some();
-        configure_media(state_file.as_deref());
+        configure_media(state_file.as_deref(), media_dirs);
         let history = open_history::OpenHistory::shared(
             state_file
                 .as_ref()
                 .map(|file| file.with_file_name("open_history.json")),
         );
-        let choices = Arc::new(thumbnail_choices::ThumbnailChoices::load(
+        let choices = thumbnail_choices::ThumbnailChoices::shared(
             state_file
                 .as_ref()
                 .map(|file| file.with_file_name("thumbnail_choices.json")),
-        ));
+        );
         choices.install();
         choices.prune_in_background();
         let tags = Arc::new(tags::TagStore::load(
@@ -193,7 +284,7 @@ impl Handlers {
         ));
         history.attach_tags(Arc::clone(&tags));
         let tagged_history = Arc::clone(&history);
-        configure_plugins(state_file.as_deref());
+        let plugin_dirs = plugin_folders(state_file.as_deref(), plugin_dirs);
         let vfs = Arc::new(vfs::Vfs::default());
         // Runs that keep no files keep no passwords either.
         let secrets: Arc<dyn credentials::Secrets> = if keeps_files {
@@ -277,7 +368,7 @@ impl Handlers {
             // Reading a video takes a while: each on its own thread.
             picker_timing: on_thread(sink, picker::timing),
             picker_frame: on_thread(sink, picker::frame),
-            plugins: PluginEffects::new(sink),
+            plugins: PluginEffects::new(sink, plugin_dirs),
             delay: {
                 let sink = sink.clone();
                 let timer = searching::Timer::new();
@@ -613,7 +704,12 @@ struct PluginEffects {
 }
 
 impl PluginEffects {
-    fn new<R>(sink: &Weak<R>) -> Self
+    #[cfg_attr(not(feature = "plugins"), allow(clippy::unused_unit))]
+    fn new<R>(
+        sink: &Weak<R>,
+        #[cfg(feature = "plugins")] dirs: plugins::PluginDirs,
+        #[cfg(not(feature = "plugins"))] (): (),
+    ) -> Self
     where
         R: ResolveSink<LoadPlugins>
             + ResolveSink<PluginMessages>
@@ -625,9 +721,13 @@ impl PluginEffects {
     {
         #[cfg(feature = "plugins")]
         {
-            let handler = Arc::new(plugins::PluginHandler::default());
+            let handler = Arc::new(plugins::PluginHandler::new(dirs));
             let (load_sink, message_sink) = (sink.clone(), sink.clone());
-            let (loader, listener) = (Arc::clone(&handler), Arc::clone(&handler));
+            let (loader, listener, watcher) = (
+                Arc::clone(&handler),
+                Arc::clone(&handler),
+                Arc::clone(&handler),
+            );
             Self {
                 load: Arc::new(move |request| loader.load(request, load_sink.clone())),
                 messages: Arc::new(move |request| {
@@ -637,7 +737,7 @@ impl PluginEffects {
                 activation: on_thread(sink, plugins::activated),
                 watch: {
                     let sink = sink.clone();
-                    Arc::new(move |request| plugins::PluginHandler::watch(request, sink.clone()))
+                    Arc::new(move |request| watcher.watch(request, sink.clone()))
                 },
                 handler,
             }
@@ -655,6 +755,7 @@ impl PluginEffects {
                             plugins: Vec::new(),
                             broken: Vec::new(),
                             ffmpeg: None,
+                            folder: None,
                         };
                         let _ = sink.resolve_request(&mut request, found);
                     }
@@ -667,19 +768,25 @@ impl PluginEffects {
     }
 }
 
-/// The user's plugins are in `plugins` beside the state file, and their
-/// storage in `plugin-data`; without a state file only bundled ones load.
+/// The folders the shell gave, or else the user's plugins in `plugins`
+/// beside the state file and their storage in `plugin-data`; without a
+/// state file only bundled plugins load.
 #[cfg(feature = "plugins")]
-fn configure_plugins(state_file: Option<&std::path::Path>) {
-    let folder = state_file.and_then(std::path::Path::parent);
-    plugins::configure(plugins::PluginDirs {
-        plugins: folder.map(|folder| folder.join("plugins")),
-        data: folder.map(|folder| folder.join("plugin-data")),
-    });
+fn plugin_folders(
+    state_file: Option<&std::path::Path>,
+    given: Option<plugins::PluginDirs>,
+) -> plugins::PluginDirs {
+    given.unwrap_or_else(|| {
+        let folder = state_file.and_then(std::path::Path::parent);
+        plugins::PluginDirs {
+            plugins: folder.map(|folder| folder.join("plugins")),
+            data: folder.map(|folder| folder.join("plugin-data")),
+        }
+    })
 }
 
 #[cfg(not(feature = "plugins"))]
-const fn configure_plugins(_: Option<&std::path::Path>) {}
+const fn plugin_folders(_: Option<&std::path::Path>, (): ()) {}
 
 /// Where what can be made again is kept, for the app whose state is in
 /// `state_file`: the system's cache folder, under the name of the state's
@@ -696,14 +803,19 @@ fn cache_folder(state_file: Option<&std::path::Path>) -> Option<PathBuf> {
     )
 }
 
-fn configure_media(state_file: Option<&std::path::Path>) {
-    if let Some((folder, cache)) = state_file
-        .and_then(std::path::Path::parent)
-        .zip(cache_folder(state_file))
-    {
-        media::configure_default(media::MediaDirs {
+/// Points the media service at the folders the shell gave, or else at the
+/// ones that go with the state file. A run without either leaves it alone.
+fn configure_media(state_file: Option<&std::path::Path>, given: Option<media::MediaDirs>) {
+    let dirs = given.or_else(|| {
+        let (folder, cache) = state_file
+            .and_then(std::path::Path::parent)
+            .zip(cache_folder(state_file))?;
+        Some(media::MediaDirs {
             cache,
             data: folder.to_path_buf(),
-        });
+        })
+    });
+    if let Some(dirs) = dirs {
+        media::configure(dirs);
     }
 }

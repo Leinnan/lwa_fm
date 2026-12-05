@@ -170,6 +170,15 @@ impl Operation for OrderListing {
 pub struct Watch {
     pub id: u64,
     pub path: String,
+    /// More folders watched with `path`: those an `in:` search reads.
+    /// Rust shells only; the others watch `path` alone.
+    #[serde(skip)]
+    #[facet(skip)]
+    pub more: Vec<String>,
+    /// Subfolders are watched too: a search reads them. Rust shells only.
+    #[serde(skip)]
+    #[facet(skip)]
+    pub recursive: bool,
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -280,6 +289,13 @@ pub struct PersistedState {
     /// were tags.
     #[serde(default)]
     pub tags: Option<Vec<super::TagDef>>,
+    /// The egui app's side panels.
+    #[serde(default)]
+    pub panels: super::PanelLayout,
+    /// The parts of the egui app's old state already brought in, so none
+    /// is brought in twice.
+    #[serde(default)]
+    pub imported: super::Imported,
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]

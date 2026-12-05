@@ -1,5 +1,5 @@
-//! Thumbnails and animated previews of the images and videos on screen, as
-//! egui's.
+//! Thumbnails and animated previews of the images and videos on screen, for
+//! every shell, egui's among them.
 //!
 //! After each event the core asks for the media files each shown tab has in
 //! view, sized for how the tab is drawn, and for the inspector's item at a
@@ -510,7 +510,7 @@ pub(super) fn row_edge(tab: &Tab, model: &Model) -> u32 {
 }
 
 /// The edge grid thumbnails are made at for icons of `size`.
-pub(super) fn grid_edge_for(size: super::IconSize) -> u32 {
+pub fn grid_edge_for(size: super::IconSize) -> u32 {
     let drawn = size.points() * SCALE;
     GRID_TIERS
         .into_iter()
@@ -753,7 +753,7 @@ impl DirFleet {
                         .retain(|_, known| known.state != State::Failed);
                     model.media.retry_unread();
                 }
-                Self::toast(model, notice.kind, notice.text)
+                Self::media_toast(model, notice.kind, notice.text)
             }
             _ => Command::done(),
         }

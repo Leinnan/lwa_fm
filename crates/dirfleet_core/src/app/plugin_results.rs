@@ -50,6 +50,15 @@ pub(super) struct Panel {
     last_filter: SizeFilter,
 }
 
+/// A results dialog kept in the background, for Rust shells. Never
+/// serialized.
+#[derive(Facet, Clone, Debug, PartialEq, Eq, Default)]
+pub struct KeptResultsView {
+    /// For `ShowPluginResults` and `DiscardPluginResults`.
+    pub key: String,
+    pub title: String,
+}
+
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ResultsColumnView {
     pub title: String,
@@ -391,6 +400,27 @@ impl DirFleet {
     }
 
     /// The shown dialog, unless a form opened from it is in front.
+    /// The results dialogs kept from ended runs and not shown, to bring back
+    /// or discard; a running one shows in the jobs instead.
+    pub(super) fn kept_results_view(model: &Model) -> Vec<KeptResultsView> {
+        let plugins = &model.plugins;
+        plugins
+            .panels
+            .iter()
+            .filter(|panel| panel.table.is_some())
+            .filter(|panel| plugins.shown_panel.as_deref() != Some(panel.key().as_str()))
+            .filter(|panel| {
+                !panel
+                    .job
+                    .is_some_and(|id| plugins.jobs.iter().any(|job| job.id == id))
+            })
+            .map(|panel| KeptResultsView {
+                key: panel.key(),
+                title: panel.title.clone(),
+            })
+            .collect()
+    }
+
     pub(super) fn results_view(model: &Model) -> Option<PluginResultsView> {
         let plugins = &model.plugins;
         if plugins.form.is_some() {
@@ -476,8 +506,26 @@ impl DirFleet {
                 render()
             }
             Event::OpenPluginResultsRow { path } => {
+                let tab = Self::shown_panel(model).and_then(|panel| panel.context.tab);
                 model.plugins.shown_panel = None;
-                Self::new_window(model, Some(path))
+                Self::open_in_new_tab(model, tab, path)
+            }
+            Event::DiscardPluginResults { key } => {
+                let plugins = &mut model.plugins;
+                let running = |job: Option<u64>| {
+                    job.is_some_and(|id| plugins.jobs.iter().any(|j| j.id == id))
+                };
+                if let Some(index) = plugins
+                    .panels
+                    .iter()
+                    .position(|panel| panel.key() == key && !running(panel.job))
+                {
+                    plugins.panels.remove(index);
+                    if plugins.shown_panel.as_deref() == Some(key.as_str()) {
+                        plugins.shown_panel = None;
+                    }
+                }
+                render()
             }
             Event::RefreshPluginResultsRow { path } => {
                 let Some(panel) = Self::shown_panel(model) else {
@@ -753,13 +801,21 @@ impl DirFleet {
             path: path.clone(),
             busy: item.busy.clone().unwrap_or_else(|| "Working…".to_owned()),
         };
-        let plugin = panel.plugin.clone();
+        let own = panel.plugin.clone();
         let context = CallContext {
             dir: Some(path),
             tab: panel.context.tab,
             ..Default::default()
         };
-        Self::start_plugin_action(model, &plugin, action, context, Some((row, item.title)))
+        // Its own action by its id alone, or any plugin's by its full id,
+        // as Folder Usage names Rust Clean's.
+        let (plugin, action) = match action.rsplit_once('.') {
+            Some((plugin, id)) if model.plugins.action(plugin, id).is_some() => {
+                (plugin.to_owned(), id.to_owned())
+            }
+            _ => (own, action.to_owned()),
+        };
+        Self::start_plugin_action(model, &plugin, &action, context, Some((row, item.title)))
     }
 
     /// A job ended: the dialog it filled stops running and says what failed;
@@ -804,7 +860,30 @@ impl DirFleet {
                 Self::set_row_status(model, &row, Some(RowStatus::Failed(failed)));
                 render()
             }
+            // What it asked the app to do with the files must be done
+            // before the sizes say anything.
+            None if !model.plugins.file_ops.is_empty() => {
+                Self::set_row_status(model, &row, Some(RowStatus::Working(row.busy.clone())));
+                model.plugins.measure_after_ops.push(row);
+                render()
+            }
             None => Self::measure_row_again(model, &row),
         }
+    }
+
+    /// A file operation ended: once none a plugin asked for still runs, the
+    /// rows waiting for them are measured again.
+    pub(super) fn plugin_file_op_ended(model: &mut Model, id: u64) -> Command<Effect, Event> {
+        let before = model.plugins.file_ops.len();
+        model.plugins.file_ops.retain(|op| *op != id);
+        if model.plugins.file_ops.len() == before || !model.plugins.file_ops.is_empty() {
+            return Command::done();
+        }
+        let rows = std::mem::take(&mut model.plugins.measure_after_ops);
+        let commands: Vec<_> = rows
+            .iter()
+            .map(|row| Self::measure_row_again(model, row))
+            .collect();
+        Command::all(commands)
     }
 }

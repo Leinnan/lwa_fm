@@ -8,7 +8,7 @@
 use super::folder_usage;
 use super::permissions::Permission;
 use super::sandbox::{ContextDirectory, Services};
-use super::{AppRequest, NotifyLevel, PluginMsg, send};
+use super::{AppRequest, NotifyLevel, PluginMsg};
 use crate::child_process::{self, RunError};
 use crate::usage::Options as UsageOptions;
 use dirfleet_core::fileops::{ConflictPolicy, FileOp};
@@ -59,14 +59,27 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 _ => NotifyLevel::Info,
             };
             let name = services(lua)?.code.manifest.name.clone();
-            send(PluginMsg::App(AppRequest::Notify {
-                level,
-                text: format!("{name}: {text}"),
-            }));
+            send(
+                lua,
+                PluginMsg::App(AppRequest::Notify {
+                    level,
+                    text: format!("{name}: {text}"),
+                }),
+            );
             Ok(())
         })?,
     )?;
     lua.globals().set("dirfleet", dirfleet)
+}
+
+/// Hands a message to the host the calling plugin runs for.
+fn send(lua: &Lua, message: PluginMsg) {
+    let env = lua
+        .app_data_ref::<Services>()
+        .map(|services| services.env.clone());
+    if let Some(env) = env {
+        env.send(message);
+    }
 }
 
 fn services(lua: &Lua) -> mlua::Result<mlua::AppDataRef<'_, Services>> {
@@ -615,11 +628,14 @@ fn ops_table(lua: &Lua) -> mlua::Result<Table> {
         lua.create_function(
             move |lua, (srcs, dst, conflict): (Value, String, Option<String>)| {
                 write(lua)?;
-                send(PluginMsg::App(AppRequest::FileOp(FileOp::Copy {
-                    srcs: paths_arg(srcs)?,
-                    dst: absolute(&dst)?,
-                    policy: policy(conflict.as_deref())?,
-                })));
+                send(
+                    lua,
+                    PluginMsg::App(AppRequest::FileOp(FileOp::Copy {
+                        srcs: paths_arg(srcs)?,
+                        dst: absolute(&dst)?,
+                        policy: policy(conflict.as_deref())?,
+                    })),
+                );
                 Ok(())
             },
         )?,
@@ -629,11 +645,14 @@ fn ops_table(lua: &Lua) -> mlua::Result<Table> {
         lua.create_function(
             move |lua, (srcs, dst, conflict): (Value, String, Option<String>)| {
                 write(lua)?;
-                send(PluginMsg::App(AppRequest::FileOp(FileOp::Move {
-                    srcs: paths_arg(srcs)?,
-                    dst: absolute(&dst)?,
-                    policy: policy(conflict.as_deref())?,
-                })));
+                send(
+                    lua,
+                    PluginMsg::App(AppRequest::FileOp(FileOp::Move {
+                        srcs: paths_arg(srcs)?,
+                        dst: absolute(&dst)?,
+                        policy: policy(conflict.as_deref())?,
+                    })),
+                );
                 Ok(())
             },
         )?,
@@ -642,9 +661,10 @@ fn ops_table(lua: &Lua) -> mlua::Result<Table> {
         "trash",
         lua.create_function(move |lua, paths: Value| {
             write(lua)?;
-            send(PluginMsg::App(AppRequest::FileOp(FileOp::Trash(
-                paths_arg(paths)?,
-            ))));
+            send(
+                lua,
+                PluginMsg::App(AppRequest::FileOp(FileOp::Trash(paths_arg(paths)?))),
+            );
             Ok(())
         })?,
     )?;
@@ -652,9 +672,10 @@ fn ops_table(lua: &Lua) -> mlua::Result<Table> {
         "delete",
         lua.create_function(move |lua, paths: Value| {
             write(lua)?;
-            send(PluginMsg::App(AppRequest::FileOp(FileOp::Delete(
-                paths_arg(paths)?,
-            ))));
+            send(
+                lua,
+                PluginMsg::App(AppRequest::FileOp(FileOp::Delete(paths_arg(paths)?))),
+            );
             Ok(())
         })?,
     )?;
@@ -673,10 +694,10 @@ fn ops_table(lua: &Lua) -> mlua::Result<Table> {
             } else {
                 from.with_file_name(to)
             };
-            send(PluginMsg::App(AppRequest::FileOp(FileOp::Rename {
-                from,
-                to,
-            })));
+            send(
+                lua,
+                PluginMsg::App(AppRequest::FileOp(FileOp::Rename { from, to })),
+            );
             Ok(())
         })?,
     )?;
@@ -1203,29 +1224,32 @@ fn app_table(lua: &Lua) -> mlua::Result<Table> {
     let table = lua.create_table()?;
     table.set(
         "open",
-        lua.create_function(|_, path: String| {
-            send(PluginMsg::App(AppRequest::Open(absolute(&path)?)));
+        lua.create_function(|lua, path: String| {
+            send(lua, PluginMsg::App(AppRequest::Open(absolute(&path)?)));
             Ok(())
         })?,
     )?;
     table.set(
         "open_in_new_tab",
-        lua.create_function(|_, path: String| {
-            send(PluginMsg::App(AppRequest::OpenInNewTab(absolute(&path)?)));
+        lua.create_function(|lua, path: String| {
+            send(
+                lua,
+                PluginMsg::App(AppRequest::OpenInNewTab(absolute(&path)?)),
+            );
             Ok(())
         })?,
     )?;
     table.set(
         "refresh",
-        lua.create_function(|_, ()| {
-            send(PluginMsg::App(AppRequest::Refresh));
+        lua.create_function(|lua, ()| {
+            send(lua, PluginMsg::App(AppRequest::Refresh));
             Ok(())
         })?,
     )?;
     table.set(
         "select",
-        lua.create_function(|_, paths: Value| {
-            send(PluginMsg::App(AppRequest::Select(paths_arg(paths)?)));
+        lua.create_function(|lua, paths: Value| {
+            send(lua, PluginMsg::App(AppRequest::Select(paths_arg(paths)?)));
             Ok(())
         })?,
     )?;
@@ -1244,14 +1268,17 @@ fn app_table(lua: &Lua) -> mlua::Result<Table> {
                     path.display()
                 )));
             }
-            send(PluginMsg::App(AppRequest::SystemOpen(path)));
+            send(lua, PluginMsg::App(AppRequest::SystemOpen(path)));
             Ok(())
         })?,
     )?;
     table.set(
         "open_terminal",
-        lua.create_function(|_, path: String| {
-            send(PluginMsg::App(AppRequest::OpenTerminal(absolute(&path)?)));
+        lua.create_function(|lua, path: String| {
+            send(
+                lua,
+                PluginMsg::App(AppRequest::OpenTerminal(absolute(&path)?)),
+            );
             Ok(())
         })?,
     )?;
@@ -1267,11 +1294,14 @@ fn install_results_api(lua: &Lua, table: &Table) -> mlua::Result<()> {
             spec.check().map_err(mlua::Error::runtime)?;
             needs_results_action(lua)?;
             let services = services(lua)?;
-            send(PluginMsg::App(AppRequest::ShowTable {
-                plugin: services.code.id().to_owned(),
-                job: services.job.as_ref().map(|job| job.id),
-                spec,
-            }));
+            send(
+                lua,
+                PluginMsg::App(AppRequest::ShowTable {
+                    plugin: services.code.id().to_owned(),
+                    job: services.job.as_ref().map(|job| job.id),
+                    spec,
+                }),
+            );
             Ok(())
         })?,
     )?;
@@ -1292,11 +1322,14 @@ fn install_results_api(lua: &Lua, table: &Table) -> mlua::Result<()> {
                 .job
                 .as_ref()
                 .ok_or_else(|| mlua::Error::runtime("update_table_rows requires a results job"))?;
-            send(PluginMsg::App(AppRequest::PatchTable {
-                plugin: services.code.id().to_owned(),
-                job: job.id,
-                patch,
-            }));
+            send(
+                lua,
+                PluginMsg::App(AppRequest::PatchTable {
+                    plugin: services.code.id().to_owned(),
+                    job: job.id,
+                    patch,
+                }),
+            );
             Ok(())
         })?,
     )?;
@@ -1306,11 +1339,14 @@ fn install_results_api(lua: &Lua, table: &Table) -> mlua::Result<()> {
             let update: super::RowUpdate = lua.from_value(update)?;
             needs_results_action(lua)?;
             let services = services(lua)?;
-            send(PluginMsg::App(AppRequest::UpdateTableRow {
-                plugin: services.code.id().to_owned(),
-                job: services.job.as_ref().map(|job| job.id),
-                update,
-            }));
+            send(
+                lua,
+                PluginMsg::App(AppRequest::UpdateTableRow {
+                    plugin: services.code.id().to_owned(),
+                    job: services.job.as_ref().map(|job| job.id),
+                    update,
+                }),
+            );
             Ok(())
         })?,
     )
@@ -1322,7 +1358,7 @@ fn clipboard_table(lua: &Lua) -> mlua::Result<Table> {
         "set_text",
         lua.create_function(|lua, text: String| {
             require(lua, &Permission::Clipboard)?;
-            send(PluginMsg::App(AppRequest::Clipboard(text)));
+            send(lua, PluginMsg::App(AppRequest::Clipboard(text)));
             Ok(())
         })?,
     )?;
@@ -1343,10 +1379,13 @@ fn log_table(lua: &Lua) -> mlua::Result<Table> {
                     "warn" => log::warn!("[{id}] {text}"),
                     _ => {
                         log::error!("[{id}] {text}");
-                        send(PluginMsg::Error {
-                            plugin: id,
-                            message: text,
-                        });
+                        send(
+                            lua,
+                            PluginMsg::Error {
+                                plugin: id,
+                                message: text,
+                            },
+                        );
                     }
                 }
                 Ok(())
@@ -1376,7 +1415,11 @@ fn job_table(lua: &Lua) -> mlua::Result<Table> {
 
 fn storage_path(lua: &Lua) -> mlua::Result<PathBuf> {
     let id = plugin_id(lua)?;
-    super::discovery::data_dir()
+    services(lua)?
+        .env
+        .dirs
+        .data
+        .as_ref()
         .map(|dir| dir.join(format!("{id}.json")))
         .ok_or_else(|| mlua::Error::runtime("no data folder for plugin storage"))
 }
@@ -1426,11 +1469,14 @@ fn invalidate_table(lua: &Lua, bar: bool) -> mlua::Result<Table> {
     table.set(
         "invalidate",
         lua.create_function(move |lua, ()| {
-            send(PluginMsg::Invalidate {
-                plugin: plugin_id(lua)?,
-                bar,
-                inspector: !bar,
-            });
+            send(
+                lua,
+                PluginMsg::Invalidate {
+                    plugin: plugin_id(lua)?,
+                    bar,
+                    inspector: !bar,
+                },
+            );
             Ok(())
         })?,
     )?;

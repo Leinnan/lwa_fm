@@ -9,10 +9,30 @@ use super::keymap::Command;
 use super::ui::{self, DialogButton};
 
 impl App {
+    /// Runs the core's command `id`: as egui's own command where egui has
+    /// one (some are the shell's to carry out), otherwise by the core.
+    pub(crate) fn run_core_id(&mut self, ctx: &Context, id: dirfleet_core::app::CommandId) {
+        use dirfleet_core::app::CommandId;
+        if let Some(command) = Command::from_core(id) {
+            self.run_command(ctx, command);
+            return;
+        }
+        if id == CommandId::EmptyTrash {
+            self.confirm_empty_trash();
+            return;
+        }
+        let window = self.tabs.current_window().number();
+        if let Some(tab) = self.tabs.get_current_index() {
+            self.tabs.send_to_core(Event::RunCommand {
+                command: id,
+                window,
+                tab: tab.number(),
+            });
+        }
+    }
+
     /// Runs a command the core carries out on the current window or tab.
     pub(crate) fn run_core_command(&mut self, command: Command) {
-        // The core acts on the selection: it has egui's first.
-        self.tabs.sync_selections();
         let window = self.tabs.current_window().number();
         let Some(tab) = self.tabs.get_current_index() else {
             return;
@@ -27,6 +47,11 @@ impl App {
                 | Command::SelectByPattern
                 | Command::FindDuplicates
                 | Command::CompareFolders
+                | Command::ToggleHidden
+                | Command::ViewList
+                | Command::ViewGrid
+                | Command::CopyAsPath
+                | Command::ReopenClosedTab
         ) {
             return;
         }
@@ -42,7 +67,7 @@ impl App {
         if matches!(command, Command::CopyToOtherPane | Command::MoveToOtherPane)
             && let Some(reason) = self.other_pane_refusal()
         {
-            crate::toast!(Info, "{reason}");
+            self.toast(dirfleet_core::app::ToastKind::Info, reason);
             return;
         }
         if command == Command::CompareFolders
@@ -52,9 +77,9 @@ impl App {
                 .window(window)
                 .is_some_and(|window| window.compare.is_none())
         {
-            crate::toast!(
-                Info,
-                "Compare needs two panes showing folders, neither inside the other"
+            self.toast(
+                dirfleet_core::app::ToastKind::Info,
+                "Compare needs two panes showing folders, neither inside the other".to_owned(),
             );
             return;
         }
@@ -89,7 +114,7 @@ impl App {
     /// Draws the core's Select by Pattern dialog.
     pub(crate) fn select_pattern_ui(&mut self, ctx: &Context) {
         let Some((tab, view)) = self.select_pattern_tab() else {
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
             return;
         };
         let id = egui::Id::unique(("select_pattern", tab));
@@ -150,7 +175,7 @@ impl App {
         }
         if ends {
             ctx.data_mut(|data| data.remove::<String>(id));
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
         }
     }
 }
@@ -158,7 +183,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::commands::COMMANDS_QUEUE;
     use crate::app::dock::{TabData, Workspace};
     use std::path::{Path, PathBuf};
 
@@ -184,15 +208,13 @@ mod tests {
 
     fn listed(app: &App, path: &Path, count: usize) -> bool {
         app.tabs.tabs().any(|tab| {
-            tab.current_path.single_path().as_deref() == Some(path)
-                && tab.visible_entries.len() == count
+            tab.current_path.single_path().as_deref() == Some(path) && tab.rows.order.len() == count
         })
     }
 
     #[test]
     fn copying_to_the_other_pane_and_swapping_go_through_the_core() {
         let _guard = egui_mev_test::snapshot_lock();
-        while COMMANDS_QUEUE.pop().is_some() {}
         let (left, right) = (folder("left", &["a.txt"]), folder("right", &[]));
         let mut tabs = Workspace::from_tabs(vec![TabData::from_path(&left)]);
         let left_tab = tabs.get_current_index().expect("tab");
@@ -208,11 +230,7 @@ mod tests {
         app.tabs.send_to_core(Event::ActivateTab {
             tab: left_tab.number(),
         });
-        app.tabs
-            .get_tab_by_id(left_tab)
-            .expect("tab")
-            .selection
-            .set_rows([0]);
+        app.tabs.select_rows(left_tab, [0]);
         app.run_core_command(Command::CopyToOtherPane);
         run(&mut app, &ctx, "copied", &|_| right.join("a.txt").is_file());
         assert!(left.join("a.txt").is_file(), "copied, not moved");
@@ -242,13 +260,11 @@ mod tests {
         });
         let _ = std::fs::remove_dir_all(&left);
         let _ = std::fs::remove_dir_all(&right);
-        while COMMANDS_QUEUE.pop().is_some() {}
     }
 
     #[test]
     fn rows_are_selected_by_pattern_and_by_extension_in_the_core() {
         let _guard = egui_mev_test::snapshot_lock();
-        while COMMANDS_QUEUE.pop().is_some() {}
         let here = folder("select", &["a.txt", "b.txt", "c.md"]);
         let mut app = App {
             tabs: Workspace::from_tabs(vec![TabData::from_path(&here)]),
@@ -287,18 +303,13 @@ mod tests {
             let tab = app.tabs.get_tab_by_id(id).expect("tab");
             (0..3).find(|&row| tab.entry_at(row).is_some_and(|e| e.file_name == "a.txt"))
         };
-        app.tabs
-            .get_tab_by_id(id)
-            .expect("tab")
-            .selection
-            .set_rows(a_txt);
+        app.tabs.select_rows(id, a_txt);
         app.drain_command_queue(&ctx);
         assert_eq!(selected(&mut app), ["a.txt"]);
         app.run_core_command(Command::SelectSameExtension);
         run(&mut app, &ctx, "selected", &|app| selected(app).len() == 2);
         assert_eq!(selected(&mut app), ["a.txt", "b.txt"]);
         let _ = std::fs::remove_dir_all(&here);
-        while COMMANDS_QUEUE.pop().is_some() {}
     }
 
     /// The tab showing a scan's results, once it has `rows` of them.
@@ -307,7 +318,7 @@ mod tests {
             .tabs()
             .find(|tab| {
                 tab.results.as_ref().is_some_and(|results| !results.running)
-                    && tab.visible_entries.len() == rows
+                    && tab.rows.order.len() == rows
             })
             .map(|tab| tab.id)
     }
@@ -315,7 +326,6 @@ mod tests {
     #[test]
     fn duplicates_are_found_in_a_tab_of_their_own_and_selected_but_one() {
         let _guard = egui_mev_test::snapshot_lock();
-        while COMMANDS_QUEUE.pop().is_some() {}
         let here = folder("dupes", &["a.txt", "lone.txt"]);
         std::fs::create_dir_all(here.join("copy")).expect("creates");
         std::fs::write(here.join("copy/a.txt"), "a.txt").expect("writes");
@@ -359,28 +369,22 @@ mod tests {
                 .map(|entry| entry.get_path())
                 .expect("a copy")
         };
-        app.submit_file_op(
-            &ctx,
-            crate::fileops::FileOp::Trash(vec![doomed.clone()]),
-            crate::app::file_ops::AfterOp::Nothing,
-        );
+        app.submit_file_op(&ctx, crate::fileops::FileOp::Trash(vec![doomed.clone()]));
         run(&mut app, &ctx, "trashed", &|app| {
             !doomed.exists()
                 && app.tabs.get_tab_by_id(id).is_some_and(|tab| {
                     tab.results
                         .as_ref()
                         .is_some_and(|results| results.sets == 0)
-                        && tab.visible_entries.is_empty()
+                        && tab.rows.order.is_empty()
                 })
         });
         let _ = std::fs::remove_dir_all(&here);
-        while COMMANDS_QUEUE.pop().is_some() {}
     }
 
     #[test]
     fn two_panes_are_compared_and_copied_across_through_the_core() {
         let _guard = egui_mev_test::snapshot_lock();
-        while COMMANDS_QUEUE.pop().is_some() {}
         let left = folder("cmp_left", &["both.txt", "only_left.txt"]);
         let right = folder("cmp_right", &["both.txt"]);
         let mut tabs = Workspace::from_tabs(vec![TabData::from_path(&left)]);
@@ -420,6 +424,5 @@ mod tests {
         });
         let _ = std::fs::remove_dir_all(&left);
         let _ = std::fs::remove_dir_all(&right);
-        while COMMANDS_QUEUE.pop().is_some() {}
     }
 }

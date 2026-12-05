@@ -1,28 +1,22 @@
-//! The "Select thumbnail" dialog: a large preview of the selected frame next
-//! to a contact sheet of the video's frames in time order, with a `+` between
-//! any two of them to look closer (see [`super::thumbnail_timeline`]). The
-//! chosen frame becomes the video's thumbnail (see [`super::thumbnail_choice`]).
+//! The "Choose thumbnail" dialog, as the core keeps it
+//! (`ViewModel::thumbnail_picker`): a large preview of the selected frame
+//! next to a contact sheet of the video's frames in time order, with a `+`
+//! between any two of them to look closer. The core extracts the frames one
+//! at a time and makes the chosen one the video's thumbnail; this draws them
+//! and sends it what the user does.
 use std::path::Path;
-use std::time::Duration;
 
+use dirfleet_core::app::{Event, PickerFrameView, PickerGapView, ThumbnailPickerView};
 use egui::{Color32, Context, Key, Modifiers, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use super::App;
-use super::assets::PickerFrame;
+use super::assets::AssetManager;
 use super::commands::{ActionToPerform, ModalWindow};
 use super::file_ops::escape_pressed;
-use super::thumbnail_choice;
-use super::thumbnail_timeline::{FrameTimeline, Gap, Slot};
 use super::ui::{DialogButton, Palette, dialog_buttons, dialog_frame};
-use crate::data::files::DirEntry;
 
+/// What egui keeps of the open dialog; the rest is the core's.
 pub struct ThumbnailPicker {
-    entry: DirEntry,
-    /// The choice when the dialog opened, in milliseconds; `None` is the
-    /// default frame.
-    current: Option<u64>,
-    /// The frame clicked in the dialog, in milliseconds.
-    selected: Option<u64>,
     /// The selection moved by keyboard: the contact sheet must follow it.
     reveal_selected: bool,
     /// How many frames the contact sheet last fit in a row.
@@ -37,76 +31,23 @@ const GUTTER: f32 = 22.0;
 const TWO_PANES_FROM: f32 = 640.0;
 const CORNER: f32 = 4.0;
 
-/// `m:ss` (or `h:mm:ss`) of a position in the video.
-fn clock(at: Duration) -> String {
-    let seconds = at.as_secs();
-    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-    if hours > 0 {
-        format!("{hours}:{minutes:02}:{seconds:02}")
-    } else {
-        format!("{minutes}:{seconds:02}")
-    }
-}
-
-/// [`clock`] with tenths of a second, for frames too close to tell apart
-/// without them.
-fn fine_clock(at: Duration) -> String {
-    format!("{}.{}", clock(at), at.subsec_millis() / 100)
-}
-
-/// How to label `ms` on a sheet where its neighbours are at `previous` and
-/// `next`: finer once they are less than a second away.
-fn cell_label(ms: u64, previous: Option<u64>, next: Option<u64>) -> String {
-    let close = |other: Option<u64>| other.is_some_and(|other| other.abs_diff(ms) < 1_000);
-    let at = Duration::from_millis(ms);
-    if close(previous) || close(next) {
-        fine_clock(at)
-    } else {
-        clock(at)
-    }
-}
-
-fn gap_tooltip(gap: Gap) -> String {
-    let label = |ms| {
-        let at = Duration::from_millis(ms);
-        if gap.to - gap.from < 5_000 {
-            fine_clock(at)
-        } else {
-            clock(at)
-        }
-    };
-    format!(
-        "Add frames between {} and {}",
-        label(gap.from),
-        label(gap.to)
-    )
-}
-
-/// What to make the thumbnail before closing the dialog.
-#[derive(Clone, Copy)]
-enum Apply {
-    Frame(u64),
-    Default,
-}
-
-/// What the user did in the dialog this frame.
-#[derive(Default)]
-struct Outcome {
-    apply: Option<Apply>,
-    fill: Option<Gap>,
-    close: bool,
-}
-
 /// `size` scaled to fit in `area`, centered.
 fn letterbox(area: Rect, size: Vec2) -> Rect {
     let scale = (area.width() / size.x).min(area.height() / size.y);
     Rect::from_center_size(area.center(), size * scale)
 }
 
-fn paint_frame(ui: &Ui, area: Rect, frame: &PickerFrame) {
-    egui::Image::new(&frame.texture)
-        .corner_radius(CORNER)
-        .paint_at(ui, letterbox(area, frame.texture.size_vec2()));
+/// Draws the frame image `file` into `area`; a spinner while it is decoded
+/// or extracted.
+fn paint_frame(ui: &Ui, assets: &mut AssetManager, area: Rect, file: &str, spinner: f32) {
+    match assets.request_file_texture(file) {
+        Some(texture) => {
+            egui::Image::new(&texture)
+                .corner_radius(CORNER)
+                .paint_at(ui, letterbox(area, texture.size_vec2()));
+        }
+        None => paint_spinner(ui, area, spinner),
+    }
 }
 
 /// A spinner in the middle of `area` that leaves the layout alone.
@@ -132,89 +73,46 @@ fn paint_badge(ui: &Ui, area: Rect, text: &str) {
         .galley(rect.min + Vec2::new(4.0, 1.0), galley, color);
 }
 
+const fn fill(gap: &PickerGapView) -> Event {
+    Event::FillPickerGap {
+        from: gap.from,
+        to: gap.to,
+    }
+}
+
 impl ThumbnailPicker {
-    /// The frame shown as selected: without a choice, the default one.
-    fn highlighted(&self, timeline: &FrameTimeline<PickerFrame>) -> Option<u64> {
-        self.selected
-            .or(self.current)
-            .or_else(|| timeline.default_ms())
-    }
-
-    /// `Current`, `Default` or nothing for the frame at `ms`.
-    fn badge(&self, timeline: &FrameTimeline<PickerFrame>, ms: u64) -> Option<&'static str> {
-        if self.current == Some(ms) {
-            Some("Current")
-        } else if timeline.default_ms() == Some(ms) {
-            Some("Default")
-        } else {
-            None
-        }
-    }
-
-    /// Whether confirming would change anything.
-    fn can_apply(&self, timeline: &FrameTimeline<PickerFrame>) -> bool {
-        self.selected
-            .is_some_and(|ms| self.current != Some(ms) && timeline.frame(ms).is_some())
-    }
-
-    const fn select_by_keyboard(&mut self, target: Option<u64>) {
-        if let Some(target) = target {
-            self.selected = Some(target);
-            self.reveal_selected = true;
-        }
-    }
-
-    fn handle_keys(
-        &mut self,
-        ctx: &Context,
-        timeline: &FrameTimeline<PickerFrame>,
-        outcome: &mut Outcome,
-    ) {
-        let Some(from) = self.highlighted(timeline) else {
-            return;
-        };
+    /// The keys of the dialog: arrows walk the finished frames, Enter uses
+    /// the selected one.
+    fn handle_keys(&mut self, ctx: &Context, view: &ThumbnailPickerView, events: &mut Vec<Event>) {
         let pressed = |key| ctx.input_mut(|input| input.consume_key(Modifiers::NONE, key));
-        // Moves over finished frames only, `steps` of them.
-        let walk = |forward: bool, steps: usize| {
-            let mut position = from;
-            let mut reached = None;
-            for _ in 0..steps {
-                let Some(next) = timeline.ready_neighbor(position, forward) else {
-                    break;
-                };
-                position = next;
-                reached = Some(next);
+        let row = u32::try_from(self.columns).unwrap_or(1);
+        for (key, forward, steps) in [
+            (Key::ArrowLeft, false, 1),
+            (Key::ArrowRight, true, 1),
+            (Key::ArrowUp, false, row),
+            (Key::ArrowDown, true, row),
+        ] {
+            if pressed(key) {
+                events.push(Event::StepPickerFrame { forward, steps });
+                self.reveal_selected = true;
             }
-            reached
-        };
-        if pressed(Key::ArrowLeft) {
-            self.select_by_keyboard(walk(false, 1));
-        }
-        if pressed(Key::ArrowRight) {
-            self.select_by_keyboard(walk(true, 1));
-        }
-        if pressed(Key::ArrowUp) {
-            self.select_by_keyboard(walk(false, self.columns));
-        }
-        if pressed(Key::ArrowDown) {
-            self.select_by_keyboard(walk(true, self.columns));
         }
         // Enter on a focused button belongs to that button.
         let button_focused = ctx.memory(|memory| memory.focused().is_some());
-        if !button_focused && self.can_apply(timeline) && pressed(Key::Enter) {
-            outcome.apply = self.selected.map(Apply::Frame);
+        if !button_focused && view.can_apply && pressed(Key::Enter) {
+            events.push(Event::UsePickerFrame);
         }
     }
 
     fn large_preview(
         &mut self,
         ui: &mut Ui,
-        timeline: &FrameTimeline<PickerFrame>,
+        assets: &mut AssetManager,
+        view: &ThumbnailPickerView,
         width: f32,
-        outcome: &mut Outcome,
+        events: &mut Vec<Event>,
     ) {
         let palette = Palette::of(ui);
-        let highlighted = self.highlighted(timeline);
         let (area, _) =
             ui.allocate_exact_size(Vec2::new(width, width * 9.0 / 16.0), Sense::hover());
         ui.painter().rect_filled(area, CORNER, palette.card_bg);
@@ -224,57 +122,46 @@ impl ThumbnailPicker {
             Stroke::new(1.0, palette.border),
             StrokeKind::Inside,
         );
-        if let Some(frame) = highlighted.and_then(|ms| timeline.frame(ms)) {
-            paint_frame(ui, area, frame);
-        } else if highlighted.is_some() {
-            paint_spinner(ui, area, 24.0);
+        if !view.preview_label.is_empty() {
+            paint_frame(ui, assets, area, &view.preview_image, 24.0);
         }
         ui.add_space(6.0);
-        let Some(ms) = highlighted else {
+        if view.preview_label.is_empty() {
             return;
-        };
+        }
         ui.horizontal(|ui| {
-            let at = Duration::from_millis(ms);
-            let label = if ms % 1000 == 0 {
-                clock(at)
-            } else {
-                fine_clock(at)
-            };
-            ui.label(RichText::new(label).heading());
-            if let Some(badge) = self.badge(timeline, ms) {
-                ui.weak(badge);
+            ui.label(RichText::new(&view.preview_label).heading());
+            if !view.preview_badge.is_empty() {
+                ui.weak(&view.preview_badge);
             }
         });
         ui.horizontal(|ui| {
-            let previous = timeline.ready_neighbor(ms, false);
-            let next = timeline.ready_neighbor(ms, true);
-            if ui
-                .add_enabled(previous.is_some(), egui::Button::new("‹ Previous"))
-                .clicked()
-            {
-                self.select_by_keyboard(previous);
-            }
-            if ui
-                .add_enabled(next.is_some(), egui::Button::new("Next ›"))
-                .clicked()
-            {
-                self.select_by_keyboard(next);
+            for (label, enabled, forward) in [
+                ("‹ Previous", view.previous, false),
+                ("Next ›", view.next, true),
+            ] {
+                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                    events.push(Event::StepPickerFrame { forward, steps: 1 });
+                    self.reveal_selected = true;
+                }
             }
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.weak("More frames:");
             for (label, gap) in [
-                ("‹ Before", timeline.gap_before(ms)),
-                ("After ›", timeline.gap_after(ms)),
+                ("‹ Before", &view.more_before),
+                ("After ›", &view.more_after),
             ] {
                 let response = ui.add_enabled(gap.is_some(), egui::Button::new(label));
                 let response = match gap {
-                    Some(gap) => response.on_hover_text(gap_tooltip(gap)),
+                    Some(gap) => response.on_hover_text(&gap.tooltip),
                     None => response,
                 };
-                if response.clicked() {
-                    outcome.fill = gap;
+                if response.clicked()
+                    && let Some(gap) = gap
+                {
+                    events.push(fill(gap));
                 }
             }
         });
@@ -283,9 +170,10 @@ impl ThumbnailPicker {
     fn contact_sheet(
         &mut self,
         ui: &mut Ui,
-        timeline: &FrameTimeline<PickerFrame>,
+        assets: &mut AssetManager,
+        view: &ThumbnailPickerView,
         height: f32,
-        outcome: &mut Outcome,
+        events: &mut Vec<Event>,
     ) {
         egui::ScrollArea::vertical()
             .id_salt("thumbnail_picker_sheet")
@@ -297,69 +185,52 @@ impl ThumbnailPicker {
                 self.columns = columns;
                 let cell_width = available / columns as f32 - GUTTER;
                 let image_size = Vec2::new(cell_width, cell_width * 9.0 / 16.0);
-                let times: Vec<u64> = timeline.iter().map(|(ms, _)| ms).collect();
-                let slots: Vec<(u64, &Slot<PickerFrame>)> = timeline.iter().collect();
-                let highlighted = self.highlighted(timeline);
                 ui.spacing_mut().item_spacing = Vec2::new(0.0, 8.0);
-                for (row, cells) in slots.chunks(columns).enumerate() {
+                for cells in view.frames.chunks(columns) {
                     ui.horizontal_top(|ui| {
-                        for (column, (ms, slot)) in cells.iter().enumerate() {
-                            let index = row * columns + column;
-                            let label = cell_label(
-                                *ms,
-                                index.checked_sub(1).map(|index| times[index]),
-                                times.get(index + 1).copied(),
-                            );
-                            self.cell(
-                                ui,
-                                timeline,
-                                (*ms, slot),
-                                image_size,
-                                &label,
-                                highlighted == Some(*ms),
-                                outcome,
-                            );
-                            gap_button(ui, timeline.gap_after(*ms), image_size.y, outcome);
+                        for frame in cells {
+                            self.cell(ui, assets, frame, image_size, events);
+                            gap_button(ui, frame.gap_after.as_ref(), image_size.y, events);
                         }
                     });
                 }
             });
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn cell(
         &mut self,
         ui: &mut Ui,
-        timeline: &FrameTimeline<PickerFrame>,
-        (ms, slot): (u64, &Slot<PickerFrame>),
+        assets: &mut AssetManager,
+        frame: &PickerFrameView,
         image_size: Vec2,
-        label: &str,
-        highlighted: bool,
-        outcome: &mut Outcome,
+        events: &mut Vec<Event>,
     ) {
         let palette = Palette::of(ui);
         let line = ui.text_style_height(&egui::TextStyle::Small) + 2.0;
-        let sense = if matches!(slot, Slot::Ready(_)) {
+        let ready = !frame.image.is_empty();
+        let sense = if ready {
             Sense::click()
         } else {
             Sense::hover()
         };
         let (rect, response) = ui.allocate_exact_size(image_size + Vec2::new(0.0, line), sense);
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Frame at {label}"))
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                true,
+                format!("Frame at {}", frame.label),
+            )
         });
         let image = Rect::from_min_size(rect.min, image_size);
         ui.painter().rect_filled(image, CORNER, palette.card_bg);
-        match slot {
-            Slot::Ready(frame) => paint_frame(ui, image, frame),
-            Slot::Loading => paint_spinner(ui, image, 16.0),
-            Slot::Queued => {}
+        if ready {
+            paint_frame(ui, assets, image, &frame.image, 16.0);
         }
-        if let Some(badge) = self.badge(timeline, ms) {
-            paint_badge(ui, image, badge);
+        if !frame.badge.is_empty() {
+            paint_badge(ui, image, &frame.badge);
         }
         let accent = ui.visuals().selection.bg_fill;
-        let outline = if highlighted {
+        let outline = if frame.selected {
             Some(Stroke::new(2.0, accent))
         } else if response.hovered() {
             Some(Stroke::new(1.0, palette.text_weak))
@@ -373,17 +244,18 @@ impl ThumbnailPicker {
         ui.painter().text(
             egui::pos2(image.center().x, image.bottom() + 2.0),
             egui::Align2::CENTER_TOP,
-            label,
+            &frame.label,
             egui::TextStyle::Small.resolve(ui.style()),
             palette.text_weak,
         );
         if response.clicked() {
-            self.selected = Some(ms);
+            events.push(Event::SelectPickerFrame { at_ms: frame.at_ms });
         }
         if response.double_clicked() {
-            outcome.apply = Some(Apply::Frame(ms));
+            events.push(Event::SelectPickerFrame { at_ms: frame.at_ms });
+            events.push(Event::UsePickerFrame);
         }
-        if highlighted && self.reveal_selected {
+        if frame.selected && self.reveal_selected {
             ui.scroll_to_rect(rect, None);
             self.reveal_selected = false;
         }
@@ -392,15 +264,15 @@ impl ThumbnailPicker {
 
 /// The `+` after a frame, always taking up its room so that the frames stay
 /// put. It is also there at the end of a row, where no next frame is in sight.
-fn gap_button(ui: &mut Ui, gap: Option<Gap>, height: f32, outcome: &mut Outcome) {
+fn gap_button(ui: &mut Ui, gap: Option<&PickerGapView>, height: f32, events: &mut Vec<Event>) {
     let size = Vec2::new(GUTTER, height);
     let Some(gap) = gap else {
         ui.allocate_exact_size(size, Sense::hover());
         return;
     };
-    let tooltip = gap_tooltip(gap);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tooltip.clone()));
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, gap.tooltip.clone()));
     let palette = Palette::of(ui);
     let color: Color32 = if response.hovered() {
         ui.visuals().strong_text_color()
@@ -418,100 +290,89 @@ fn gap_button(ui: &mut Ui, gap: Option<Gap>, height: f32, outcome: &mut Outcome)
         .hline((center.x - arm)..=(center.x + arm), center.y, stroke);
     ui.painter()
         .vline(center.x, (center.y - arm)..=(center.y + arm), stroke);
-    if response.on_hover_text(tooltip).clicked() {
-        outcome.fill = Some(gap);
+    if response.on_hover_text(&gap.tooltip).clicked() {
+        events.push(fill(gap));
     }
 }
 
 /// The line above the buttons: how far along it is and what went wrong.
-fn status_line(ui: &mut Ui, timeline: &FrameTimeline<PickerFrame>, waiting: bool) {
-    let (done, total) = timeline.progress();
+fn status_line(ui: &mut Ui, view: &ThumbnailPickerView) {
     ui.horizontal(|ui| {
-        if waiting {
+        if !view.status.is_empty() {
             ui.spinner();
-            ui.weak("Reading the video…");
-        } else if done < total {
-            ui.add(
-                egui::ProgressBar::new(done as f32 / total as f32)
-                    .desired_width(120.0)
-                    .desired_height(6.0),
-            );
-            ui.weak(format!("Extracting {done} of {total}, earliest first"));
+            ui.weak(&view.status);
         }
-        let failed = timeline.failed();
-        if failed > 0 {
-            let frames = if failed == 1 { "frame" } else { "frames" };
-            ui.weak(format!("{failed} {frames} could not be extracted"));
+        if !view.failed.is_empty() {
+            ui.weak(&view.failed);
         }
-        if timeline.at_limit() {
+        if view.at_limit {
             ui.weak("Frame limit reached: close the dialog to start over");
         }
     });
 }
 
 impl App {
-    pub(super) fn open_thumbnail_picker(&mut self, entry: DirEntry) {
-        let path = entry.get_path();
-        let current = thumbnail_choice::get(&path, entry.meta.source_revision, entry.meta.size);
-        self.assets.picker_open(&entry.entry_ref(), current);
-        let current = current.map(|at| at.as_millis() as u64);
-        self.thumbnail_picker = Some(ThumbnailPicker {
-            entry,
-            current,
-            selected: None,
-            reveal_selected: current.is_some(),
-            columns: 1,
-        });
-        self.display_modal = Some(ModalWindow::SelectThumbnail);
+    /// The active tab's row showing `path`, as the core numbers it.
+    fn core_row_of(&mut self, path: &Path) -> Option<(u32, u32)> {
+        let tab = self.tabs.get_current_tab()?;
+        let row = (0..tab.rows.order.len()).find(|&row| {
+            tab.entry_at(row)
+                .is_some_and(|entry| entry.get_path() == path)
+        })?;
+        Some((tab.id.number(), u32::try_from(row).ok()?))
     }
 
-    /// Makes `at` the thumbnail frame of `path`, or the default with `None`.
-    pub(super) fn set_thumbnail_choice(&mut self, path: &Path, at: Option<Duration>) {
-        let Ok(metadata) = std::fs::metadata(path) else {
+    /// Opens the dialog for the video at `path` in the active tab.
+    pub(super) fn open_thumbnail_picker(&mut self, path: &Path) {
+        let Some((tab, row)) = self.core_row_of(path) else {
             return;
         };
-        let meta = crate::data::files::metadata_of(&metadata);
-        self.set_thumbnail_choice_for(path, meta.source_revision, meta.size, at);
-    }
-
-    fn set_thumbnail_choice_for(
-        &mut self,
-        path: &Path,
-        revision: u128,
-        size: u64,
-        at: Option<Duration>,
-    ) {
-        match at {
-            Some(at) => thumbnail_choice::set(path, revision, size, at),
-            None => {
-                thumbnail_choice::clear(path);
-            }
+        self.tabs.send_to_core(Event::SelectThumbnail { tab, row });
+        if self.tabs.core_view().thumbnail_picker.is_some() {
+            self.thumbnail_picker = Some(ThumbnailPicker {
+                reveal_selected: true,
+                columns: 1,
+            });
+            self.display_modal = Some(ModalWindow::SelectThumbnail);
         }
-        self.assets
-            .thumbnail_choice_changed(path, revision, size, at);
     }
 
-    fn close_thumbnail_picker(&mut self) {
+    /// The video at `path` in the active tab goes back to its default
+    /// thumbnail.
+    pub(super) fn reset_thumbnail(&mut self, path: &Path) {
+        if let Some((tab, row)) = self.core_row_of(path) {
+            self.tabs.send_to_core(Event::ResetThumbnail { tab, row });
+        }
+    }
+
+    /// Another dialog took the picker's place: the core closes it too.
+    pub(super) fn drop_thumbnail_picker(&mut self) {
+        if self.thumbnail_picker.take().is_some()
+            && self.tabs.core_view().thumbnail_picker.is_some()
+        {
+            self.tabs.send_to_core(Event::ClosePicker);
+        }
+    }
+
+    fn close_thumbnail_picker(&mut self, ctx: &egui::Context) {
         self.thumbnail_picker = None;
-        self.assets.picker_close();
-        ActionToPerform::CloseActiveModalWindow.schedule();
+        ActionToPerform::CloseActiveModalWindow.schedule(ctx);
     }
 
     /// Draws `ModalWindow::SelectThumbnail`.
     pub(super) fn select_thumbnail_ui(&mut self, ctx: &Context) {
+        // The core closed it (a frame was used, or reset).
+        let Some(view) = self.tabs.core_view().thumbnail_picker.clone() else {
+            self.close_thumbnail_picker(ctx);
+            return;
+        };
         let Some(picker) = self.thumbnail_picker.as_mut() else {
             self.display_modal = None;
             return;
         };
-        self.assets.picker_pump();
-        let Some(timeline) = self.assets.picker_timeline() else {
-            self.close_thumbnail_picker();
-            return;
-        };
-        let error = self.assets.picker_error();
-        let waiting = self.assets.picker_waiting_for_timing();
-        let mut outcome = Outcome::default();
-        picker.handle_keys(ctx, timeline, &mut outcome);
+        let assets = &mut self.assets;
+        let mut events = Vec::new();
+        picker.handle_keys(ctx, &view, &mut events);
         let modal = egui::Modal::new(egui::Id::unique(ModalWindow::SelectThumbnail))
             .frame(dialog_frame(ctx))
             .show(ctx, |ui| {
@@ -521,21 +382,15 @@ impl App {
                 ui.set_width(width);
                 ui.horizontal(|ui| {
                     ui.heading("Choose thumbnail");
-                    ui.add(
-                        egui::Label::new(RichText::new(&picker.entry.file_name).weak()).truncate(),
-                    );
-                    if let Some(duration) = timeline.duration() {
+                    ui.add(egui::Label::new(RichText::new(&view.name).weak()).truncate());
+                    if !view.duration.is_empty() {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.weak(clock(duration));
+                            ui.weak(&view.duration);
                         });
                     }
                 });
                 ui.add_space(8.0);
-                if let Some(error) = error {
-                    ui.label(format!(
-                        "The video's frames could not be extracted: {error}"
-                    ));
-                } else {
+                if view.error.is_empty() {
                     // Heading, status line and buttons take what's left.
                     let body = height - 96.0;
                     if width >= TWO_PANES_FROM {
@@ -546,53 +401,56 @@ impl App {
                                 egui::Layout::top_down(egui::Align::Min),
                                 |ui| {
                                     ui.set_min_height(body);
-                                    picker.large_preview(ui, timeline, preview_width, &mut outcome);
+                                    picker.large_preview(
+                                        ui,
+                                        assets,
+                                        &view,
+                                        preview_width,
+                                        &mut events,
+                                    );
                                 },
                             );
                             ui.add_space(12.0);
                             ui.vertical(|ui| {
-                                picker.contact_sheet(ui, timeline, body, &mut outcome);
+                                picker.contact_sheet(ui, assets, &view, body, &mut events);
                             });
                         });
                     } else {
                         let preview_width = width.min(body * 0.75);
-                        picker.large_preview(ui, timeline, preview_width, &mut outcome);
+                        picker.large_preview(ui, assets, &view, preview_width, &mut events);
                         ui.add_space(8.0);
                         let sheet = (body - preview_width * 9.0 / 16.0 - 96.0).max(120.0);
-                        picker.contact_sheet(ui, timeline, sheet, &mut outcome);
+                        picker.contact_sheet(ui, assets, &view, sheet, &mut events);
                     }
+                } else {
+                    ui.label(&view.error);
                 }
                 ui.add_space(8.0);
-                status_line(ui, timeline, waiting);
+                status_line(ui, &view);
                 ui.add_space(4.0);
                 match dialog_buttons(
                     ui,
                     false,
                     &[
-                        DialogButton::primary("Use frame").enabled(picker.can_apply(timeline)),
-                        DialogButton::plain("Reset to default").enabled(picker.current.is_some()),
+                        DialogButton::primary("Use frame").enabled(view.can_apply),
+                        DialogButton::plain("Reset to default").enabled(view.can_reset),
                         DialogButton::plain("Cancel"),
                     ],
                 ) {
-                    Some(0) => outcome.apply = picker.selected.map(Apply::Frame),
-                    Some(1) => outcome.apply = Some(Apply::Default),
-                    Some(_) => outcome.close = true,
+                    Some(0) => events.push(Event::UsePickerFrame),
+                    Some(1) => events.push(Event::ResetPickerFrame),
+                    Some(_) => events.push(Event::ClosePicker),
                     None => {}
                 }
             });
-        if let Some(apply) = outcome.apply {
-            let path = picker.entry.get_path();
-            let (revision, size) = (picker.entry.meta.source_revision, picker.entry.meta.size);
-            let at = match apply {
-                Apply::Frame(ms) => Some(Duration::from_millis(ms)),
-                Apply::Default => None,
-            };
-            self.set_thumbnail_choice_for(&path, revision, size, at);
-            self.close_thumbnail_picker();
-        } else if outcome.close || modal.should_close() || escape_pressed(ctx) {
-            self.close_thumbnail_picker();
-        } else if let Some(gap) = outcome.fill {
-            self.assets.picker_fill_gap(gap);
+        if modal.should_close() || escape_pressed(ctx) {
+            events.push(Event::ClosePicker);
+        }
+        for event in events {
+            self.tabs.send_to_core(event);
+        }
+        if self.tabs.core_view().thumbnail_picker.is_none() {
+            self.close_thumbnail_picker(ctx);
         }
     }
 }
@@ -600,40 +458,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn clock_shows_minutes_and_hours() {
-        assert_eq!(clock(Duration::from_millis(4_900)), "0:04");
-        assert_eq!(clock(Duration::from_secs(125)), "2:05");
-        assert_eq!(clock(Duration::from_secs(3_725)), "1:02:05");
-    }
-
-    #[test]
-    fn close_frames_are_labelled_with_tenths() {
-        assert_eq!(fine_clock(Duration::from_millis(4_950)), "0:04.9");
-        assert_eq!(cell_label(4_900, Some(4_500), Some(9_000)), "0:04.9");
-        assert_eq!(cell_label(4_900, Some(1_000), Some(5_100)), "0:04.9");
-        assert_eq!(cell_label(4_900, Some(1_000), Some(9_000)), "0:04");
-        assert_eq!(cell_label(4_900, None, None), "0:04");
-    }
-
-    #[test]
-    fn gap_tooltips_show_tenths_only_for_short_gaps() {
-        assert_eq!(
-            gap_tooltip(Gap {
-                from: 15_000,
-                to: 57_000
-            }),
-            "Add frames between 0:15 and 0:57"
-        );
-        assert_eq!(
-            gap_tooltip(Gap {
-                from: 1_500,
-                to: 2_000
-            }),
-            "Add frames between 0:01.5 and 0:02.0"
-        );
-    }
 
     #[test]
     fn letterbox_keeps_the_aspect_ratio_and_centers() {

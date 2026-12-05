@@ -44,6 +44,20 @@ pub struct PluginJobView {
     pub results: String,
 }
 
+/// A job that ended, as the Plugin activity list shows it. Rust shells
+/// only: never serialized.
+#[derive(Facet, Clone, Debug, PartialEq, Eq, Default)]
+pub struct FinishedPluginJobView {
+    /// What it did, as its toast said.
+    pub summary: String,
+    pub failures: Vec<String>,
+    /// Ended without failures.
+    pub ok: bool,
+}
+
+/// How many ended jobs the list keeps.
+const FINISHED_KEPT: usize = 20;
+
 impl Job {
     pub(super) fn view(&self) -> PluginJobView {
         PluginJobView {
@@ -213,6 +227,13 @@ impl DirFleet {
                     return results.and(Self::start_plugin_jobs(model));
                 }
                 let summary = job.summary(done, skipped, &failures, cancelled);
+                let finished = &mut model.plugins.finished;
+                finished.push_front(FinishedPluginJobView {
+                    summary: summary.clone(),
+                    ok: failures.is_empty() && !cancelled,
+                    failures: failures.clone(),
+                });
+                finished.truncate(FINISHED_KEPT);
                 model.plugins.views.invalidate(&job.plugin, true, true);
                 let finished = Self::emit_plugin_event(
                     model,
@@ -233,7 +254,7 @@ impl DirFleet {
                     ToastKind::Error
                 };
                 results
-                    .and(Self::toast(model, kind, summary))
+                    .and(Self::plugin_toast(model, kind, summary))
                     .and(finished)
                     .and(Self::start_plugin_jobs(model))
             }

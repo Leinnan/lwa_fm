@@ -10,7 +10,9 @@ use crux_core::render::render;
 use facet::Facet;
 use serde::{Deserialize, Serialize};
 
-use super::{DirFleet, Effect, Event, ListDirOutput, ListView, Model, Tab, tab_id};
+use super::{
+    DirFleet, Effect, Event, ListDirOutput, ListView, Model, Tab, Watch, WatchEvent, tab_id,
+};
 use crate::CurrentPath;
 use crate::history::HistoryEntry;
 use crate::location::Location;
@@ -284,6 +286,18 @@ impl Tab {
 
     /// Replaces the search, and the filter listings are made with.
     pub(super) fn set_search(&mut self, search: Option<Search>) {
+        // A search that closes leaves its options for the next one
+        // (`Event::OpenSearch`).
+        if search.is_none()
+            && let Some(old) = &self.search
+        {
+            self.closed_search = Some(Search {
+                value: String::new(),
+                chips: Vec::new(),
+                saved_from: None,
+                ..old.clone()
+            });
+        }
         self.filter = search
             .as_ref()
             .filter(|search| search.has_query())
@@ -541,6 +555,39 @@ pub(super) fn relative_dir(dir: &str, root: Option<&str>) -> String {
     )
 }
 
+/// Marks the ids of search watches apart from those of folder watches,
+/// which are generations.
+const SEARCH_WATCH: u64 = 1 << 62;
+
+/// The folders a search's watch covers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct WatchedFolders {
+    roots: Vec<String>,
+    /// Subfolders too. Only one folder is watched this deep (as egui did):
+    /// several deep watches would hold up the system's watcher, so in
+    /// several folders only changes right inside them show at once.
+    recursive: bool,
+}
+
+impl WatchedFolders {
+    /// What watching `key` takes beyond the watch of the tab's `folder`;
+    /// `None` when that watch is enough.
+    fn of(key: &ReadKey, folder: Option<&str>) -> Option<Self> {
+        if key.is_flat() || key.roots.is_empty() {
+            return None;
+        }
+        let recursive = key.roots.len() == 1 && key.depth > 1;
+        let only_folder = key.roots.len() == 1 && folder == key.roots.first().map(String::as_str);
+        if only_folder && !recursive {
+            return None;
+        }
+        Some(Self {
+            roots: key.roots.clone(),
+            recursive,
+        })
+    }
+}
+
 impl DirFleet {
     /// Reads what the tab shows: the Trash, a scan's results, its folder,
     /// or a walk through its search's folders. Results carry the tab's
@@ -551,15 +598,22 @@ impl DirFleet {
         // Only the read it was set for may be answered from a kept listing.
         let fresh = !std::mem::take(&mut tab.cached_read);
         if tab.trash {
-            return stop.and(Self::list_trash(number, tab.list_view(), generation));
+            return stop.and(tab.stop_watching_search()).and(Self::list_trash(
+                number,
+                tab.list_view(),
+                generation,
+            ));
         }
         if tab.results.is_some() {
-            return stop.and(Self::scan(tab, number));
+            return stop
+                .and(tab.stop_watching_search())
+                .and(Self::scan(tab, number));
         }
         let Some(key) = tab.read_key() else {
-            return stop;
+            return stop.and(tab.stop_watching_search());
         };
         tab.read = Some(key.clone());
+        let stop = stop.and(Self::watch_search(tab, number, &key));
         if !key.has_content() {
             tab.matched = Arc::default();
             tab.scanned = 0;
@@ -590,6 +644,61 @@ impl DirFleet {
         });
         tab.walk = Some((generation, walk.abort_handle()));
         stop.and(walk)
+    }
+
+    /// Watches the folders a search walks, so what it found follows what
+    /// changes in them, when they are other than the tab's folder alone
+    /// (its own watch covers that). A watch that already covers them is
+    /// kept, so the walks its changes start don't start it again.
+    fn watch_search(tab: &mut Tab, number: u32, key: &ReadKey) -> Command<Effect, Event> {
+        let wanted = WatchedFolders::of(key, tab.path.as_deref());
+        if tab.search_watch.as_ref().map(|(_, _, watched)| watched) == wanted.as_ref() {
+            return Command::done();
+        }
+        let stop = tab.stop_watching_search();
+        let Some(wanted) = wanted else {
+            return stop;
+        };
+        // Its own ids: a folder watch takes the generation itself.
+        let id = tab.generation | SEARCH_WATCH;
+        let mut roots = wanted.roots.clone().into_iter();
+        let watch = Command::stream_from_shell(Watch {
+            id,
+            path: roots.next().unwrap_or_default(),
+            more: roots.collect(),
+            recursive: wanted.recursive,
+        })
+        .then_send(move |event| Event::Watched {
+            tab: number,
+            generation: id,
+            event,
+        });
+        tab.search_watch = Some((id, watch.abort_handle(), wanted));
+        stop.and(watch)
+    }
+
+    /// A change in the folders the tab's search walks: walked again, once
+    /// a walk under way has ended.
+    pub(super) fn search_watched(
+        tab: &mut Tab,
+        number: u32,
+        event: &WatchEvent,
+    ) -> Command<Effect, Event> {
+        match event {
+            // The walk started with the watch; what it missed is little.
+            WatchEvent::Ready => Command::done(),
+            WatchEvent::Changed if tab.walk.is_some() => {
+                tab.rewalk = true;
+                Command::done()
+            }
+            WatchEvent::Changed => Command::event(Event::Refresh { tab: number }),
+            // What was found stays, without live updates; the folder's own
+            // watch says when those stop.
+            WatchEvent::Failed(_) => {
+                tab.search_watch = None;
+                Command::done()
+            }
+        }
     }
 
     /// Reads the tab again with a new generation, dropping late results of
@@ -638,23 +747,53 @@ impl DirFleet {
                 state.walk = None;
             }
         }
-        Self::listed(model, tab, generation, update.output)
+        let rewalk = update.done
+            && Self::current(model, tab, generation)
+                .is_some_and(|state| std::mem::take(&mut state.rewalk));
+        let listed = Self::listed(model, tab, generation, update.output);
+        if rewalk {
+            return listed.and(Command::event(Event::Refresh { tab }));
+        }
+        listed
     }
 
-    /// The events that change a tab's search.
-    pub(super) fn search_event(model: &mut Model, event: Event) -> Command<Effect, Event> {
-        let event = match event {
-            Event::SetSearch { tab, search } => {
-                return Self::set_whole_search(model, tab, search.0);
-            }
-            Event::SetScope { tab, folders } => return Self::set_scope(model, tab, folders),
+    /// Whether [`Self::other_search_event`] handles the event.
+    const fn is_other_search_event(event: &Event) -> bool {
+        matches!(
+            event,
+            Event::SetScope { .. }
+                | Event::OpenSearch { .. }
+                | Event::EditSearchQuery { .. }
+                | Event::Walked { .. }
+        )
+    }
+
+    /// The search events of Rust shells and of walks, which don't edit the
+    /// search as the search bar does.
+    fn other_search_event(model: &mut Model, event: Event) -> Command<Effect, Event> {
+        match event {
+            Event::SetScope { tab, folders } => Self::set_scope(model, tab, folders),
+            Event::OpenSearch { tab } => Self::open_search(model, tab),
+            Event::EditSearchQuery {
+                tab,
+                text,
+                chips,
+                record,
+            } => Self::edit_query(model, tab, text, chips.0, record),
             Event::Walked {
                 tab,
                 generation,
                 update,
-            } => return Self::walked(model, tab, generation, update),
-            event => event,
-        };
+            } => Self::walked(model, tab, generation, update),
+            _ => Command::done(),
+        }
+    }
+
+    /// The events that change a tab's search.
+    pub(super) fn search_event(model: &mut Model, event: Event) -> Command<Effect, Event> {
+        if Self::is_other_search_event(&event) {
+            return Self::other_search_event(model, event);
+        }
         let Some(tab) = search_tab(&event) else {
             return Command::done();
         };
@@ -751,21 +890,63 @@ impl DirFleet {
 }
 
 impl DirFleet {
-    /// A Rust shell's whole search for the tab: the shell keeps its own
-    /// history of searches, so nothing is recorded here.
-    fn set_whole_search(
-        model: &mut Model,
-        tab: u32,
-        search: Option<Search>,
-    ) -> Command<Effect, Event> {
+    /// Opens the tab's search, empty, with the options of the last one.
+    fn open_search(model: &mut Model, tab: u32) -> Command<Effect, Event> {
         let Some(state) = tab_id(tab).and_then(|id| model.tabs.get_mut(&id)) else {
             return Command::done();
         };
-        if state.search == search {
+        if state.search.is_some() {
             return Command::done();
         }
-        state.set_search(search);
+        let search = state.closed_search.clone().unwrap_or_default();
+        state.set_search(Some(search));
+        // Opening is no step of its own: what follows is undone to an open,
+        // empty search.
+        let _ = state.commit_search();
         render().and(Self::refilter(state, tab, &mut model.generation))
+    }
+
+    /// The text and chips a Rust shell's chip editor left: recorded now when
+    /// `record`, new text after a pause, chips being edited never.
+    fn edit_query(
+        model: &mut Model,
+        tab: u32,
+        text: String,
+        chips: Vec<Chip>,
+        record: bool,
+    ) -> Command<Effect, Event> {
+        let Model {
+            tabs,
+            generation,
+            files,
+            ..
+        } = model;
+        let Some((id, state)) = tab_id(tab).and_then(|id| Some((id, tabs.get_mut(&id)?))) else {
+            return Command::done();
+        };
+        let mut search = state.search.clone().unwrap_or_default();
+        let typed = search.value != text;
+        let changed = typed || search.chips != chips || state.search.is_none();
+        if !changed && !record {
+            return Command::done();
+        }
+        search.value = text;
+        search.chips = chips;
+        state.set_search(Some(search));
+        let mut typing = Command::done();
+        if record {
+            Self::record_search(files, id, state.commit_search());
+        } else if typed {
+            state.typed += 1;
+            let typed = state.typed;
+            typing = Command::request_from_shell(Delay {
+                millis: TYPING_COMMIT_MILLIS,
+            })
+            .then_send(move |()| Event::SearchPaused { tab, typed });
+        }
+        render()
+            .and(Self::refilter(state, tab, generation))
+            .and(typing)
     }
 
     /// The folders a Rust shell shows in the tab instead of its own.
@@ -782,8 +963,14 @@ impl DirFleet {
     }
 }
 
-/// A Rust shell's search for a tab, or none. Opaque to facet: it never
-/// leaves Rust.
+/// A search's chips, as a Rust shell's chip editor left them. Opaque to
+/// facet: it never leaves Rust.
+#[derive(Clone, Debug, PartialEq, Eq, Default, facet::Facet)]
+#[facet(opaque)]
+pub struct SharedChips(pub Vec<Chip>);
+
+/// A tab's whole search, or none, for a shell in Rust
+/// (`TabViewModel::query`). Opaque to facet: it never leaves Rust.
 #[derive(Clone, Debug, PartialEq, Eq, Default, facet::Facet)]
 #[facet(opaque)]
 pub struct SharedSearch(pub Option<Search>);
@@ -822,7 +1009,8 @@ const fn search_tab(event: &Event) -> Option<u32> {
         | Event::SetSearchFavorites { tab, .. }
         | Event::SearchPaused { tab, .. }
         | Event::SearchEscape { tab }
-        | Event::SetSearch { tab, .. } => Some(*tab),
+        | Event::OpenSearch { tab }
+        | Event::EditSearchQuery { tab, .. } => Some(*tab),
         _ => None,
     }
 }

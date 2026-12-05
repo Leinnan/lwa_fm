@@ -21,6 +21,49 @@ pub struct ViewModel {
     #[serde(skip)]
     #[facet(skip)]
     pub shared_operations: SharedOperations,
+    /// The egui app's side panels. Never serialized.
+    #[serde(skip)]
+    #[facet(skip)]
+    pub panels: super::PanelLayout,
+    /// The favorites, in the user's order, for Rust shells. Never
+    /// serialized: other shells draw them from each window's sidebar.
+    #[serde(skip)]
+    #[facet(skip)]
+    pub favorites: Vec<super::Bookmark>,
+    /// The recent folders, newest first, for Rust shells. Never
+    /// serialized, as `favorites`.
+    #[serde(skip)]
+    #[facet(skip)]
+    pub recent: Vec<String>,
+    /// Every sidebar section, top to bottom, and the collapsed ones, for
+    /// Rust shells. Never serialized, as `favorites`.
+    #[serde(skip)]
+    #[facet(skip)]
+    pub sidebar_order: Vec<super::SidebarSection>,
+    #[serde(skip)]
+    #[facet(skip)]
+    pub collapsed_sections: Vec<super::SidebarSection>,
+    /// The plugin jobs that ended last, newest first, for Rust shells.
+    /// Never serialized.
+    #[serde(skip)]
+    #[facet(skip)]
+    pub plugin_finished_jobs: Vec<super::FinishedPluginJobView>,
+    /// Plugin results kept from ended runs and not shown, for Rust shells.
+    /// Never serialized.
+    #[serde(skip)]
+    #[facet(skip)]
+    pub plugin_kept_results: Vec<super::KeptResultsView>,
+    /// Each folder's own view, by the path its tab is keyed by
+    /// ([`super::TRASH_VIEW`] for the Trash), for Rust shells; a folder
+    /// without one has `folder_defaults`. Never serialized.
+    #[serde(skip)]
+    #[facet(skip)]
+    pub folder_views: std::sync::Arc<std::collections::BTreeMap<String, super::FolderView>>,
+    /// The list's columns as kept, for Rust shells that lay them out
+    /// themselves. Never serialized.
+    #[serde(skip)]
+    #[facet(skip)]
+    pub list_columns: crate::columns::ListColumns,
     pub windows: Vec<WindowView>,
     /// Every sort, in menu order, with its label.
     pub sorts: Vec<SortChoice>,
@@ -41,6 +84,11 @@ pub struct ViewModel {
     pub commands: Vec<CommandView>,
     pub palette: Option<PaletteView>,
     pub saved_searches: Vec<SavedSearchView>,
+    /// The saved searches themselves, for a shell in Rust whose editor
+    /// edits their folders too (the egui app). Never serialized.
+    #[serde(skip)]
+    #[facet(skip)]
+    pub saved_list: Vec<super::SharedSavedSearch>,
     pub icon_sizes: Vec<IconSizeChoice>,
     /// The view of folders without their own.
     pub folder_defaults: FolderView,
@@ -193,6 +241,12 @@ pub struct TabViewModel {
     /// Forward return to where you were).
     pub scroll_to: Option<u32>,
     pub scroll_count: u32,
+    /// `scroll_to` is the row to put at the top of the view (Back and
+    /// Forward return there), for a shell in Rust; otherwise the row is
+    /// brought into view. Never serialized.
+    #[serde(skip)]
+    #[facet(skip)]
+    pub scroll_top: bool,
     pub loading: bool,
     pub error: Option<String>,
     /// The folder couldn't be read for lack of permission: the shell offers
@@ -212,6 +266,12 @@ pub struct TabViewModel {
     pub plugin_actions: Vec<PluginActionView>,
     /// The plugin actions on the folder, for the empty area's menu.
     pub folder_plugin_actions: Vec<PluginActionView>,
+    /// The plugin actions the command palette offers in this tab: on its
+    /// selection, or its folder without one. For Rust shells, whose palette
+    /// is their own; never serialized.
+    #[serde(skip)]
+    #[facet(skip)]
+    pub palette_plugin_actions: Vec<PluginActionView>,
     /// Plugins' segments of the bar below the folder.
     pub plugin_bar: Vec<PluginBarView>,
     /// Plugins' inspector sections for the selection, while the inspector
@@ -270,6 +330,11 @@ pub struct TabViewModel {
     #[serde(skip)]
     #[facet(skip)]
     pub scope: Vec<String>,
+    /// The tab's whole search, for a shell in Rust that edits it with its
+    /// own widgets (the egui app). Never serialized.
+    #[serde(skip)]
+    #[facet(skip)]
+    pub query: super::SharedSearch,
     /// The single local script selected in a Windows pane.
     #[serde(skip)]
     #[facet(skip)]

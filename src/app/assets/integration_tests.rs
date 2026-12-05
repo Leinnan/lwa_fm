@@ -1,9 +1,16 @@
 //! Opt-in media tests use the actual tools and application sampler, not a mock.
-use super::*;
+use dirfleet_effects::media::cache;
 use dirfleet_effects::media::process;
 use dirfleet_effects::media::video::*;
+use dirfleet_effects::media::{
+    AnimatedSourceKind, DecodedAnimation, DecodedImage, ThumbnailKind, load_or_generate_thumbnail,
+};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 struct Fixture(PathBuf);
 struct BenchmarkProcessLimit;
@@ -292,9 +299,9 @@ fn real_short_video_and_geometry() {
     assert_eq!((image.width, image.height), (54, 96));
     let metadata =
         crate::data::files::metadata_of(&fs::metadata(&portrait.path).expect("portrait metadata"));
-    let cached_poster = super::load_or_generate_thumbnail(
+    let cached_poster = load_or_generate_thumbnail(
         &portrait.path,
-        super::ThumbnailKind::Video,
+        ThumbnailKind::Video,
         96,
         metadata.source_revision,
         metadata.size,
@@ -429,9 +436,9 @@ fn real_sparse_frames_and_audio_tail() {
 fn real_disk_poster_reuse_preserves_timestamp_and_avoids_first_decode() {
     let fixture = Fixture::new();
     let source = fixture.video("reuse.mp4", "testsrc2=size=320x180:rate=30", "20");
-    let image = super::load_or_generate_thumbnail(
+    let image = load_or_generate_thumbnail(
         &source.path,
-        super::ThumbnailKind::Video,
+        ThumbnailKind::Video,
         160,
         source.revision,
         source.size,
@@ -463,57 +470,7 @@ fn real_disk_poster_reuse_preserves_timestamp_and_avoids_first_decode() {
 
 #[test]
 #[ignore = "requires FFmpeg; run with --ignored --test-threads=1"]
-fn real_picker_frames_come_earliest_first_and_reopen_without_ffmpeg() {
-    use super::{MediaBackend, PICKER_EDGE, SystemMediaBackend};
-    use crate::app::thumbnail_timeline::FrameTimeline;
-    let fixture = Fixture::new();
-    let source = fixture.video("picker.mp4", "testsrc2=size=320x180:rate=30", "20");
-    let cancel = AtomicBool::new(false);
-    let backend = SystemMediaBackend;
-    let timing = backend.picker_timing(&source, &cancel).expect("timing");
-    let duration = timing.duration.expect("duration");
-    assert!((duration - 20.0).abs() < 0.5);
-    let mut timeline = FrameTimeline::<()>::default();
-    timeline.start(
-        Some(duration),
-        timing.frame_rate,
-        sample_times(duration)[0],
-        None,
-    );
-    let order: Vec<u64> = std::iter::from_fn(|| timeline.next_job()).collect();
-    assert!(order[1..].is_sorted(), "earliest first after the default");
-    assert!(order[1] < 1_000, "starts right at the beginning");
-    let frames: Vec<_> = order
-        .iter()
-        .map(|at| {
-            backend
-                .picker_frame(&source, Duration::from_millis(*at), &cancel)
-                .expect("frame")
-        })
-        .collect();
-    assert!(
-        frames
-            .iter()
-            .all(|frame| frame.width.max(frame.height) as u32 <= PICKER_EDGE)
-    );
-    let differs = frames.windows(2).any(|pair| pair[0].rgba != pair[1].rgba);
-    assert!(differs, "frames must show different moments");
-    // Reopening the dialog finds them on disk.
-    flush_cache();
-    CHOSEN.lock().expect("chosen poster cache").clear();
-    let before = process::PROCESS_COUNT.load(Ordering::Relaxed);
-    for at in &order {
-        backend
-            .picker_frame(&source, Duration::from_millis(*at), &cancel)
-            .expect("cached frame");
-    }
-    assert_eq!(process::PROCESS_COUNT.load(Ordering::Relaxed), before);
-}
-
-#[test]
-#[ignore = "requires FFmpeg; run with --ignored --test-threads=1"]
 fn real_chosen_thumbnail_comes_from_the_overview_without_ffmpeg() {
-    super::connect_media_service();
     let fixture = Fixture::new();
     let source = fixture.video("chosen.mp4", "testsrc2=size=320x180:rate=30", "20");
     let (animation, _) = generate(source.clone(), PreviewSpec::new(240));
@@ -522,9 +479,9 @@ fn real_chosen_thumbnail_comes_from_the_overview_without_ffmpeg() {
     crate::app::thumbnail_choice::set(&source.path, source.revision, source.size, at);
     CHOSEN.lock().expect("chosen poster cache").clear();
     let before = process::PROCESS_COUNT.load(Ordering::Relaxed);
-    let poster = super::load_or_generate_thumbnail(
+    let poster = load_or_generate_thumbnail(
         &source.path,
-        super::ThumbnailKind::Video,
+        ThumbnailKind::Video,
         160,
         source.revision,
         source.size,
@@ -603,9 +560,9 @@ fn save_overview_sheet(animation: &DecodedAnimation) {
 fn real_cost_based_batch_reuses_poster_without_duplicate_frames() {
     let fixture = Fixture::new();
     let source = fixture.video("batch.mp4", "testsrc2=size=1280x720:rate=30", "10");
-    super::load_or_generate_thumbnail(
+    load_or_generate_thumbnail(
         &source.path,
-        super::ThumbnailKind::Video,
+        ThumbnailKind::Video,
         160,
         source.revision,
         source.size,

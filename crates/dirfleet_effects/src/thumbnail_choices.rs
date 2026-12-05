@@ -5,10 +5,11 @@
 //! for the version of the file (revision and size) it was made for, so a
 //! changed file gets its default thumbnail back.
 //!
-//! The media service draws posters from the choices installed last.
+//! There is one store per file in a process ([`ThumbnailChoices::shared`]),
+//! and the media service draws posters from the one installed last.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Once, PoisonError, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, Once, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use dirfleet_core::app::{ChosenFrame, ThumbnailChoiceOp, ThumbnailChoices as Listed};
@@ -17,42 +18,104 @@ use dirfleet_core::app::{ChosenFrame, ThumbnailChoiceOp, ThumbnailChoices as Lis
 pub struct ThumbnailChoices {
     by_path: RwLock<BTreeMap<String, ChosenFrame>>,
     file: Option<PathBuf>,
+    /// Whether `file` did not exist yet when the choices were loaded, so
+    /// choices an earlier build kept elsewhere may be brought in.
+    fresh: bool,
 }
 
 /// The choices the media service draws from.
 static INSTALLED: RwLock<Option<Arc<ThumbnailChoices>>> = RwLock::new(None);
 
+/// The stores kept in files, one per file.
+static SHARED: Mutex<Vec<(PathBuf, Weak<ThumbnailChoices>)>> = Mutex::new(Vec::new());
+
+/// The store of a run that keeps nothing in files: one for the process, as
+/// every part of such a run (the tests) means the same choices.
+static UNKEPT: LazyLock<Arc<ThumbnailChoices>> =
+    LazyLock::new(|| Arc::new(ThumbnailChoices::load(None)));
+
 impl ThumbnailChoices {
     /// The choices kept in `file`, or none kept when there is no file.
     pub fn load(file: Option<PathBuf>) -> Self {
-        let by_path = file
-            .as_deref()
-            .and_then(|file| std::fs::read(file).ok())
+        let bytes = file.as_deref().and_then(|file| std::fs::read(file).ok());
+        let fresh = file.is_some() && bytes.is_none();
+        let by_path = bytes
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         Self {
             by_path: RwLock::new(by_path),
             file,
+            fresh,
         }
+    }
+
+    /// The choices kept in `file`, shared with everyone else in the process
+    /// who asks for that file (or for none).
+    pub fn shared(file: Option<PathBuf>) -> Arc<Self> {
+        let Some(path) = file else {
+            return Arc::clone(&UNKEPT);
+        };
+        let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+        shared.retain(|(_, choices)| choices.strong_count() > 0);
+        if let Some(choices) = shared
+            .iter()
+            .find(|(kept, _)| *kept == path)
+            .and_then(|(_, choices)| choices.upgrade())
+        {
+            return choices;
+        }
+        let choices = Arc::new(Self::load(Some(path.clone())));
+        shared.push((path, Arc::downgrade(&choices)));
+        choices
+    }
+
+    /// The choices posters are drawn from, once handlers installed some.
+    pub fn installed() -> Option<Arc<Self>> {
+        INSTALLED
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Makes these the choices posters are drawn from.
     pub fn install(self: &Arc<Self>) {
         static HOOK: Once = Once::new();
         HOOK.call_once(|| {
-            // The app's own store, when it keeps one, comes first.
-            crate::media::set_default_chosen_frames(|path, revision, size| {
-                INSTALLED
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .as_ref()?
-                    .get(path, revision, size)
+            crate::media::set_chosen_frames(|path, revision, size| {
+                Self::installed()?.get(path, revision, size)
             });
         });
         *INSTALLED.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(self));
     }
 
-    fn get(&self, path: &Path, revision: u128, size: u64) -> Option<Duration> {
+    /// Whether the file did not exist when these choices were loaded.
+    pub const fn is_fresh(&self) -> bool {
+        self.fresh
+    }
+
+    /// Brings in choices an earlier build kept, where none was made here.
+    pub fn import(&self, choices: impl IntoIterator<Item = (String, ChosenFrame)>) {
+        let mut by_path = self.by_path.write().unwrap_or_else(PoisonError::into_inner);
+        let before = by_path.len();
+        for (path, chosen) in choices {
+            by_path.entry(path).or_insert(chosen);
+        }
+        if by_path.len() != before {
+            self.save(&by_path);
+        }
+    }
+
+    /// Whether a frame was chosen for `path`, for any version of it.
+    pub fn has(&self, path: &Path) -> bool {
+        self.by_path
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(path.to_string_lossy().as_ref())
+    }
+
+    /// The frame chosen for `path`, while the file is still the version
+    /// (`revision`, `size`) it was chosen for.
+    pub fn get(&self, path: &Path, revision: u128, size: u64) -> Option<Duration> {
         let by_path = self.by_path.read().unwrap_or_else(PoisonError::into_inner);
         by_path
             .get(path.to_string_lossy().as_ref())

@@ -9,16 +9,13 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::assets::{AssetManager, PreviewIntent};
+use super::assets::AssetManager;
 use super::commands::ActionToPerform;
 use crate::app::commands::TabAction;
-use crate::app::dir_handling::WatcherSpecsCache;
-use crate::app::history::History;
 use crate::app::top_bottom::TopDisplayPath;
 use crate::app::{DisplayType, Search};
-use crate::data::files::{EntryRef, Listing};
+use crate::data::files::EntryRef;
 use crate::data::time::ElapsedTime;
-use crate::helper::DataHolder;
 use crate::locations::Locations;
 use egui_mev_core::selection::Selection;
 use std::cell::RefCell;
@@ -29,6 +26,7 @@ mod grid_view;
 mod interaction;
 mod list_view;
 mod mirror;
+pub use mirror::{flat_from_dock, focused_tab};
 mod quick_look;
 mod workspace;
 
@@ -37,7 +35,7 @@ pub use columns::ListColumns;
 pub use columns::kind_label;
 #[cfg(test)]
 pub use columns::{CELL_PADDING, Column};
-pub use workspace::{CoreListing, CoreRow, SavedWindow, WindowId, Workspace, viewport};
+pub use workspace::{CoreListing, CoreRow, WindowId, Workspace, folder_view_events, viewport};
 
 thread_local! {
     pub static TIME_POOL: RefCell<LruCache<ElapsedTime, Arc<Galley>>> =
@@ -235,53 +233,36 @@ pub fn existing_dir(path: PathBuf) -> CurrentPath {
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct TabData {
-    /// Shared, immutable listing (also held by the directory cache).
-    pub listing: Arc<Listing>,
-    /// Display order: indices into `listing`.
-    pub order: Vec<u32>,
-    /// Rows that pass the current filter, in display order.
-    pub visible_entries: Vec<u32>,
-    /// Bumped whenever `order` changes, so filter narrowing can detect it.
-    pub(crate) order_generation: u64,
-    pub(crate) filter_key: Option<crate::app::dir_handling::FilterKey>,
-    pub active_watch_specs: Vec<(PathBuf, notify::RecursiveMode)>,
+    /// The folder a test's tab opens once the workspace has it.
+    #[cfg(test)]
+    pub opens: Option<PathBuf>,
+    /// The core's listing of what the tab shows and its rows: indices into
+    /// the listing, sorted, with hidden items and the search left out.
+    pub rows: dirfleet_core::app::SharedListing,
     pub current_path: CurrentPath,
     pub show_hidden: bool,
     pub display_type: DisplayType,
+    /// How the core shows the tab's folder: its own view, or the defaults.
+    /// The core keeps it; this is its copy as of the last sync.
+    pub folder_view: dirfleet_core::app::FolderView,
+    /// The core's search, as of its last view: the search bar's widgets
+    /// edit it and send what changed back (`Workspace::edit_search`).
     pub search: Option<Search>,
-    /// The search options kept while the search bar is closed.
-    pub(crate) closed_search: Option<Search>,
     /// The address bar is being edited: its text and suggestions.
     pub(crate) path_edit: Option<crate::app::directory_path_info::DirectoryPathInfo>,
     pub load: LoadState,
-    pub(crate) history: History,
     pub id: TabId,
     pub top_display_path: TopDisplayPath,
-    /// Memoised `(path, RecursiveMode)` watcher specs plus the input snapshot
-    /// that produced them. Recomputed only when `current_path` / search depth /
-    /// `extra_dirs` change, so the per-frame `should_refresh_for_directories`
-    /// path avoids `walkdir` + `canonicalize` syscalls during change bursts.
-    pub(crate) watcher_specs_cache: WatcherSpecsCache,
-    /// Selected rows (positions in `visible_entries`), anchor and cursor.
+    /// The core's selection and cursor (positions in `rows.order`), as of
+    /// its last view: egui draws it and sends gestures to the core.
     pub selection: Selection,
-    /// What the selection referred to when last drawn; see [`SelectionSnapshot`].
-    selection_snapshot: Option<SelectionSnapshot>,
-    /// Items to select once a reload shows them, e.g. after "New folder".
-    pub(crate) pending_select: Option<crate::app::file_ops::PendingSelect>,
-    /// The search as last recorded for undo and history.
-    pub(crate) search_committed: Option<Search>,
-    /// When the search text last changed without being recorded yet.
-    pub(crate) search_dirty_since: Option<std::time::Instant>,
-    /// The next path change restores a history entry, so it keeps the search.
-    pub(crate) keep_search_once: bool,
+    /// Events the files view collected while drawing the tab, sent to the
+    /// core once the dock is drawn.
+    pub(crate) core_events: Vec<dirfleet_core::app::Event>,
     /// Quick Look is showing a large preview of the focused item.
     pub(crate) quick_look: bool,
     /// Scroll and pointer state of the files view.
     pub(crate) view: ViewState,
-    /// Restored but not read yet: the folder is read when the tab is first
-    /// shown, so tabs left in the background never touch the disk (nor make
-    /// macOS ask for folder access) at launch.
-    pub(crate) unloaded: bool,
     /// A refresh was asked for while no pane showed the tab: the core reads
     /// only what its panes show, so the folder is read when the tab is
     /// next drawn.
@@ -323,7 +304,7 @@ impl LoadState {
 pub struct ViewState {
     /// Full rows that fit on screen, for Page Up and Page Down.
     pub page_rows: usize,
-    /// The scroll offset when last drawn; saved in the history on leaving.
+    /// The scroll offset when last drawn.
     pub scroll_y: f32,
     /// Height of the list's sticky header row when last drawn.
     pub header_height: f32,
@@ -346,13 +327,16 @@ pub struct ViewState {
     /// of its own, its heading in the first cell. `None` when ungrouped.
     pub grid_layout: Option<std::sync::Arc<GridLayout>>,
     /// The list's group headings, as of the last draw: each is drawn on a
-    /// line of its own before the row (a position in `visible_entries`)
+    /// line of its own before the row (a position in `rows.order`)
     /// that starts its group. Ascending; empty when nothing is grouped.
     pub headings: Vec<usize>,
     /// The folder shown when last drawn: a new one starts at the top.
     shown_path: Option<CurrentPath>,
-    /// Where to scroll once the listing has loaded (Back / Forward).
-    restore_scroll: Option<f32>,
+    /// The row Back / Forward returns to, put at the top once the folder is
+    /// listed (the core's `scroll_to` with `scroll_top`).
+    pub(crate) restore_row: Option<usize>,
+    /// The grid tile that plays under the pointer, as the core was told.
+    pub(crate) hovered_tile: Option<usize>,
 }
 
 /// Where the grid's tiles were drawn, in screen points.
@@ -368,6 +352,8 @@ pub struct GridGeometry {
 pub enum ScrollRequest {
     /// Show this row, scrolling as little as possible.
     Cursor(usize),
+    /// Put this row at the top.
+    Top(usize),
     /// Scroll to this offset from the top.
     Offset(f32),
 }
@@ -386,7 +372,7 @@ impl Default for PopupOpened {
 pub enum GridCell {
     /// The heading of the group at this place among the groups.
     Heading(usize),
-    /// The row (a position in `visible_entries`).
+    /// The row (a position in `rows.order`).
     Entry(usize),
 }
 
@@ -504,268 +490,34 @@ impl ViewState {
 }
 
 impl TabData {
-    /// Selects the items an operation created once the listing shows them.
-    fn apply_pending_select(&mut self) {
-        let Some(pending) = &self.pending_select else {
-            return;
-        };
-        if pending.since.elapsed() > std::time::Duration::from_secs(10) {
-            self.pending_select = None;
-            return;
-        }
-        let rows: Vec<usize> = self
-            .visible_entries
-            .iter()
-            .enumerate()
-            .filter(|&(_, &index)| {
-                let entry = self.listing.entry(index as usize);
-                let path = Path::new(entry.dir.as_ref()).join(entry.file_name);
-                pending.paths.contains(&path)
-            })
-            .map(|(row, _)| row)
-            .collect();
-        let Some(&first) = rows.first() else {
-            return;
-        };
-        let rename = pending.rename;
-        self.pending_select = None;
-        self.selection.select_only(first);
-        self.selection.set_rows(rows);
-        self.selection.just_changed = true;
-        if rename && let Some(entry) = self.entry_at(first) {
-            ActionToPerform::BeginRename(entry.get_path()).schedule();
-        }
-    }
-
-    fn reconcile_selection(&mut self) {
-        self.apply_pending_select();
-        let Some(previous) = &self.selection_snapshot else {
-            return;
-        };
-        if previous.directory != self.current_path {
-            self.selection.clear();
-            return;
-        }
-        let same_listing = Arc::ptr_eq(&previous.listing, &self.listing);
-        if same_listing && previous.visible_hash == slice_hash(&self.visible_entries) {
-            return;
-        }
-        if self.selection.is_empty() && previous.selected.is_empty() {
-            return;
-        }
-        let rows: Vec<usize> = if same_listing {
-            // Sorted or filtered: the same listing indices, new rows.
-            let mut wanted = fixedbitset::FixedBitSet::with_capacity(self.listing.len());
-            for &index in &previous.selected {
-                wanted.insert(index as usize);
-            }
-            self.visible_entries
-                .iter()
-                .enumerate()
-                .filter(|&(_, &index)| wanted.contains(index as usize))
-                .map(|(row, _)| row)
-                .collect()
-        } else {
-            // Reloaded: match the previously selected files by path.
-            let wanted: foldhash::HashSet<(&str, &str)> = previous
-                .selected
-                .iter()
-                .filter(|&&index| (index as usize) < previous.listing.len())
-                .map(|&index| {
-                    let entry = previous.listing.entry(index as usize);
-                    (entry.dir.as_ref(), entry.file_name)
-                })
-                .collect();
-            self.visible_entries
-                .iter()
-                .enumerate()
-                .filter(|&(_, &index)| {
-                    let entry = self.listing.entry(index as usize);
-                    wanted.contains(&(entry.dir.as_ref(), entry.file_name))
-                })
-                .map(|(row, _)| row)
-                .collect()
-        };
-        // The cursor follows its file too, even when it is not selected.
-        let cursor_row = previous
-            .cursor
-            .filter(|_| same_listing)
-            .and_then(|index| self.visible_entries.iter().position(|&i| i == index));
-        self.selection.set_rows(rows);
-        if let Some(row) = cursor_row {
-            self.selection.set_cursor(row);
-        }
-        self.selection.truncate(self.visible_entries.len());
-    }
-
-    fn remember_selection(&mut self) {
-        let visible_hash = slice_hash(&self.visible_entries);
-        let selection_hash = {
-            use std::hash::{BuildHasher, Hash, Hasher};
-            let mut hasher = foldhash::fast::FixedState::default().build_hasher();
-            for row in self.selection.rows() {
-                row.hash(&mut hasher);
-            }
-            self.selection.cursor().hash(&mut hasher);
-            hasher.finish()
-        };
-        if let Some(previous) = &self.selection_snapshot
-            && previous.directory == self.current_path
-            && Arc::ptr_eq(&previous.listing, &self.listing)
-            && previous.visible_hash == visible_hash
-            && previous.selection_hash == selection_hash
-        {
-            return;
-        }
-        let selected = self
-            .selection
-            .rows()
-            .filter_map(|row| self.visible_entries.get(row).copied())
-            .collect();
-        let cursor = self
-            .selection
-            .cursor()
-            .and_then(|row| self.visible_entries.get(row).copied());
-        self.selection_snapshot = Some(SelectionSnapshot {
-            directory: self.current_path.clone(),
-            listing: Arc::clone(&self.listing),
-            visible_hash,
-            selection_hash,
-            selected,
-            cursor,
-        });
-    }
-
-    /// Where you are in this folder: the scroll position and selection.
-    pub(crate) fn current_place(&self) -> crate::app::history::Place {
-        crate::app::history::Place {
-            scroll_y: self.view.scroll_y,
-            first_row: 0,
-            selected: self
-                .selection
-                .rows()
-                .filter_map(|row| self.entry_at(row).map(|entry| entry.get_path()))
-                .collect(),
-        }
-    }
-
     /// Takes where the view should scroll this frame: the top of a newly
     /// shown folder, a position restored by Back / Forward once loaded, or
     /// the cursor after it moved (`cursor_moved`).
     pub(crate) fn take_scroll_request(&mut self, cursor_moved: bool) -> Option<ScrollRequest> {
         if self.view.shown_path.as_ref() != Some(&self.current_path) {
             self.view.shown_path = Some(self.current_path.clone());
-            if self.view.restore_scroll.is_none() {
+            if self.view.restore_row.is_none() {
                 return Some(ScrollRequest::Offset(0.0));
             }
         }
         if !self.load.is_loading()
-            && let Some(offset) = self.view.restore_scroll.take()
+            && let Some(row) = self.view.restore_row.take()
         {
-            return Some(ScrollRequest::Offset(offset));
+            return Some(ScrollRequest::Top(row));
         }
         cursor_moved
             .then(|| self.selection.cursor())
             .flatten()
             .map(ScrollRequest::Cursor)
     }
-
-    /// Whether Back / Forward is bringing back a place, which the next path
-    /// change must not overwrite.
-    pub(crate) const fn view_restoring(&self) -> bool {
-        self.view.restore_scroll.is_some()
-    }
-
-    /// Brings back where you were in the entry Back / Forward lands on.
-    fn restore_place(&mut self) {
-        let place = self.history.place().cloned().unwrap_or_default();
-        self.view.restore_scroll = Some(place.scroll_y);
-        self.pending_select =
-            (!place.selected.is_empty()).then(|| crate::app::file_ops::PendingSelect {
-                paths: place.selected,
-                rename: false,
-                since: std::time::Instant::now(),
-            });
-    }
-
-    pub const fn can_go_back(&self) -> bool {
-        self.history.can_go_back()
-    }
-    pub const fn can_go_forward(&self) -> bool {
-        self.history.can_go_forward()
-    }
-    /// Steps back in this tab's history and returns the navigation to run.
-    pub fn go_back(&mut self) -> Option<ActionToPerform> {
-        let place = self.current_place();
-        self.history.save_place(place);
-        let entry = self.history.back();
-        if entry.is_some() {
-            self.restore_place();
-        }
-        entry.map(|entry| {
-            ActionToPerform::TabAction(
-                super::commands::TabTarget::TabWithId(self.id),
-                TabAction::Restore(entry),
-            )
-        })
-    }
-    /// Steps forward in this tab's history and returns the navigation to run.
-    pub fn go_forward(&mut self) -> Option<ActionToPerform> {
-        let place = self.current_place();
-        self.history.save_place(place);
-        let entry = self.history.forward();
-        if entry.is_some() {
-            self.restore_place();
-        }
-        entry.map(|entry| {
-            ActionToPerform::TabAction(
-                super::commands::TabTarget::TabWithId(self.id),
-                TabAction::Restore(entry),
-            )
-        })
-    }
-    /// Closes the search bar without navigating, keeping its options for
-    /// the next time it opens.
-    pub fn end_search(&mut self) {
-        if let Some(search) = self.search.take() {
-            self.closed_search = Some(Search {
-                value: String::new(),
-                chips: Vec::new(),
-                saved_from: None,
-                ..search
-            });
-        }
-    }
-
-    pub fn toggle_search(&mut self) {
-        if let Some(search) = self.search.take() {
-            let was_deep = search.depth > 1;
-            self.closed_search = Some(search);
-            if self.current_path.multiple_paths() {
-                let Some(mut entry) = self.history.back() else {
-                    return;
-                };
-                // Leaving favorites closes the search, whatever was there.
-                entry.search = None;
-                TabAction::Restore(entry).schedule_tab(self.id);
-            } else if was_deep {
-                TabAction::RequestFilesRefresh.schedule_tab(self.id);
-            }
-        } else {
-            let search = self.closed_search.take().unwrap_or_default();
-            let restored_depth = search.depth;
-            let is_multiple = self.current_path.multiple_paths();
-            self.search = Some(search);
-            if is_multiple || restored_depth > 1 {
-                TabAction::RequestFilesRefresh.schedule_tab(self.id);
-            }
-        }
-    }
 }
 
-/// The next tab id egui gives; ids the core gave are never given again.
+/// The next tab id a test's own tab gets; ids the core gave are never
+/// given again. The app's tabs get theirs from the core.
+#[cfg(test)]
 static NEXT_TAB_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
+#[cfg(test)]
 fn next_tab_id() -> TabId {
     let id = NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     TabId::new(std::num::NonZeroU32::new(id).expect("tab ids start at 1"))
@@ -775,8 +527,7 @@ impl TabData {
     /// Stops the watchers of a closed tab and forgets the per-tab state
     /// kept in egui memory. (What the core still read for it, the core
     /// stopped when it closed the tab.)
-    pub fn release(self, watchers: &mut crate::watcher::DirectoryWatchers, ctx: &Context) {
-        watchers.stop_many(self.active_watch_specs.into_iter().map(|(path, _)| path));
+    pub fn release(self, ctx: &Context) {
         ctx.data_mut(|data| data.remove::<PopupOpened>(popup_memory_id(self.id)));
     }
 
@@ -798,71 +549,53 @@ impl TabData {
     /// Borrow the entry visible at `visible_row` (0-based in visible order).
     /// No allocation: the row borrows the shared listing.
     pub fn entry_at(&self, visible_row: usize) -> Option<EntryRef<'_>> {
-        let index = *self.visible_entries.get(visible_row)? as usize;
-        Some(self.listing.entry(index))
+        let index = *self.rows.order.get(visible_row)? as usize;
+        Some(self.rows.listing.entry(index))
     }
 
     pub fn total_entry_count(&self) -> usize {
-        self.listing.len()
+        self.rows.listing.len()
     }
+    /// A tab a test makes at `path`, with an id of its own.
+    #[cfg(test)]
     pub fn from_path(path: &Path) -> Self {
-        let new = Self::blank(path);
-        TabAction::ChangePaths(CurrentPath::One(path.into())).schedule_tab(new.id);
+        let mut new = Self::blank(next_tab_id(), path);
+        new.opens = Some(path.to_path_buf());
         new
     }
 
-    /// A tab the core made itself (a scan's results), with the core's id.
+    /// egui's copy of a tab the core made, with the core's id.
     pub fn from_core(id: TabId) -> Self {
+        #[cfg(test)]
         NEXT_TAB_ID.fetch_max(
             id.number().saturating_add(1),
             std::sync::atomic::Ordering::Relaxed,
         );
-        Self {
-            id,
-            ..Self::blank(Path::new(""))
-        }
+        Self::blank(id, Path::new(""))
     }
 
-    /// A tab showing `path` that reads it only once it is first drawn.
-    pub fn unloaded(path: &Path) -> Self {
-        let mut tab = Self::blank(path);
-        tab.current_path = CurrentPath::One(path.to_path_buf());
-        tab.unloaded = true;
-        tab
-    }
-
-    fn blank(path: &Path) -> Self {
+    fn blank(id: TabId, path: &Path) -> Self {
         let mut top_display_path = TopDisplayPath::default();
         top_display_path.build(path);
         Self {
-            id: next_tab_id(),
-            listing: Arc::default(),
-            order: vec![],
-            visible_entries: vec![],
-            order_generation: 0,
-            filter_key: None,
-            active_watch_specs: vec![],
+            id,
+            rows: dirfleet_core::app::SharedListing::default(),
             current_path: CurrentPath::None,
             show_hidden: false,
             display_type: DisplayType::default(),
+            folder_view: dirfleet_core::app::FolderView::default(),
             search: None,
-            closed_search: None,
             path_edit: None,
             load: LoadState::Idle,
-            history: History::default(),
             top_display_path,
-            watcher_specs_cache: WatcherSpecsCache::default(),
             selection: Selection::default(),
-            selection_snapshot: None,
-            pending_select: None,
-            search_committed: None,
-            search_dirty_since: None,
-            keep_search_once: false,
+            core_events: Vec::new(),
             quick_look: false,
             view: ViewState::default(),
-            unloaded: false,
             refresh_when_shown: false,
             results: None,
+            #[cfg(test)]
+            opens: None,
         }
     }
 }
@@ -884,10 +617,15 @@ pub struct MyTabViewer<'a> {
     show_full_paths: bool,
     /// What the core's rows add to the entries of the tabs it shows.
     core_cells: &'a std::collections::HashMap<TabId, workspace::CoreCells>,
+    /// The list's columns, as the core keeps them.
+    list_columns: &'a ListColumns,
     /// The window has a second pane, for the two-pane commands.
     other_pane: bool,
     /// Every tag, for the item menu.
     tags: &'a [dirfleet_core::app::TagView],
+    /// Files dropped on an app go into the open history (the core's
+    /// "Remember opened files").
+    track_opens: bool,
 }
 
 /// Tab-bar actions that change the dock layout, which can't be done while
@@ -900,6 +638,8 @@ struct TabRequests {
     close: Vec<TabId>,
     /// Close every tab except this one.
     close_others: Option<TabId>,
+    /// Open a copy of this tab right after it.
+    duplicate: Option<TabId>,
     /// Move this tab into a window of its own.
     to_new_window: Option<TabId>,
     /// Tabs the dock already took out of the layout while drawing.
@@ -908,25 +648,6 @@ struct TabRequests {
 
 const GRID_TILE_PADDING: f32 = 10.0;
 const GRID_VIEW_PADDING: f32 = 8.0;
-
-const fn tile_preview_intent(
-    eligible: bool,
-    hovered: bool,
-    selected: bool,
-    selected_budget: &mut u32,
-) -> Option<PreviewIntent> {
-    if !eligible {
-        return None;
-    }
-    if hovered {
-        return Some(PreviewIntent::Hovered);
-    }
-    if selected && *selected_budget > 0 {
-        *selected_budget = selected_budget.saturating_sub(1);
-        return Some(PreviewIntent::Selected);
-    }
-    None
-}
 
 /// Captured row interaction result collected while the taffy tui borrow is active,
 /// so they can be processed afterwards (when `tab` can be borrowed again).
@@ -1010,7 +731,10 @@ impl MyTabViewer<'_> {
             message.weak("DirFleet doesn't have permission to open this folder");
             #[cfg(target_os = "macos")]
             if message.link("Open Privacy settings").clicked() {
-                crate::shell::open_full_disk_access_settings();
+                ActionToPerform::CoreEvent(Box::new(
+                    dirfleet_core::app::Event::OpenDiskAccessSettings,
+                ))
+                .schedule(ui.ctx());
             }
             return;
         }
@@ -1018,7 +742,8 @@ impl MyTabViewer<'_> {
         if !tab.show_hidden {
             message.weak("Hidden items aren't shown.");
             if message.link("Show hidden items").clicked() {
-                ActionToPerform::RunCommand(crate::app::keymap::Command::ToggleHidden).schedule();
+                ActionToPerform::RunCommand(crate::app::keymap::Command::ToggleHidden)
+                    .schedule(ui.ctx());
             }
         }
     }
@@ -1029,7 +754,7 @@ impl MyTabViewer<'_> {
         let Some(path) = tab.current_path.single_path() else {
             return false;
         };
-        let id = Id::unique(("access_denied", tab.id, Arc::as_ptr(&tab.listing)));
+        let id = Id::unique(("access_denied", tab.id, Arc::as_ptr(&tab.rows.listing)));
         ui.data_mut(|data| {
             *data.get_temp_mut_or_insert_with(id, || {
                 std::fs::read_dir(&path)
@@ -1048,7 +773,7 @@ impl MyTabViewer<'_> {
     /// loading spinner, and loads the per-tab interaction state into a
     /// [`ViewHeader`]. Returning `None` signals the caller must early-return.
     fn begin_view(ui: &mut Ui, tab: &mut TabData) -> Option<ViewHeader> {
-        if tab.load.is_loading() && tab.visible_entries.is_empty() {
+        if tab.load.is_loading() && tab.rows.order.is_empty() {
             ui.centered_and_justified(|ui| {
                 ui.spinner();
                 ui.label(tab.load.progress().unwrap_or("Loading..."));
@@ -1076,7 +801,7 @@ impl MyTabViewer<'_> {
             Id::unique("view_background").with(tab_id),
             egui::Sense::click_and_drag(),
         );
-        if !tab.load.is_loading() && tab.visible_entries.is_empty() && !tab.is_searching() {
+        if !tab.load.is_loading() && tab.rows.order.is_empty() && !tab.is_searching() {
             Self::empty_folder_message(ui, tab);
         }
         Some(ViewHeader {
@@ -1085,7 +810,7 @@ impl MyTabViewer<'_> {
             tab_popup_id: Id::unique(tab_id).with(1500),
             opened_popup,
             scroll,
-            favorites: ui.data_get_persisted::<Locations>().unwrap_or_default(),
+            favorites: Locations::favorites(ui.ctx()),
         })
     }
 }
@@ -1125,11 +850,7 @@ impl TabViewer for MyTabViewer<'_> {
             ui.close();
         }
         if ui.button("Duplicate tab").clicked() {
-            let folder = self
-                .tabs
-                .get(&id)
-                .and_then(|tab| tab.current_path.single_path());
-            self.tab_requests.add.push((path, folder));
+            self.tab_requests.duplicate = Some(id);
             ui.close();
         }
         if ui
@@ -1154,7 +875,7 @@ impl TabViewer for MyTabViewer<'_> {
             crate::app::commands::ActionToPerform::RunCommand(
                 crate::app::keymap::Command::ReopenClosedTab,
             )
-            .schedule();
+            .schedule(ui.ctx());
             ui.close();
         }
     }
@@ -1196,10 +917,8 @@ impl TabViewer for MyTabViewer<'_> {
         let Some(mut data) = self.tabs.remove(tab) else {
             return;
         };
-        if std::mem::take(&mut data.unloaded) {
-            TabAction::ChangePaths(data.current_path.clone()).schedule_tab(data.id);
-        } else if std::mem::take(&mut data.refresh_when_shown) {
-            TabAction::RequestFilesRefresh.schedule_tab(data.id);
+        if std::mem::take(&mut data.refresh_when_shown) {
+            TabAction::RequestFilesRefresh.schedule_tab(ui.ctx(), data.id);
         }
         if let Some(results) = &data.results {
             results_bar::results_bar(ui, data.id, results);
@@ -1216,27 +935,6 @@ impl TabViewer for MyTabViewer<'_> {
 /// Every open tab, by id. The dock layout only refers to them.
 pub type TabStore = foldhash::HashMap<TabId, TabData>;
 
-/// What the selection referred to when last drawn, so it can follow the same
-/// files after the view is re-sorted, filtered or reloaded. Identities are
-/// listing indices plus the listing itself, which is cheap to record every
-/// frame (no per-row path allocation).
-#[derive(Debug, Clone, Default)]
-struct SelectionSnapshot {
-    directory: CurrentPath,
-    listing: Arc<Listing>,
-    visible_hash: u64,
-    selection_hash: u64,
-    /// Listing indices of the selected rows.
-    selected: Vec<u32>,
-    /// Listing index of the cursor row.
-    cursor: Option<u32>,
-}
-
-fn slice_hash<T: std::hash::Hash>(values: &[T]) -> u64 {
-    use std::hash::BuildHasher;
-    foldhash::fast::FixedState::default().hash_one(values)
-}
-
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -1245,24 +943,6 @@ pub mod tests {
     use image::{Rgba, RgbaImage};
     use std::cell::RefCell;
     use std::sync::OnceLock;
-
-    #[test]
-    fn tile_preview_policy_keeps_hover_and_caps_selected_entries() {
-        let mut budget = 4;
-        for _ in 0..4 {
-            assert_eq!(
-                tile_preview_intent(true, false, true, &mut budget),
-                Some(PreviewIntent::Selected)
-            );
-        }
-        assert_eq!(budget, 0);
-        assert_eq!(tile_preview_intent(true, false, true, &mut budget), None);
-        assert_eq!(
-            tile_preview_intent(true, true, true, &mut budget),
-            Some(PreviewIntent::Hovered)
-        );
-        assert_eq!(tile_preview_intent(false, true, true, &mut budget), None);
-    }
 
     /// Build a list of [`DirEntry`] values from the project's `src/` directory.
     ///
@@ -1276,6 +956,7 @@ pub mod tests {
             "helper.rs",
             "locations.rs",
             "main.rs",
+            // No longer a file in src/; kept so the snapshots stay the same.
             "watcher.rs",
             "windows_tools.rs",
         ];
@@ -1463,10 +1144,68 @@ pub mod tests {
         assets.wait_for_idle(&ctx);
 
         // Drain the command queue so it does not fill up across frames.
-        while crate::app::commands::COMMANDS_QUEUE.pop().is_some() {}
+        while crate::app::commands::pop(&ctx).is_some() {}
         // Asset decoding is intentionally asynchronous. Give workers a small,
         // deterministic opportunity to finish between synthetic frames so
         // snapshots do not depend on host scheduling speed.
+    }
+
+    /// Has `assets` draw each picture of the fixture as the core's thumbnail
+    /// of it (the picture itself stands in for the file the core makes), and
+    /// steps `harness` until all of them are decoded.
+    fn settle_thumbnails(
+        harness: &mut egui_kittest::Harness<'_, Workspace>,
+        assets: &RefCell<crate::app::assets::AssetManager>,
+    ) {
+        let pictures: Vec<String> = std::fs::read_dir(fixture_root())
+            .expect("fixture")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "png"))
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        let media = pictures
+            .iter()
+            .map(|file| {
+                let made = crate::app::assets::CoreMedia {
+                    stills: vec![(dirfleet_core::app::PREVIEW_EDGE, file.clone())],
+                    ..Default::default()
+                };
+                (std::path::PathBuf::from(file), made)
+            })
+            .collect();
+        assets
+            .borrow_mut()
+            .pin_core_media(std::sync::Arc::new(media));
+        let shown: Vec<String> = {
+            let tab = harness.state_mut().get_current_tab().expect("a tab");
+            tab.rows
+                .order
+                .iter()
+                .map(|&entry| tab.rows.listing.name(entry as usize).to_owned())
+                .collect()
+        };
+        let wanted: Vec<&String> = pictures
+            .iter()
+            .filter(|file| {
+                std::path::Path::new(file.as_str())
+                    .file_name()
+                    .is_some_and(|name| shown.iter().any(|shown| *shown == *name.to_string_lossy()))
+            })
+            .collect();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !wanted
+            .iter()
+            .all(|file| assets.borrow().holds_texture(file))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "thumbnails never came"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            harness.run_steps(1);
+        }
+        harness.run_steps(2);
     }
 
     #[test]
@@ -1524,7 +1263,7 @@ pub mod tests {
                     assets.poll_results(&ctx);
                     my_tabs.ui(ui, &mut assets);
                     assets.end_frame();
-                    while crate::app::commands::COMMANDS_QUEUE.pop().is_some() {}
+                    while crate::app::commands::pop(&ctx).is_some() {}
                 },
                 populated_tabs_from_entries(&entries, display_type),
             );
@@ -1673,6 +1412,7 @@ pub mod tests {
             );
 
         harness.run_steps(12);
+        settle_thumbnails(&mut harness, &assets);
         harness.snapshot("dock_view_icons_wide");
     }
 
@@ -1705,6 +1445,7 @@ pub mod tests {
             );
 
         harness.run_steps(24);
+        settle_thumbnails(&mut harness, &assets);
         harness.snapshot("dock_view_icons_long_names");
     }
 
@@ -1721,6 +1462,7 @@ pub mod tests {
             );
 
         harness.run_steps(24);
+        settle_thumbnails(&mut harness, &assets);
         harness.snapshot("dock_view_icons_mixed_thumbnails");
     }
 
@@ -1763,6 +1505,7 @@ pub mod tests {
             );
 
         harness.run_steps(24);
+        settle_thumbnails(&mut harness, &assets);
         harness.snapshot("dock_view_icons_selected");
     }
 
@@ -1778,7 +1521,6 @@ pub mod tests {
         let mut tabs = Workspace::from_tabs(vec![a, b]);
         tabs.focused = true;
         tabs.split_right(c);
-        while crate::app::commands::COMMANDS_QUEUE.pop().is_some() {}
         (tabs, ids)
     }
 
@@ -1791,7 +1533,10 @@ pub mod tests {
             ..TabRequests::default()
         });
         assert_eq!(tabs.get_tab_ids(), vec![a, b]);
-        assert_eq!(tabs.closed.len(), 1);
+        // Closed once: one Reopen brings it back, a second finds nothing.
+        tabs.reopen_closed_tab();
+        tabs.reopen_closed_tab();
+        assert_eq!(tabs.get_tab_ids().len(), 3);
     }
 
     /// Middle-clicking the lone tab of a split pane used to queue its removal
@@ -1833,24 +1578,6 @@ pub mod tests {
     }
 
     #[test]
-    fn closed_tab_releases_its_watchers() {
-        let _guard = egui_mev_test::snapshot_lock();
-        let (mut tabs, [_, _, c]) = split_tabs();
-        let folder = std::env::temp_dir();
-        let mut watchers = crate::watcher::DirectoryWatchers::default();
-        watchers.start(&folder, notify::RecursiveMode::NonRecursive);
-        let tab = tabs.get_tab_by_id(c).expect("tab");
-        tab.active_watch_specs = vec![(folder, notify::RecursiveMode::NonRecursive)];
-        tabs.close_tab(c);
-        assert!(tabs.get_tab_by_id(c).is_none());
-        let ctx = egui::Context::default();
-        for tab in tabs.take_retired() {
-            tab.release(&mut watchers, &ctx);
-        }
-        assert_eq!(watchers.watched_roots(), 0);
-    }
-
-    #[test]
     fn close_others_across_split_panes() {
         let _guard = egui_mev_test::snapshot_lock();
         let (mut tabs, [a, b, c]) = split_tabs();
@@ -1871,7 +1598,7 @@ pub mod tests {
     fn test_dir_entry_entry_type() {
         let entries = make_entries();
         assert!(!entries.is_empty(), "src/ must contain at least one entry");
-        for entry in &entries {
+        for entry in entries.iter().filter(|entry| entry.get_path().exists()) {
             let path = entry.get_path();
             if path.is_file() {
                 assert!(

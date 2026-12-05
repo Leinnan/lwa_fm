@@ -10,7 +10,7 @@
 //! second shortcuts of those commands (while the user has not changed the
 //! command's), and binds the commands only egui has.
 
-use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
+use std::sync::Arc;
 
 use dirfleet_core::app::{CommandId, CommandView};
 
@@ -122,6 +122,15 @@ impl Command {
             #[cfg(feature = "profiling")]
             Self::Profiler => return None,
         })
+    }
+
+    /// egui's command for the core's `id`, when egui has one.
+    pub fn from_core(id: CommandId) -> Option<Self> {
+        BINDINGS
+            .iter()
+            .map(|binding| binding.command)
+            .chain(UNBOUND.iter().copied())
+            .find(|command| command.core_id() == Some(id))
     }
 
     pub const fn label(self) -> &'static str {
@@ -299,31 +308,43 @@ pub const VIEW_KEYS: &[(&str, &str)] = &[
     ("Mouse back / forward buttons", "Back / Forward"),
 ];
 
-/// The keymap in use: [`BINDINGS`] until the core has said its shortcuts.
-static KEYMAP: LazyLock<RwLock<Arc<Keymap<Command>>>> =
-    LazyLock::new(|| RwLock::new(Arc::new(Keymap::new(BINDINGS.iter().cloned()))));
+/// The keymap a context uses, and the core's commands it was made from:
+/// [`BINDINGS`] until the core has said its shortcuts.
+#[derive(Clone)]
+struct InUse {
+    keymap: Arc<Keymap<Command>>,
+    followed: Arc<Vec<CommandView>>,
+}
 
-/// The core's commands the keymap was last made from.
-static FOLLOWED: Mutex<Vec<CommandView>> = Mutex::new(Vec::new());
+fn in_use_id() -> egui::Id {
+    egui::Id::unique("dirfleet_keymap")
+}
 
-fn keymap() -> Arc<Keymap<Command>> {
-    Arc::clone(&KEYMAP.read().unwrap_or_else(PoisonError::into_inner))
+fn in_use(ctx: &Context) -> InUse {
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_insert_with(in_use_id(), || InUse {
+            keymap: Arc::new(Keymap::new(BINDINGS.iter().cloned())),
+            followed: Arc::default(),
+        })
+        .clone()
+    })
+}
+
+fn keymap(ctx: &Context) -> Arc<Keymap<Command>> {
+    in_use(ctx).keymap
 }
 
 /// Makes the keymap from the core's commands when they changed: a user's
 /// shortcut is seen at once, wherever it was set.
-pub fn follow_core(commands: &[CommandView]) {
-    if commands.is_empty() {
+pub fn follow_core(ctx: &Context, commands: &[CommandView]) {
+    if commands.is_empty() || in_use(ctx).followed.as_slice() == commands {
         return;
     }
-    let mut followed = FOLLOWED.lock().unwrap_or_else(PoisonError::into_inner);
-    if followed.as_slice() == commands {
-        return;
-    }
-    commands.clone_into(&mut followed);
-    drop(followed);
-    let keymap = Arc::new(Keymap::new(bindings_with(commands)));
-    *KEYMAP.write().unwrap_or_else(PoisonError::into_inner) = keymap;
+    let in_use = InUse {
+        keymap: Arc::new(Keymap::new(bindings_with(commands))),
+        followed: Arc::new(commands.to_vec()),
+    };
+    ctx.data_mut(|data| data.insert_temp(in_use_id(), in_use));
 }
 
 /// The core's key as an egui shortcut.
@@ -395,7 +416,7 @@ fn bindings_with(commands: &[CommandView]) -> Vec<Binding<Command>> {
 /// their key events. Modifiers must match exactly, so Ctrl+Shift+Tab never
 /// also triggers Ctrl+Tab.
 pub fn pressed(ctx: &Context) -> Vec<Command> {
-    let mut commands = keymap().pressed(ctx);
+    let mut commands = keymap(ctx).pressed(ctx);
     ctx.input(|input| {
         if input.pointer.button_pressed(PointerButton::Extra1) {
             commands.push(Command::Back);
@@ -485,12 +506,12 @@ fn clipboard_keys_with(ctx: &Context, text: impl Fn() -> Option<String>) {
 
 /// The first shortcut bound to `command`, formatted for this platform.
 pub fn shortcut_text(ctx: &Context, command: Command) -> Option<String> {
-    keymap().shortcut_text(ctx, &command)
+    keymap(ctx).shortcut_text(ctx, &command)
 }
 
 /// A tooltip like "Back  Alt+Left".
 pub fn tooltip(ctx: &Context, command: Command) -> String {
-    keymap().tooltip(ctx, command.label(), &command)
+    keymap(ctx).tooltip(ctx, command.label(), &command)
 }
 
 /// A menu entry that runs `command` and shows its shortcut, so menus and the
@@ -501,7 +522,7 @@ pub fn menu_button(ui: &mut egui::Ui, command: Command) {
         button = button.shortcut_text(shortcut);
     }
     if ui.add(button).clicked() {
-        crate::app::commands::ActionToPerform::RunCommand(command).schedule();
+        crate::app::commands::ActionToPerform::RunCommand(command).schedule(ui.ctx());
         ui.close();
     }
 }
@@ -514,7 +535,7 @@ pub fn menu_button_labeled(ui: &mut egui::Ui, command: Command, label: &str, ena
         button = button.shortcut_text(shortcut);
     }
     if ui.add_enabled(enabled, button).clicked() {
-        crate::app::commands::ActionToPerform::RunCommand(command).schedule();
+        crate::app::commands::ActionToPerform::RunCommand(command).schedule(ui.ctx());
         ui.close();
     }
 }
@@ -526,7 +547,7 @@ pub fn menu_toggle(ui: &mut egui::Ui, command: Command, checked: bool) {
         button = button.shortcut_text(shortcut);
     }
     if ui.add(button).clicked() {
-        crate::app::commands::ActionToPerform::RunCommand(command).schedule();
+        crate::app::commands::ActionToPerform::RunCommand(command).schedule(ui.ctx());
         ui.close();
     }
 }
@@ -537,7 +558,7 @@ pub fn menu_toggle(ui: &mut egui::Ui, command: Command, checked: bool) {
 /// this platform, the preferred one first: the rows of the shortcut list.
 pub fn command_rows(ctx: &Context) -> Vec<(Command, Vec<String>)> {
     let mut rows: Vec<(Command, Vec<String>)> = Vec::new();
-    for binding in keymap().bindings() {
+    for binding in keymap(ctx).bindings() {
         let keys = ctx.format_shortcut(&binding.shortcut);
         match rows
             .iter_mut()
@@ -551,31 +572,31 @@ pub fn command_rows(ctx: &Context) -> Vec<(Command, Vec<String>)> {
 }
 
 /// The rows of keys the file view handles itself, after the commands'.
-pub fn view_key_rows(ui: &mut egui::Ui) {
+pub fn view_key_rows(ui: &mut egui::Ui, plugins: &[dirfleet_core::app::PluginShortcutView]) {
     egui_mev_commands::shortcut_rows(ui, &[HelpSection::from_keys("Files", VIEW_KEYS)]);
-    crate::plugins::shortcut_rows(ui);
+    super::plugins_ui::shortcut_rows(ui, plugins);
 }
 
-pub fn shortcut_rows(ui: &mut egui::Ui) {
+pub fn shortcut_rows(ui: &mut egui::Ui, plugins: &[dirfleet_core::app::PluginShortcutView]) {
     let sections = [
-        HelpSection::from_keymap(ui.ctx(), "Application", &keymap(), |command| {
+        HelpSection::from_keymap(ui.ctx(), "Application", &keymap(ui.ctx()), |command| {
             Some(command.label().into())
         }),
         HelpSection::from_keys("Files", VIEW_KEYS),
     ];
     egui_mev_commands::shortcut_rows(ui, &sections);
-    crate::plugins::shortcut_rows(ui);
+    super::plugins_ui::shortcut_rows(ui, plugins);
 }
 
 /// Draws the keyboard shortcut overlay. Returns `true` when it should close.
-pub fn help_ui(ctx: &Context) -> bool {
+pub fn help_ui(ctx: &Context, plugins: &[dirfleet_core::app::PluginShortcutView]) -> bool {
     let mut close = false;
     let modal = egui::Modal::new(egui::Id::unique("keyboard_shortcuts")).show(ctx, |ui| {
         ui.set_width((ctx.content_rect().width() - 64.0).clamp(300.0, 560.0));
         ui.heading("Keyboard shortcuts");
         egui::ScrollArea::vertical()
             .max_height(ctx.content_rect().height() - 160.0)
-            .show(ui, shortcut_rows);
+            .show(ui, |ui| shortcut_rows(ui, plugins));
         ui.separator();
         if ui.button("Close").clicked() {
             close = true;

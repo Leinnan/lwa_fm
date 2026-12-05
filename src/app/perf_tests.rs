@@ -10,9 +10,8 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use super::Search;
-use super::directory_view_settings::DirectoryViewSettings;
-use super::{DisplayType, Sort};
-use crate::app::dir_handling::{filter_visible, read_directory, sort_order};
+use super::Sort;
+use crate::app::dir_handling::read_directory;
 use crate::data::files::Listing;
 
 pub fn perf_count(default: usize) -> usize {
@@ -86,14 +85,6 @@ fn deep_fixture() -> PathBuf {
     dir
 }
 
-fn settings(sorting: Sort) -> DirectoryViewSettings {
-    DirectoryViewSettings {
-        sorting,
-        display_type: DisplayType::default(),
-        invert_sort: false,
-    }
-}
-
 #[test]
 #[ignore = "performance baseline; run explicitly"]
 fn perf_listing_pipeline() {
@@ -145,11 +136,17 @@ fn perf_listing_pipeline() {
         report(
             &format!("sort {sort:?}"),
             count,
-            median(9, || sort_order(&listing, &settings(sort))),
+            median(9, || {
+                dirfleet_effects::sort::sort_order(
+                    &listing,
+                    sort,
+                    false,
+                    &dirfleet_effects::sort::AccessTimes,
+                )
+            }),
         );
     }
 
-    let order = sort_order(&listing, &settings(Sort::Name));
     for (label, value) in [("filter ascii", "report"), ("filter unicode", "żółć")] {
         let search = Search {
             value: value.to_owned(),
@@ -158,7 +155,15 @@ fn perf_listing_pipeline() {
         report(
             label,
             count,
-            median(9, || filter_visible(&listing, &order, false, Some(&search))),
+            median(9, || {
+                let view = dirfleet_core::app::ListView {
+                    sort: Sort::Name,
+                    invert: false,
+                    show_hidden: false,
+                    filter: Some(std::sync::Arc::new(search.clone())),
+                };
+                dirfleet_effects::display_order(&listing, &view)
+            }),
         );
     }
 

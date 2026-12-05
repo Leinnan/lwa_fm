@@ -8,9 +8,9 @@ use super::{
     ConnectFields, ConnectOutput, Difference, DiskAccess, DisplayType, DriveList, DuplicatesUpdate,
     EjectDone, FileOpUpdate, FlatLayout, FolderView, GroupBy, HashUpdate, Keep, ListDirOutput,
     LoadedState, Materialized, MediaNotice, Ordered, PickFolderOutput, PluginNotice, PluginsFound,
-    Secret, Settings, SharedSearch, ShellOperation, Side, SidebarSection, Sort, SystemDone,
-    TabTarget, TagColor, Tagged, TaggedListing, ThumbnailChoices, ThumbnailOutcome, TrashDone,
-    VideoTiming, WalkUpdate, WatchEvent, WindowFrame,
+    Secret, Settings, ShellOperation, Side, SidebarSection, Sort, SystemDone, TabTarget, TagColor,
+    Tagged, TaggedListing, ThumbnailChoices, ThumbnailOutcome, TrashDone, VideoTiming, WalkUpdate,
+    WatchEvent, WindowFrame,
 };
 use facet::Facet;
 use serde::{Deserialize, Serialize};
@@ -1333,22 +1333,6 @@ pub enum Event {
         tab: u32,
         sources: BatchSources,
     },
-    /// The tab's whole search, as a Rust shell keeps it (the egui app), or
-    /// none: the tab is filtered, walked and searched by content as its
-    /// own search would be, and no step is recorded for Undo.
-    #[serde(skip)]
-    #[facet(skip)]
-    SetSearch {
-        tab: u32,
-        search: SharedSearch,
-    },
-    /// The app started, and the shell keeps its windows and plugins itself
-    /// (the egui app): load the saved state but open no window.
-    #[serde(skip)]
-    #[facet(skip)]
-    StartedWithShellWindows {
-        home: String,
-    },
     /// Show these folders in the tab instead of its own, read together and
     /// searched together, for a Rust shell that keeps its own favorites
     /// (the egui app); none shows the tab's folder again. Going anywhere
@@ -1374,6 +1358,87 @@ pub enum Event {
         edge: u32,
         animated: bool,
         attempt: u64,
+    },
+    /// What the egui app kept before the core kept it, read from its old
+    /// files; each part is taken once ([`super::LegacySection`]).
+    #[serde(skip)]
+    #[facet(skip)]
+    ImportLegacyState(Box<super::LegacyState>),
+    /// The egui app's side panels were shown, hidden or resized.
+    #[serde(skip)]
+    #[facet(skip)]
+    SetPanels(super::PanelLayout),
+    /// The sidebar's sections back in their first order, none collapsed.
+    #[serde(skip)]
+    #[facet(skip)]
+    ResetSidebarSections,
+    /// Start a plugin that failed again, as it is.
+    #[serde(skip)]
+    #[facet(skip)]
+    RetryPlugin {
+        id: String,
+    },
+    /// Forget a results dialog kept from an ended run.
+    #[serde(skip)]
+    #[facet(skip)]
+    DiscardPluginResults {
+        key: String,
+    },
+    /// Open the tab's search with the options its last one had (subfolders,
+    /// match case…), for a shell whose search bar opens before anything is
+    /// typed (the egui app).
+    #[serde(skip)]
+    #[facet(skip)]
+    OpenSearch {
+        tab: u32,
+    },
+    /// The search field's text and chips as a Rust shell's chip editor left
+    /// them. `record` makes it an Undo step now; otherwise new text is
+    /// recorded after a pause, as `SetSearchText`, and chips still being
+    /// edited are not recorded at all.
+    #[serde(skip)]
+    #[facet(skip)]
+    EditSearchQuery {
+        tab: u32,
+        text: String,
+        chips: super::SharedChips,
+        record: bool,
+    },
+    /// The egui saved-search editor's result: replaces the saved search with
+    /// its id, or adds it. Then runs it in `run`, or marks `attach`'s search
+    /// as coming from it.
+    #[serde(skip)]
+    #[facet(skip)]
+    PutSavedSearch {
+        saved: super::SharedSavedSearch,
+        attach: Option<u32>,
+        run: Option<u32>,
+    },
+    /// Copy (or move, when `copy` is false) `paths` into `folder`, asking
+    /// first when names clash, as a paste does: a Rust shell's drops and
+    /// pastes of files it read itself.
+    #[serde(skip)]
+    #[facet(skip)]
+    TransferItems {
+        tab: u32,
+        paths: Vec<std::path::PathBuf>,
+        folder: std::path::PathBuf,
+        copy: bool,
+    },
+    /// Open a terminal in the folder `path` (a sidebar row, a crumb).
+    /// Rust shells only: the others open one in a tab's folder.
+    #[serde(skip)]
+    #[facet(skip)]
+    OpenTerminalAt {
+        path: String,
+    },
+    /// Say `text`, as one of the core's own toasts: what a Rust shell
+    /// found out itself (nothing on the clipboard, a refused drop).
+    #[serde(skip)]
+    #[facet(skip)]
+    ShowToast {
+        kind: super::ToastKind,
+        text: String,
     },
 }
 
@@ -1410,7 +1475,6 @@ impl Event {
         matches!(
             self,
             Self::SetSearchText { .. }
-                | Self::SetSearch { .. }
                 | Self::SetScope { .. }
                 | Self::CommitSearchText { .. }
                 | Self::ToggleSearchFilter { .. }
@@ -1424,6 +1488,8 @@ impl Event {
                 | Self::StopSearch { .. }
                 | Self::SetSearchFavorites { .. }
                 | Self::SearchPaused { .. }
+                | Self::OpenSearch { .. }
+                | Self::EditSearchQuery { .. }
                 | Self::Walked { .. }
         )
     }
@@ -1433,6 +1499,7 @@ impl Event {
         matches!(
             self,
             Self::DismissToast { .. }
+                | Self::ShowToast { .. }
                 | Self::SetPaletteText { .. }
                 | Self::ClosePalette
                 | Self::RunCommand { .. }
@@ -1490,6 +1557,8 @@ impl Event {
                 | Self::OpenPluginResultsRow { .. }
                 | Self::RefreshPluginResultsRow { .. }
                 | Self::PluginResultsRowAction { .. }
+                | Self::RetryPlugin { .. }
+                | Self::DiscardPluginResults { .. }
                 | Self::PluginsLoaded { .. }
                 | Self::PluginNoticed { .. }
                 | Self::PluginsActivated { .. }
@@ -1522,6 +1591,7 @@ impl Event {
         matches!(
             self,
             Self::SaveSearch { .. }
+                | Self::PutSavedSearch { .. }
                 | Self::UpdateSavedSearch { .. }
                 | Self::RevertSearch { .. }
                 | Self::RunSavedSearch { .. }
@@ -1694,6 +1764,7 @@ impl Event {
                 | Self::DropOnTrash { .. }
                 | Self::FileOpUpdated { .. }
                 | Self::RunOperation { .. }
+                | Self::TransferItems { .. }
                 | Self::ConflictsFound { .. }
                 | Self::ClipboardDone { .. }
                 | Self::ClipboardCounted { .. }
@@ -1714,6 +1785,7 @@ impl Event {
                 | Self::ShowPackageContents { .. }
                 | Self::RevealPath { .. }
                 | Self::OpenInFileManager { .. }
+                | Self::OpenTerminalAt { .. }
                 | Self::CopyPath { .. }
                 | Self::OpenPrivacySettings
                 | Self::ForgetOpened { .. }
@@ -1733,6 +1805,7 @@ impl Event {
                 | Self::MoveFavorite { .. }
                 | Self::SetSectionCollapsed { .. }
                 | Self::MoveSidebarSection { .. }
+                | Self::ResetSidebarSections
                 | Self::EjectDrive { .. }
                 | Self::ConfirmEject
                 | Self::CancelEject

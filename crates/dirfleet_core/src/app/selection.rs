@@ -119,6 +119,7 @@ impl Tab {
         if let Some(row) = found {
             self.selection.select_only(row);
             self.scroll_to = Some(u32::try_from(row).unwrap_or(0));
+            self.scroll_top = false;
             self.scroll_count = self.scroll_count.wrapping_add(1);
         }
     }

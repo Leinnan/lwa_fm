@@ -2,7 +2,7 @@
 //! Arrow keys move to the next item; Space or Esc close it.
 
 use super::{MyTabViewer, TabData};
-use crate::app::assets::{Preview, PreviewIntent};
+use crate::app::assets::Preview;
 use crate::app::ui::{self, Palette};
 use egui::{Context, Vec2};
 
@@ -25,9 +25,7 @@ impl MyTabViewer<'_> {
         };
         let screen = ctx.content_rect();
         let target = Vec2::new(screen.width() * 0.6, screen.height() * 0.6);
-        let preview =
-            self.assets
-                .request_preview_at_size(ctx, &entry, PreviewIntent::Focused, target);
+        let preview = self.assets.request_preview_at_size(ctx, &entry, target);
         let name = entry.file_name.to_owned();
         let path = entry.full_path_string();
         let mut close = false;
@@ -76,8 +74,6 @@ impl MyTabViewer<'_> {
                                 ui.label("No preview for this item.");
                                 ui.weak(reason);
                             }
-                            // Behind a dialog, which will be closed to see this.
-                            Preview::Paused => {}
                             Preview::Fallback => {
                                 ui.label(if entry_is_dir(tab, row) {
                                     "This is a folder. Press Enter to open it."

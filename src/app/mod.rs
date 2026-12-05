@@ -1,32 +1,24 @@
 use crate::app::assets::AssetManager;
-use crate::app::commands::{COMMANDS_QUEUE, TabAction, TabTarget};
+use crate::app::commands::{TabAction, TabTarget};
 use crate::app::directory_path_info::DirectoryPathInfo;
-use crate::app::directory_view_settings::{DirectoryShowHidden, DirectoryViewSettings};
 use crate::app::dock::{CurrentPath, WindowId};
-use crate::helper::DataHolder;
+use crate::app::settings::ApplicationSettings;
 use crate::locations::Locations;
-use crate::watcher::DirectoryWatchers;
-use crate::{app::settings::ApplicationSettings, locations::Location};
 use command_palette::CommandPalette;
 use commands::{ActionToPerform, ModalWindow};
-use egui::TextBuffer;
-use egui_mev_widgets::{ToastKind, Toasts};
-use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
-use std::str::FromStr;
-use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use egui_mev_widgets::Toasts;
 
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::Duration;
+
+mod archives_ui;
 pub mod assets;
 mod breadcrumbs;
 mod central_panel;
 pub mod command_palette;
 pub mod commands;
 mod core_link;
-pub use core_link::{core_state_file, use_core_state_file};
-mod archives_ui;
 pub mod database;
 pub mod dir_handling;
 pub mod directory_path_info;
@@ -36,20 +28,19 @@ mod disk_access;
 pub mod dock;
 mod drives_ui;
 pub mod file_ops;
-mod keyboard_ui;
-mod remote_ui;
-mod tags_ui;
-mod two_pane;
-pub use dirfleet_core::history;
 mod inspector;
+mod keyboard_ui;
 pub mod keymap;
 #[cfg(test)]
 mod legacy_persistence_tests;
+mod remote_ui;
 pub mod saved_searches;
 pub mod search;
-pub mod search_state;
-pub mod undo;
-pub use search::{MatchMode, SavedSearch, SavedSearches, Search, SearchTermType};
+mod tags_ui;
+mod two_pane;
+pub use search::{MatchMode, SavedSearches, Search, SearchTermType};
+#[cfg(test)]
+mod core_reads_tests;
 pub mod menus;
 pub mod open_history;
 mod path_editor;
@@ -62,159 +53,70 @@ mod side_panel;
 mod system_menu;
 pub mod thumbnail_choice;
 mod thumbnail_picker;
-use dirfleet_core::thumbnail_timeline;
-#[cfg(test)]
-mod core_reads_tests;
 mod top_bottom;
 mod trash_view;
 pub mod ui;
 #[cfg(test)]
 mod ui_tests;
 
-/// Toasts waiting for the next frame. `toast!` runs on threads without a `Context` too.
-static PENDING_TOASTS: std::sync::Mutex<Vec<(ToastKind, String)>> =
-    std::sync::Mutex::new(Vec::new());
-
-pub fn queue_toast(kind: ToastKind, text: String) {
-    PENDING_TOASTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push((kind, text));
-    crate::watcher::request_repaint();
-}
-
+/// Draws the toasts the core says.
 fn show_toasts(ctx: &egui::Context) {
-    let pending = std::mem::take(
-        &mut *PENDING_TOASTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
-    for (kind, text) in pending {
-        Toasts::push(ctx, text, kind);
-    }
     Toasts::show(ctx);
 }
 
-#[macro_export]
-macro_rules! toast{
-        (Basic, $($format:expr),+) => {
-            $crate::app::queue_toast(egui_mev_widgets::ToastKind::Info, format!($($format),+));
-        };
-        (Info, $($format:expr),+) => {
-            $crate::app::queue_toast(egui_mev_widgets::ToastKind::Info, format!($($format),+));
-        };
-        (Warning, $($format:expr),+) => {
-            $crate::app::queue_toast(egui_mev_widgets::ToastKind::Warn, format!($($format),+));
-        };
-        (Error, $($format:expr),+) => {
-            $crate::app::queue_toast(egui_mev_widgets::ToastKind::Error, format!($($format),+));
-        };
-        (Success, $($format:expr),+) => {
-            $crate::app::queue_toast(egui_mev_widgets::ToastKind::Ok, format!($($format),+));
-        };
-    }
-
-#[derive(Deserialize, Serialize)]
-#[serde(default)] // if we add new fields, give them default values when deserializing old state
 pub struct App {
     #[cfg(windows)]
-    #[serde(skip)]
     chrome: egui_mev_app::NativeChrome,
     user_locations: Locations,
-    /// Mounted drives, kept current by a background monitor.
-    #[serde(skip)]
-    drives: drives_ui::DrivesState,
-    /// The Full Disk Access banner's state.
-    #[cfg(target_os = "macos")]
-    #[serde(skip)]
-    disk_access: disk_access::DiskAccessPrompt,
-    #[serde(skip)]
     tabs: crate::app::dock::Workspace,
-    /// Folders of the open tabs, saved so they come back after a restart.
-    #[serde(default)]
-    open_tabs: Vec<PathBuf>,
-    /// Every window's panes and tab folders, saved so they come back after
-    /// a restart. Newer than `open_tabs`, which only older builds read.
-    #[serde(default)]
-    windows: Vec<crate::app::dock::SavedWindow>,
-    /// Recently opened folders, newest first.
-    #[serde(default)]
-    recent_folders: Vec<PathBuf>,
     /// [`open_history::generation`] the views were last sorted for.
     open_history_generation: u64,
     /// Whether the window had focus last frame.
     window_focused: bool,
     pub settings: ApplicationSettings,
-    #[serde(skip)]
+    /// What the core kept of the settings when egui last looked, to tell
+    /// which side changed them; at first the defaults, which egui starts
+    /// with.
+    core_settings_seen: settings::KeptSettings,
     display_modal: Option<ModalWindow>,
     /// The id of the latest of the core's toasts looked at.
-    #[serde(skip)]
     core_toasts_seen: u64,
     /// The window showing the open dialog; the others wait behind it.
-    #[serde(skip)]
     modal_window: Option<WindowId>,
     /// The window that last had keyboard focus. Toasts show there, and
     /// background work that names no window acts on it.
-    #[serde(skip, default = "main_window")]
     focused_window: WindowId,
-    #[serde(skip)]
     command_palette: CommandPalette,
-    #[serde(skip, default)]
-    pub watchers: DirectoryWatchers,
-    #[serde(skip, default)]
     assets: AssetManager,
-    /// Structural (folder-level) changes awaiting a debounced refresh, mapped to
-    /// the instant they were first seen. Coalesces bursts into one refresh.
-    #[serde(skip, default)]
-    pending_structural_dirs: BTreeMap<PathBuf, Instant>,
     #[cfg(windows)]
-    #[serde(skip)]
     pending_system_menu: Option<system_menu::PendingSystemMenu>,
-    #[serde(skip)]
     file_ops: file_ops::FileOps,
-    #[serde(skip)]
     rename: Option<file_ops::RenameState>,
-    #[serde(skip)]
     pending_delete: file_ops::PendingDelete,
-    #[serde(skip)]
     pending_drop: Option<file_ops::PendingDrop>,
-    #[serde(skip)]
-    pending_transfer: Option<file_ops::PendingTransfer>,
-    #[serde(skip)]
     choose_folder: Option<file_ops::ChooseFolder>,
-    #[serde(skip)]
     saved_editor: Option<saved_searches::SavedSearchEditor>,
-    #[serde(skip)]
     batch_rename: Option<file_ops::BatchRename>,
-    #[serde(skip)]
     thumbnail_picker: Option<thumbnail_picker::ThumbnailPicker>,
-    /// Lua plugins: their workers, jobs, form and bar contents.
-    #[serde(skip)]
-    plugins: crate::plugins::PluginHost,
+    /// A plugin action waiting for "Continue"; the core runs plugins.
+    plugin_confirm: Option<plugins_ui::PendingConfirm>,
     /// Clipboard sequence number when items were cut, to notice replacement.
-    #[serde(skip)]
     cut_sequence: u64,
     /// The clipboard's sequence number when items on a server were copied
     /// or cut, which the core keeps (the system's clipboard can't), until
     /// the clipboard takes something newer.
-    #[serde(skip)]
     core_clip: Option<u64>,
     #[cfg(feature = "profiling")]
-    #[serde(skip)]
     profiler_visible: bool,
     #[cfg(feature = "profiling")]
-    #[serde(skip)]
     frame_tracker: crate::profiler::FrameTracker,
 }
 
 impl App {
     fn render_modal(&mut self, ctx: &egui::Context) {
-        // Another dialog replaced the thumbnail picker: free its frames.
-        if self.thumbnail_picker.is_some()
-            && self.display_modal != Some(ModalWindow::SelectThumbnail)
-        {
-            self.thumbnail_picker = None;
-            self.assets.picker_close();
+        // Another dialog replaced the thumbnail picker.
+        if self.display_modal != Some(ModalWindow::SelectThumbnail) {
+            self.drop_thumbnail_picker();
         }
         if let Some(modal) = &self.display_modal {
             match modal {
@@ -223,15 +125,18 @@ impl App {
                     self.settings.keyboard = keyboard_ui::KeyboardCore {
                         commands: view.commands.clone(),
                         keymap: view.keymap.clone(),
+                        plugin_shortcuts: view.plugin_shortcuts.clone(),
                     };
-                    self.settings.display(ctx, &mut self.plugins);
+                    self.settings.folder_defaults = view.folder_defaults;
+                    let plugins = view.plugins.clone();
+                    for event in self.settings.display(ctx, &plugins) {
+                        self.tabs.send_to_core(event);
+                    }
                 }
-                ModalWindow::Commands => {
-                    self.command_palette.ui(ctx);
-                }
+                ModalWindow::Commands => self.palette_ui(ctx),
                 ModalWindow::Shortcuts => {
-                    if keymap::help_ui(ctx) {
-                        ActionToPerform::CloseActiveModalWindow.schedule();
+                    if keymap::help_ui(ctx, &self.tabs.core_view().plugin_shortcuts) {
+                        ActionToPerform::CloseActiveModalWindow.schedule(ctx);
                     }
                 }
                 ModalWindow::Rename => self.rename_ui(ctx),
@@ -248,243 +153,29 @@ impl App {
                 ModalWindow::HostKey => self.host_key_ui(ctx),
                 ModalWindow::TagEditor => self.tag_editor_ui(ctx),
                 ModalWindow::ConfirmEject => self.confirm_eject_ui(ctx),
-                ModalWindow::PluginForm => {
-                    if self.plugins.form_ui(ctx) {
-                        // A form opened from a results dialog goes back to it.
-                        if self.plugins.take_form_return().is_some() {
-                            ActionToPerform::ToggleModalWindow(ModalWindow::PluginResults)
-                                .schedule();
-                        } else {
-                            ActionToPerform::CloseActiveModalWindow.schedule();
-                        }
-                    }
-                }
-                ModalWindow::PluginResults => match self.plugins.panel_ui(ctx) {
-                    crate::plugins::panel::PanelOutcome::Open => {}
-                    crate::plugins::panel::PanelOutcome::Hide => {
-                        ActionToPerform::CloseActiveModalWindow.schedule();
-                    }
-                    crate::plugins::panel::PanelOutcome::OpenRow(path) => {
-                        ActionToPerform::CloseActiveModalWindow.schedule();
-                        ActionToPerform::NewTab(path).schedule();
-                    }
-                    crate::plugins::panel::PanelOutcome::RowAction { action, path } => {
-                        self.run_plugin_action(
-                            &action,
-                            crate::plugins::CallContext {
-                                dir: Some(path),
-                                ..Default::default()
-                            },
-                        );
-                    }
-                },
+                ModalWindow::PluginForm => self.plugin_form_ui(ctx),
+                ModalWindow::PluginResults => self.plugin_results_ui(ctx),
                 ModalWindow::SelectThumbnail => self.select_thumbnail_ui(ctx),
             }
         }
-    }
-
-    fn reconcile_tab_watchers(&mut self, tab_id: crate::app::dock::TabId) {
-        let (old_watcher_specs, new_watcher_specs) = {
-            let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
-                return;
-            };
-            let old_watcher_specs = tab.active_watch_specs.clone();
-            let new_watcher_specs = tab.watcher_specs();
-            tab.active_watch_specs.clone_from(&new_watcher_specs);
-            (old_watcher_specs, new_watcher_specs)
-        };
-
-        let old_specs_by_path = old_watcher_specs
-            .iter()
-            .cloned()
-            .collect::<std::collections::BTreeMap<_, _>>();
-        let new_specs_by_path = new_watcher_specs
-            .iter()
-            .cloned()
-            .collect::<std::collections::BTreeMap<_, _>>();
-
-        let removed_watchers = old_specs_by_path
-            .keys()
-            .filter(|path| !new_specs_by_path.contains_key(*path))
-            .cloned()
-            .collect::<Vec<_>>();
-        let added_watchers = new_specs_by_path
-            .iter()
-            .filter(|(path, _)| !old_specs_by_path.contains_key(*path))
-            .map(|(path, mode)| (path.clone(), *mode))
-            .collect::<Vec<_>>();
-        let restarted_watchers = new_specs_by_path
-            .iter()
-            .filter_map(|(path, new_mode)| {
-                old_specs_by_path.get(path).and_then(|old_mode| {
-                    if old_mode == new_mode {
-                        None
-                    } else {
-                        Some((path.clone(), *new_mode))
-                    }
-                })
-            })
-            .collect::<Vec<_>>();
-
-        self.watchers.stop_many(removed_watchers);
-        self.watchers
-            .stop_many(restarted_watchers.iter().map(|(path, _)| path.clone()));
-        self.watchers.start_many(added_watchers);
-        self.watchers.start_many(restarted_watchers);
-    }
-
-    fn process_file_system_changes(&mut self, ctx: &egui::Context) {
-        const STRUCTURAL_COALESCE: Duration = Duration::from_millis(150);
-        self.watchers.check_for_new_watchers();
-
-        let changes = self.watchers.check_for_file_system_events();
-        if self.watchers.overflowed() {
-            // Any file below the roots may have changed unreported: nothing
-            // kept for them in memory can be trusted.
-            self.assets
-                .invalidate_directories(changes.structural_dirs.iter().cloned());
-        }
-        let now = Instant::now();
-        let mut degraded_structural: BTreeSet<PathBuf> = BTreeSet::new();
-        self.route_file_changes(changes.changes, ctx, &mut degraded_structural);
-
-        // Debounce structural changes (watcher-reported + surgical fallbacks)
-        // so a burst (git checkout, npm install) collapses into one refresh per
-        // tab instead of one per frame. Modified-file changes above are handled
-        // independently and stay near-instant.
-        for dir in changes
-            .structural_dirs
-            .iter()
-            .chain(degraded_structural.iter())
-        {
-            self.pending_structural_dirs
-                .entry(dir.clone())
-                .or_insert(now);
-        }
-        let ready_structural: BTreeSet<PathBuf> = self
-            .pending_structural_dirs
-            .iter()
-            .filter(|&(_dir, first_seen)| now.duration_since(*first_seen) >= STRUCTURAL_COALESCE)
-            .map(|(dir, _first_seen)| dir.clone())
-            .collect();
-        for dir in &ready_structural {
-            self.pending_structural_dirs.remove(dir);
-        }
-        if !self.pending_structural_dirs.is_empty() {
-            ctx.request_repaint_after(STRUCTURAL_COALESCE);
-        }
-
-        if ready_structural.is_empty() {
-            return;
-        }
-
-        // Thumbnails stay: they are keyed by each file's version, so the
-        // folder read again asks for what changed, and the rest is kept
-        // instead of dropping back to icons and being decoded again on
-        // every tick of a copy into the folder.
-        let refreshed: Vec<PathBuf> = ready_structural.iter().cloned().collect();
-        self.plugins.folders_changed(&refreshed);
-        if self.plugins.wants("fs_changed") {
-            let dirs: Vec<String> = refreshed
-                .iter()
-                .map(|dir| dir.to_string_lossy().into_owned())
-                .collect();
-            self.plugins.emit(
-                "fs_changed",
-                &crate::plugins::CallContext::default(),
-                &serde_json::json!({ "dirs": dirs }),
-            );
-        }
-
-        let tab_ids = self.tabs.get_tab_ids();
-        let affected_tabs = tab_ids
-            .iter()
-            .copied()
-            .filter(|tab_id| {
-                self.tabs
-                    .get_tab_by_id(*tab_id)
-                    .is_some_and(|tab| tab.should_refresh_for_directories(&ready_structural))
-            })
-            .collect::<Vec<_>>();
-
-        for tab_id in affected_tabs {
-            self.handle_action(
-                ctx,
-                ActionToPerform::TabAction(
-                    TabTarget::TabWithId(tab_id),
-                    TabAction::RequestFilesRefresh,
-                ),
-            );
-        }
-    }
-
-    /// Route a watcher batch grouped by parent. Each tab and the persistent
-    /// directory cache see one mutation per parent, followed by one sort/filter
-    /// and one asynchronous cache write.
-    fn route_file_changes(
-        &mut self,
-        file_changes: Vec<crate::watcher::ResolvedChange>,
-        ctx: &egui::Context,
-        degraded_structural: &mut BTreeSet<PathBuf>,
-    ) {
-        let mut by_parent = BTreeMap::<PathBuf, Vec<crate::watcher::ResolvedChange>>::new();
-        for change in file_changes {
-            let Some(parent) = change.path.parent().map(crate::helper::canonical_form) else {
-                continue;
-            };
-            by_parent.entry(parent).or_default().push(change);
-        }
-
-        for (parent, changes) in by_parent {
-            self.assets
-                .invalidate_files(changes.iter().map(|change| change.path.clone()));
-            self.plugins.folders_changed(std::slice::from_ref(&parent));
-            self.apply_file_changes_to_tabs(&parent, &changes, ctx, degraded_structural);
-        }
-    }
-
-    fn apply_file_changes_to_tabs(
-        &mut self,
-        parent: &Path,
-        changes: &[crate::watcher::ResolvedChange],
-        ctx: &egui::Context,
-        degraded: &mut BTreeSet<PathBuf>,
-    ) {
-        let tab_ids = self.tabs.get_tab_ids();
-        let affected_parent = BTreeSet::from([parent.to_path_buf()]);
-        for tab_id in tab_ids {
-            let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
-                continue;
-            };
-            if !tab.should_refresh_for_directories(&affected_parent) {
-                continue;
-            }
-            let settings =
-                ctx.data_get_path_or_persisted::<DirectoryViewSettings>(&tab.current_path);
-            if !tab.apply_file_changes(changes, &settings.data) {
-                degraded.insert(parent.to_path_buf());
-            }
-        }
+        self.plugin_confirm_ui(ctx);
     }
 
     /// Re-sorts views ordered by opening when the open history changes, and
     /// re-reads their folders when the window regains focus, as files may
     /// have been opened in other apps meanwhile.
     fn sync_open_history(&mut self, ctx: &egui::Context) {
-        open_history::set_tracking(self.settings.track_open_history);
         let by_opening = |sorting: Sort| matches!(sorting, Sort::Accessed | Sort::MostOpened);
-        let generation = open_history::generation();
+        let generation = open_history::generation(ctx);
         if generation != self.open_history_generation {
             self.open_history_generation = generation;
             for tab_id in self.tabs.get_tab_ids() {
                 let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
                     continue;
                 };
-                let settings =
-                    ctx.data_get_path_or_persisted::<DirectoryViewSettings>(&tab.current_path);
-                if by_opening(settings.data.sorting) || tab.filters_by_opening() {
-                    tab.sort_entries(&settings.data);
-                    tab.update_visible_entries();
+                // The core orders them again as it reads them.
+                if by_opening(tab.folder_view.sort) || tab.filters_by_opening() {
+                    TabAction::RequestFilesRefresh.schedule_tab(ctx, tab_id);
                 }
             }
             ctx.request_repaint();
@@ -492,10 +183,8 @@ impl App {
         let focused = ctx.input(|input| input.viewport().focused.unwrap_or(true));
         if focused && !self.window_focused {
             for tab in self.tabs.tabs() {
-                let settings =
-                    ctx.data_get_path_or_persisted::<DirectoryViewSettings>(&tab.current_path);
-                if settings.data.sorting == Sort::Accessed || tab.filters_by_opening() {
-                    TabAction::ForceRefresh.schedule_tab(tab.id);
+                if tab.folder_view.sort == Sort::Accessed || tab.filters_by_opening() {
+                    TabAction::ForceRefresh.schedule_tab(ctx, tab.id);
                 }
             }
         }
@@ -507,34 +196,39 @@ impl App {
         // What the core's handlers did since the last frame comes first.
         self.tabs.begin_frame(ctx);
         self.follow_core(ctx);
-        self.tabs.sync_selections();
-        self.follow_file_ops();
-        self.follow_core_toasts();
+        self.tabs.follow_core_selections();
+        self.follow_file_ops(ctx);
+        self.follow_core_toasts(ctx);
+        self.follow_plugin_dialogs();
+        self.follow_eject_confirm();
+        self.sync_drive_targets();
         self.follow_core_dialogs();
         // The system's folder panel, on this (the UI) thread as macOS wants.
         #[cfg(not(test))]
         self.tabs
             .answer_folder_picks(|title| rfd::FileDialog::new().set_title(title).pick_folder());
-        keymap::follow_core(&self.tabs.core_view().commands);
-        let columns: crate::app::dock::ListColumns = ctx.data_get_persisted().unwrap_or_default();
-        self.tabs
-            .sync_core_rows(&columns, self.settings.folder_sizes);
-        let inspector = self.settings.inspector_visible || self.tabs.window().inspector_overlay;
-        if self.tabs.core_view().inspector_shown != inspector {
-            self.tabs
-                .send_to_core(dirfleet_core::app::Event::SetInspector { shown: inspector });
+        // The core restarts the app (for Full Disk Access) by quitting it.
+        if self.tabs.take_quit() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        let settings = self.settings.for_core(&self.tabs.core_view().settings);
-        if settings != self.tabs.core_view().settings {
-            self.tabs
-                .send_to_core(dirfleet_core::app::Event::ChangeSettings { settings });
-        }
+        keymap::follow_core(ctx, &self.tabs.core_view().commands);
+        crate::locations::Locations::mirror(ctx, &self.tabs.core_view().favorites);
+        self.tabs.sync_core_rows();
+        self.follow_core_settings();
         let current = self.tabs.current_window();
-        while let Some(queued) = COMMANDS_QUEUE.pop_queued() {
+        // Tests' tabs go to their folders as the app's first actions.
+        #[cfg(test)]
+        for (id, path) in self.tabs.take_test_opens() {
+            self.handle_action(
+                ctx,
+                ActionToPerform::TabAction(TabTarget::TabWithId(id), TabAction::ChangePaths(path)),
+            );
+        }
+        while let Some(queued) = commands::pop_queued(ctx) {
             self.tabs
                 .set_current_window(queued.window.unwrap_or(self.focused_window));
             let window = self.tabs.current_window();
-            commands::in_window(window, || self.handle_action(ctx, queued.action));
+            commands::in_window(ctx, window, || self.handle_action(ctx, queued.action));
             self.claim_modal();
         }
         self.tabs.set_current_window(current);
@@ -559,50 +253,46 @@ impl App {
     }
 }
 
-pub use dirfleet_core::{Data, DataSource, DisplayType, Sort};
+pub use dirfleet_core::{DataSource, DisplayType, Sort};
 
 impl Default for App {
     fn default() -> Self {
-        // Before the workspace, whose core sets the media service up for
-        // apps that keep nothing of their own.
-        assets::connect_media_service();
+        Self::with_workspace(crate::app::dock::Workspace::new(&get_starting_path()))
+    }
+}
+
+impl App {
+    /// The app showing `tabs`, with nothing else kept yet.
+    fn with_workspace(tabs: crate::app::dock::Workspace) -> Self {
         let command_palette = CommandPalette::default();
         Self {
-            drives: drives_ui::DrivesState::default(),
-            #[cfg(target_os = "macos")]
-            disk_access: disk_access::DiskAccessPrompt::default(),
             #[cfg(windows)]
             chrome: egui_mev_app::NativeChrome::new(egui_mev_theme::AccentShades::system()),
             user_locations: Locations::get_user_dirs(),
-            tabs: crate::app::dock::Workspace::new(&get_starting_path()),
-            open_tabs: Vec::new(),
-            windows: Vec::new(),
-            recent_folders: Vec::new(),
-            open_history_generation: open_history::generation(),
+            tabs,
+            open_history_generation: 0,
             window_focused: true,
             settings: ApplicationSettings::default(),
+            core_settings_seen: settings::KeptSettings::default(),
             display_modal: None,
             core_toasts_seen: 0,
             modal_window: None,
             focused_window: WindowId::MAIN,
             command_palette,
-            watchers: DirectoryWatchers::default(),
             assets: AssetManager::default(),
-            pending_structural_dirs: BTreeMap::new(),
             #[cfg(windows)]
             pending_system_menu: None,
             file_ops: file_ops::FileOps::default(),
             rename: None,
             pending_delete: file_ops::PendingDelete::default(),
             pending_drop: None,
-            pending_transfer: None,
             cut_sequence: 0,
             core_clip: None,
             choose_folder: None,
             saved_editor: None,
             batch_rename: None,
             thumbnail_picker: None,
-            plugins: crate::plugins::PluginHost::default(),
+            plugin_confirm: None,
             #[cfg(feature = "profiling")]
             profiler_visible: true,
             #[cfg(feature = "profiling")]
@@ -612,54 +302,86 @@ impl Default for App {
 }
 
 impl App {
-    fn load_locations(&mut self, ctx: &egui::Context) {
-        self.drives = drives_ui::DrivesState::start(ctx);
-        self.sync_drive_targets();
+    fn load_locations(&mut self) {
         self.user_locations = Locations::get_user_dirs();
     }
     /// Called once before the first frame.
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    /// The app, its core keeping its state in `state_file` (its keymap,
+    /// tags, folder views, windows and the rest of `PersistedState`, with
+    /// the effects' files beside it); nothing is kept without one.
+    pub fn new(cc: &eframe::CreationContext<'_>, state_file: Option<PathBuf>) -> Self {
         ui::install_theme(&cc.egui_ctx);
-        crate::watcher::set_repaint_context(&cc.egui_ctx);
 
         #[cfg(debug_assertions)]
         cc.egui_ctx.global_style_mut(|style| {
             style.debug.show_unaligned = false;
         });
 
-        // Load previous app state (if any).
-        // Note that you must enable the `persistence` feature for this to work.
-        if let Some(storage) = cc.storage {
+        // What earlier builds kept goes to the core once.
+        let storage = cc.storage;
+        if let Some(storage) = storage {
             crate::legacy_import::remember(storage.get_string("egui").as_deref());
-            crate::legacy_import::import_globals(&cc.egui_ctx);
-            let mut value: Self = eframe::get_value(storage, eframe::APP_KEY).unwrap_or_default();
-
-            value.load_locations(&cc.egui_ctx);
-            value.tabs = restore_tabs(std::mem::take(&mut value.windows), &value.open_tabs);
-            value.sync_drive_targets();
-            value.assets = AssetManager::default();
-            value.assets.set_icon_size(value.settings.icon_size);
-            value.plugins = crate::plugins::PluginHost::start();
-            #[cfg(target_os = "macos")]
-            {
-                value.disk_access =
-                    disk_access::DiskAccessPrompt::at_launch(value.settings.ask_full_disk_access);
-            }
-            #[cfg(feature = "profiling")]
-            {
-                value.profiler_visible = true;
-            }
-            return value;
         }
-
-        let mut app = Self::default();
-        app.load_locations(&cc.egui_ctx);
-        app.plugins = crate::plugins::PluginHost::start();
-        #[cfg(target_os = "macos")]
+        // The one core of the app: it opens the windows it kept, or one at
+        // the folder the app was started with.
+        let core = core_link::CoreLink::starting(
+            state_file,
+            storage.map(crate::legacy_import::read),
+            opened_folder(),
+        );
+        let mut app = Self::with_workspace(crate::app::dock::Workspace::started(
+            core,
+            &get_starting_path(),
+        ));
+        app.load_locations();
+        #[cfg(feature = "profiling")]
         {
-            app.disk_access = disk_access::DiskAccessPrompt::at_launch(true);
+            app.profiler_visible = true;
         }
         app
+    }
+
+    /// Sends the core what the settings dialog, the panels' edges and the
+    /// toggles changed, and takes what the core changed (its saved state
+    /// loading, an import, a restore). When both changed, egui's wins.
+    fn follow_core_settings(&mut self) {
+        let view = self.tabs.core_view();
+        let core = (view.settings.clone(), view.panels, view.inspector_shown);
+        let mut mine = self.settings.kept();
+        // An inspector shown over a narrow window shows as the inspector does.
+        mine.2 |= self.tabs.window().inspector_overlay;
+        let seen = &self.core_settings_seen;
+        if *seen != mine && mine != core {
+            let (settings, panels, shown) = mine;
+            if settings != core.0 {
+                self.tabs
+                    .send_to_core(dirfleet_core::app::Event::ChangeSettings { settings });
+            }
+            if panels != core.1 {
+                self.tabs
+                    .send_to_core(dirfleet_core::app::Event::SetPanels(panels));
+            }
+            if shown != core.2 {
+                self.tabs
+                    .send_to_core(dirfleet_core::app::Event::SetInspector { shown });
+            }
+        } else if *seen != core {
+            let (icon_size, inspector) = (
+                self.settings.core.icon_size,
+                self.settings.inspector_visible,
+            );
+            self.settings.take_kept(core);
+            // While the overlay shows, the core's says nothing of the setting.
+            if self.tabs.window().inspector_overlay {
+                self.settings.inspector_visible = inspector;
+            }
+            if self.settings.core.icon_size != icon_size {
+                self.assets.set_icon_size(self.settings.core.icon_size);
+            }
+        }
+        let mut seen = self.settings.kept();
+        seen.2 |= self.tabs.window().inspector_overlay;
+        self.core_settings_seen = seen;
     }
 
     #[allow(clippy::too_many_lines)]
@@ -673,7 +395,7 @@ impl App {
                     let window = self.tabs.window_mut();
                     window.sidebar_overlay = !window.sidebar_overlay;
                 } else {
-                    self.settings.sidebar_visible = !self.settings.sidebar_visible;
+                    self.settings.panels.sidebar_shown = !self.settings.panels.sidebar_shown;
                 }
             }
             ActionToPerform::ToggleInspector => {
@@ -689,7 +411,7 @@ impl App {
                     let tabs_ids = self.tabs.get_tab_ids();
                     for id in tabs_ids {
                         ActionToPerform::TabAction(TabTarget::TabWithId(id), action.clone())
-                            .schedule();
+                            .schedule(ctx);
                     }
                     return;
                 }
@@ -708,34 +430,11 @@ impl App {
                             "lwa_fm::handle_action::ChangePaths: {}",
                             path.get_name_from_path()
                         );
-                        if let CurrentPath::One(folder) = &path
-                            && self.plugins.wants("folder_opened")
-                        {
-                            self.plugins.emit(
-                                "folder_opened",
-                                &crate::plugins::CallContext {
-                                    dir: Some(folder.clone()),
-                                    tab: Some(tab_id.number()),
-                                    ..Default::default()
-                                },
-                                &serde_json::Value::Null,
-                            );
-                        }
                         let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
                             return;
                         };
-                        if let CurrentPath::One(folder) = &path {
-                            self.recent_folders.retain(|recent| recent != folder);
-                            self.recent_folders.insert(0, folder.clone());
-                            self.recent_folders.truncate(12);
-                        }
-                        // Opening a folder ends the search (the history keeps
-                        // it), unless a history entry is being restored.
-                        if std::mem::take(&mut tab.keep_search_once) {
-                        } else if matches!(path, CurrentPath::One(_)) && tab.search.is_some() {
-                            tab.end_search();
-                            tab.search_committed = None;
-                        }
+                        // The core ends the search when the tab opens a
+                        // folder, and keeps it in the history.
                         tab.set_path(path);
                         let shown = tab.current_path.clone();
                         self.tabs.navigated(tab_id, &shown);
@@ -759,49 +458,6 @@ impl App {
                             ),
                         );
                     }
-                    commands::TabAction::Restore(entry) => {
-                        let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
-                            return;
-                        };
-                        tab.search_dirty_since = None;
-                        tab.search.clone_from(&entry.search);
-                        tab.search_committed = entry.search;
-                        if tab.current_path == entry.path {
-                            tab.update_visible_entries();
-                            TabAction::RequestFilesRefresh.schedule_tab(tab_id);
-                        } else {
-                            tab.keep_search_once = true;
-                            self.handle_action(
-                                ctx,
-                                ActionToPerform::TabAction(
-                                    TabTarget::TabWithId(tab_id),
-                                    TabAction::ChangePaths(entry.path),
-                                ),
-                            );
-                        }
-                    }
-                    commands::TabAction::FilterChanged => {
-                        #[cfg(feature = "profiling")]
-                        puffin::profile_scope!("lwa_fm::handle_action::FilterChanged");
-                        let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
-                            return;
-                        };
-                        tab.update_settings(ctx);
-                        tab.update_visible_entries();
-                        if core_lists(tab) {
-                            let show_hidden = tab.show_hidden;
-                            let search = tab.search.clone();
-                            let settings = ctx.data_get_path_or_persisted::<DirectoryViewSettings>(
-                                &tab.current_path,
-                            );
-                            self.tabs.set_core_view(tab_id, &settings.data, show_hidden);
-                            if self.tabs.set_core_search(tab_id, search)
-                                && let Some(tab) = self.tabs.get_tab_by_id(tab_id)
-                            {
-                                tab.load = crate::app::dock::LoadState::loading(None);
-                            }
-                        }
-                    }
                     commands::TabAction::ForceRefresh => {
                         #[cfg(feature = "profiling")]
                         puffin::profile_scope!("lwa_fm::handle_action::ForceRefresh");
@@ -818,21 +474,12 @@ impl App {
                     commands::TabAction::RequestFilesRefresh => {
                         #[cfg(feature = "profiling")]
                         puffin::profile_scope!("lwa_fm::handle_action::RefreshFiles");
-                        // A tab not shown yet reads its folder when it is.
-                        if self
-                            .tabs
-                            .get_tab_by_id(tab_id)
-                            .is_some_and(|tab| tab.unloaded)
-                        {
-                            return;
-                        }
-                        self.reconcile_tab_watchers(tab_id);
                         let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
                             return;
                         };
                         let core_lists = core_lists(tab);
                         if core_lists && self.tabs.shown_in_core(tab_id).is_some() {
-                            self.refresh_from_core(ctx, tab_id);
+                            self.refresh_from_core(tab_id);
                             return;
                         }
                         let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
@@ -845,57 +492,27 @@ impl App {
                             tab.refresh_when_shown = true;
                         } else {
                             // Nowhere: nothing to show.
-                            tab.set_listing(std::sync::Arc::default(), Vec::new(), Vec::new());
+                            tab.set_rows(dirfleet_core::app::SharedListing::default());
                             tab.load = crate::app::dock::LoadState::Idle;
                         }
-                    }
-                    commands::TabAction::FilesSort => {
-                        #[cfg(feature = "profiling")]
-                        puffin::profile_scope!("lwa_fm::handle_action::FilesSort");
-                        let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
-                            return;
-                        };
-
-                        let settings = ctx
-                            .data_get_path_or_persisted::<DirectoryViewSettings>(&tab.current_path);
-                        if core_lists(tab) {
-                            let show_hidden = tab.show_hidden;
-                            if self.tabs.shown_in_core(tab_id).is_some() {
-                                // The core sorts; the new order comes with its next render.
-                                self.tabs.set_core_view(tab_id, &settings.data, show_hidden);
-                                return;
-                            }
-                        }
-                        let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
-                            return;
-                        };
-                        tab.sort_entries(&settings.data);
-                        tab.update_visible_entries();
                     }
                     commands::TabAction::SearchInFavorites(start) => {
                         let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
                             return;
                         };
-                        let favorites = ctx.data_get_persisted::<Locations>().unwrap_or_default();
+                        let favorites = Locations::favorites(ctx);
                         if favorites.locations.is_empty() {
                             return;
                         }
-                        if start {
-                            self.handle_action(
-                                ctx,
-                                ActionToPerform::TabAction(
-                                    TabTarget::TabWithId(tab_id),
-                                    TabAction::ChangePaths(CurrentPath::Multiple(
-                                        favorites.paths(),
-                                    )),
-                                ),
-                            );
-                        } else {
-                            let Some(previous_path_action) = tab.go_back() else {
-                                return;
-                            };
-                            self.handle_action(ctx, previous_path_action);
-                        }
+                        // The core searches the favorites instead of the
+                        // tab's folder, or goes back to it; egui follows.
+                        let _ = tab;
+                        self.tabs
+                            .send_to_core(dirfleet_core::app::Event::SetSearchFavorites {
+                                tab: tab_id.number(),
+                                on: start,
+                            });
+                        self.follow_core(ctx);
                     }
                 }
             }
@@ -907,27 +524,11 @@ impl App {
             }
             ActionToPerform::OpenTrash { new_tab } => self.open_trash(ctx, new_tab),
             ActionToPerform::ConfirmEmptyTrash => self.confirm_empty_trash(),
-            ActionToPerform::EjectDrive { mount, force } => self.eject_drive(ctx, &mount, force),
-            ActionToPerform::DriveEjected {
-                mount,
-                name,
-                result,
-            } => self.drive_ejected(mount, &name, result),
             ActionToPerform::RestoreTrashSelection => self.restore_trash_selection(ctx),
-            ActionToPerform::OpenInTerminal(path_buf) => {
-                match self.settings.open_in_terminal(&path_buf) {
-                    Ok(_) => {
-                        toast!(Success, "Open in terminal");
-                    }
-                    Err(_) => {
-                        toast!(Error, "Failed to open directory");
-                    }
-                }
-            }
             ActionToPerform::CloseActiveModalWindow => {
                 self.display_modal = None;
-                self.assets.set_icon_size(self.settings.icon_size);
-                TabAction::RequestFilesRefresh.schedule_active_tab();
+                self.assets.set_icon_size(self.settings.core.icon_size);
+                TabAction::RequestFilesRefresh.schedule_active_tab(ctx);
             }
             ActionToPerform::ViewSettingsChanged(source) => {
                 let Some(active_tab) = self.tabs.get_current_tab() else {
@@ -935,15 +536,21 @@ impl App {
                 };
                 let active_path = active_tab.current_path.clone();
                 for tab_id in self.tabs.get_tab_ids() {
+                    let view = self
+                        .tabs
+                        .get_tab_by_id(tab_id)
+                        .map(|tab| tab.current_path.clone())
+                        .map(|path| self.tabs.folder_view(&path))
+                        .unwrap_or_default();
                     if let Some(tab) = self.tabs.get_tab_by_id(tab_id)
                         && (source == DataSource::Settings || tab.current_path == active_path)
                     {
                         let hidden_before = tab.show_hidden;
-                        tab.update_settings(ctx);
-                        if tab.show_hidden == hidden_before {
-                            TabAction::FilesSort.schedule_tab(tab_id);
-                        } else {
-                            TabAction::RequestFilesRefresh.schedule_tab(tab_id);
+                        tab.update_settings(view);
+                        // The core sorts what it shows; hidden items need
+                        // the folder read again.
+                        if tab.show_hidden != hidden_before {
+                            TabAction::RequestFilesRefresh.schedule_tab(ctx, tab_id);
                         }
                     }
                 }
@@ -960,9 +567,7 @@ impl App {
                 }
             }
             ActionToPerform::ToggleTopEdit => {
-                let favorites: Vec<(String, PathBuf)> = ctx
-                    .data_get_persisted::<Locations>()
-                    .unwrap_or_default()
+                let favorites: Vec<(String, PathBuf)> = Locations::favorites(ctx)
                     .locations
                     .iter()
                     .map(|location| {
@@ -972,10 +577,10 @@ impl App {
                         )
                     })
                     .collect();
-                let recent: &[PathBuf] = if self.settings.show_recent_folders {
-                    &self.recent_folders
+                let recent = if self.settings.core.show_recent {
+                    self.tabs.recent()
                 } else {
-                    &[]
+                    Vec::new()
                 };
                 let Some(tab) = self.tabs.get_current_tab() else {
                     return;
@@ -984,55 +589,25 @@ impl App {
                     && let Some(path) = tab.current_path.single_path()
                 {
                     tab.path_edit =
-                        Some(DirectoryPathInfo::build(&path).with_shortcuts(favorites, recent));
+                        Some(DirectoryPathInfo::build(&path).with_shortcuts(favorites, &recent));
                     ctx.memory_mut(|memory| {
                         memory.request_focus(egui::Id::unique(("path_editor", tab.id)));
                     });
                 }
             }
             ActionToPerform::AddToFavorites(path) => {
-                let mut favorites = ctx.data_get_persisted::<Locations>().unwrap_or_default();
-                if favorites
-                    .locations
-                    .iter()
-                    .any(|location| location.path == path)
-                {
-                    return;
-                }
-                let path_buf = PathBuf::from_str(&path).unwrap();
-                let Some(name) = path_buf.iter().next_back() else {
-                    toast!(Error, "Could not get name of file");
-                    return;
-                };
-                favorites.locations.push(Location {
-                    name: Cow::Owned(name.to_string_lossy().to_string()),
-                    path,
-                });
-                ctx.data_set_persisted(favorites);
+                self.tabs
+                    .send_to_core(dirfleet_core::app::Event::AddFavorite {
+                        path: path.into_owned(),
+                    });
             }
-            ActionToPerform::RemoveFromFavorites(path_buf) => {
-                let mut favorites = ctx.data_get_persisted::<Locations>().unwrap_or_default();
-                favorites.locations.retain(|s| s.path != path_buf);
-                ctx.data_set_persisted(favorites);
-            }
-            ActionToPerform::SystemOpen(cow) => {
-                if open::that_detached(cow.as_str()).is_err() {
-                    toast!(Error, "Could not open {cow}");
-                } else {
-                    open_history::opened(Path::new(cow.as_str()));
-                }
-            }
-            ActionToPerform::OpenBashScript(script) => {
-                if let Err(error) = dirfleet_effects::system::open_script(&script) {
-                    toast!(Error, "{error}");
-                } else {
-                    open_history::opened(&script.path);
-                }
+            ActionToPerform::RemoveFromFavorites(path) => {
+                self.tabs
+                    .send_to_core(dirfleet_core::app::Event::RemoveFavorite {
+                        path: path.into_owned(),
+                    });
             }
             ActionToPerform::RunCommand(command) => self.run_command(ctx, command),
-            ActionToPerform::FileOp(op) => {
-                self.submit_file_op(ctx, op, file_ops::AfterOp::Select);
-            }
             ActionToPerform::CancelFileOp(id) => self.cancel_file_op(id),
             ActionToPerform::CoreEvent(event) => self.tabs.send_to_core(*event),
             ActionToPerform::Transfer { srcs, dst, moving } => {
@@ -1042,7 +617,7 @@ impl App {
                 self.drop_transfer(ctx, srcs, dst, moving);
             }
             ActionToPerform::DropToTrash(paths) => self.drop_to_trash(ctx, paths),
-            ActionToPerform::BeginRename(path) => self.begin_rename(path),
+            ActionToPerform::BeginRename(path) => self.begin_rename(ctx, &path),
             ActionToPerform::PasteInto(folder) => self.paste_into(ctx, folder),
             ActionToPerform::RunSavedSearch { id, target } => {
                 self.run_saved_search(ctx, id, target);
@@ -1056,12 +631,11 @@ impl App {
                 self.choose_folder = Some(file_ops::ChooseFolder::new(srcs, moving, &start));
                 self.display_modal = Some(ModalWindow::ChooseFolder);
             }
-            ActionToPerform::RunPluginAction { action, context } => {
-                self.run_plugin_action(&action, context);
+            ActionToPerform::RunPluginAction(action) => self.run_plugin_action(action),
+            ActionToPerform::SelectThumbnail(entry) => {
+                self.open_thumbnail_picker(&entry.get_path());
             }
-            ActionToPerform::Plugin(message) => self.handle_plugin_message(ctx, *message),
-            ActionToPerform::SelectThumbnail(entry) => self.open_thumbnail_picker(*entry),
-            ActionToPerform::ResetThumbnail(path) => self.set_thumbnail_choice(&path, None),
+            ActionToPerform::ResetThumbnail(path) => self.reset_thumbnail(&path),
             #[cfg(windows)]
             ActionToPerform::ShowSystemContextMenu(paths) => self.request_system_menu(ctx, paths),
         }
@@ -1079,7 +653,7 @@ impl App {
             );
         }
         for (id, listing) in self.tabs.take_listings() {
-            self.take_core_listing(id, listing);
+            self.follow_core_rows(ctx, id, listing);
         }
         // The subfolders a crumb's menu asked the core for.
         for tab in self
@@ -1098,17 +672,21 @@ impl App {
     /// A refresh of a tab the core lists: egui's sort and hidden-files
     /// settings go to the core, and the core's listing is shown as soon as
     /// it has one for the folder.
-    fn refresh_from_core(&mut self, ctx: &egui::Context, id: crate::app::dock::TabId) {
+    fn refresh_from_core(&mut self, id: crate::app::dock::TabId) {
+        let Some(path) = self
+            .tabs
+            .get_tab_by_id(id)
+            .map(|tab| tab.current_path.clone())
+        else {
+            return;
+        };
+        let view = self.tabs.folder_view(&path);
         let Some(tab) = self.tabs.get_tab_by_id(id) else {
             return;
         };
-        tab.update_settings(ctx);
-        let path = tab.current_path.clone();
-        let show_hidden = tab.show_hidden;
-        let search = tab.search.clone();
+        tab.update_settings(view);
         // A scan's results are found again only when asked (Refresh).
         let results = tab.results.is_some();
-        let settings = ctx.data_get_path_or_persisted::<DirectoryViewSettings>(&path);
         // Waiting first, so whatever the core finishes from here on, even at
         // once, is shown with the next frame, as egui's own reads were.
         tab.load = crate::app::dock::LoadState::loading(
@@ -1116,10 +694,8 @@ impl App {
                 .then(|| format!("Reading the {}…", crate::fileops::trash_bin::LABEL)),
         );
         self.tabs.navigated(id, &path);
-        let reordering = self.tabs.set_core_view(id, &settings.data, show_hidden)
-            | self.tabs.set_core_search(id, search);
         // A refresh reads the folder again, unless the core already is.
-        if !reordering && !results && !self.tabs.shown_in_core(id).is_some_and(|tab| tab.loading) {
+        if !results && !self.tabs.shown_in_core(id).is_some_and(|tab| tab.loading) {
             self.tabs
                 .send_to_core(dirfleet_core::app::Event::Refresh { tab: id.number() });
         }
@@ -1127,9 +703,10 @@ impl App {
         self.tabs.note_core_listings();
     }
 
-    /// Shows a listing the core read, filtered by egui's search.
-    fn take_core_listing(
+    /// Shows the rows the core read.
+    fn follow_core_rows(
         &mut self,
+        ctx: &egui::Context,
         id: crate::app::dock::TabId,
         listing: crate::app::dock::CoreListing,
     ) {
@@ -1144,23 +721,38 @@ impl App {
         if tab.current_path.is_trash()
             && let Some(error) = &listing.error
         {
-            crate::toast!(Error, "{error}");
+            crate::app::commands::show_toast(
+                ctx,
+                dirfleet_core::app::ToastKind::Error,
+                error.clone(),
+            );
         }
         let (listing_loading, progress) = (listing.loading, listing.progress);
-        let dirfleet_core::app::SharedListing { listing, order } = listing.shared;
-        let visible = crate::app::dir_handling::filter_visible(
-            &listing,
-            &order,
-            tab.show_hidden,
-            tab.search.as_ref(),
-        );
-        tab.set_listing(listing, order.to_vec(), visible);
+        tab.set_rows(listing.shared);
         // A search through subfolders shows what it found so far.
         tab.load = if listing_loading {
             crate::app::dock::LoadState::loading((!progress.is_empty()).then_some(progress))
         } else {
             crate::app::dock::LoadState::Idle
         };
+    }
+
+    /// Back or Forward: the core steps through the tab's history (folders
+    /// and searches), and egui follows where it went.
+    fn step_in_core(&mut self, ctx: &egui::Context, forward: bool) {
+        let Some(id) = self.tabs.get_current_index() else {
+            return;
+        };
+        if self.tabs.shown_in_core(id).is_none() {
+            return;
+        }
+        let tab = id.number();
+        self.tabs.send_to_core(if forward {
+            dirfleet_core::app::Event::Forward { tab }
+        } else {
+            dirfleet_core::app::Event::Back { tab }
+        });
+        self.follow_core(ctx);
     }
 
     /// Up, when the core shows the current tab's folder too: the core goes
@@ -1211,33 +803,26 @@ impl App {
         }
         match command {
             Command::Up if self.up_in_core(ctx) => {}
-            Command::Back | Command::Forward | Command::Up => {
+            Command::Back | Command::Forward => self.step_in_core(ctx, command == Command::Forward),
+            Command::Up => {
                 let Some(tab) = self.tabs.get_current_tab() else {
                     return;
                 };
-                let action = match command {
-                    Command::Back => tab.go_back(),
-                    Command::Forward => tab.go_forward(),
-                    _ => tab.current_path.parent().map(|parent| {
-                        ActionToPerform::TabAction(
-                            TabTarget::TabWithId(tab.id),
-                            TabAction::ChangePaths(crate::app::dock::existing_dir(parent)),
-                        )
-                    }),
-                };
-                if let Some(action) = action {
-                    action.schedule();
+                if let Some(parent) = tab.current_path.parent() {
+                    TabAction::ChangePaths(crate::app::dock::existing_dir(parent))
+                        .schedule_tab(ctx, tab.id);
                 }
             }
             // A tab the core lists is read again by the core (`refresh_from_core`).
-            Command::Refresh => TabAction::ForceRefresh.schedule_active_tab(),
+            Command::Refresh => TabAction::ForceRefresh.schedule_active_tab(ctx),
             Command::FocusSearch => {
                 let Some(tab) = self.tabs.get_current_tab() else {
                     return;
                 };
                 if tab.search.is_none() {
-                    tab.toggle_search();
-                    TabAction::FilterChanged.schedule_tab(tab.id);
+                    let tab = tab.id.number();
+                    self.tabs
+                        .send_to_core(dirfleet_core::app::Event::OpenSearch { tab });
                 } else {
                     // The search panel re-requests focus when the flag is gone.
                     let id = egui::Id::unique(("search_focus", tab.id));
@@ -1253,92 +838,18 @@ impl App {
                         memory.request_focus(egui::Id::unique(("path_editor", tab.id)));
                     });
                 } else {
-                    ActionToPerform::ToggleTopEdit.schedule();
+                    ActionToPerform::ToggleTopEdit.schedule(ctx);
                 }
             }
-            Command::Palette => {
-                if let Some(current_path) = self.tabs.get_current_path() {
-                    let favorites = ctx.data_get_persisted::<Locations>().unwrap_or_default();
-                    self.command_palette.build_for_path(
-                        &CurrentPath::One(current_path.clone()),
-                        &current_path,
-                        &favorites,
-                    );
-                    self.command_palette
-                        .commands
-                        .extend(command_palette::app_commands(ctx));
-                    let drive_commands = self.drive_palette_commands();
-                    self.command_palette.commands.extend(drive_commands);
-                    let plugin_commands = self.plugin_palette_commands(ctx);
-                    self.command_palette.commands.extend(plugin_commands);
-                    self.command_palette
-                        .commands
-                        .extend(self.recent_folders.iter().skip(1).map(|folder| {
-                            command_palette::ValidAction {
-                                action: ActionToPerform::TabAction(
-                                    TabTarget::ActiveTab,
-                                    TabAction::ChangePaths(crate::app::dock::existing_dir(
-                                        folder.clone(),
-                                    )),
-                                ),
-                                name: Cow::Owned(format!(
-                                    "Go to recent folder: {}",
-                                    folder.display()
-                                )),
-                                shortcut: None,
-                                enabled: true,
-                            }
-                        }));
-                    self.command_palette.commands.extend(
-                        saved_searches::load_saved(ctx)
-                            .searches
-                            .into_iter()
-                            .map(|saved| command_palette::ValidAction {
-                                action: ActionToPerform::RunSavedSearch {
-                                    id: saved.id,
-                                    target: saved_searches::RunTarget::ActiveTab,
-                                },
-                                name: Cow::Owned(format!("Run saved search: {}", saved.name)),
-                                shortcut: None,
-                                enabled: true,
-                            }),
-                    );
-                    ActionToPerform::ToggleModalWindow(ModalWindow::Commands).schedule();
-                }
-            }
+            Command::Palette => self.open_palette(),
             Command::Settings => {
-                ActionToPerform::ToggleModalWindow(ModalWindow::Settings).schedule();
+                ActionToPerform::ToggleModalWindow(ModalWindow::Settings).schedule(ctx);
             }
             Command::ShortcutHelp => {
-                ActionToPerform::ToggleModalWindow(ModalWindow::Shortcuts).schedule();
+                ActionToPerform::ToggleModalWindow(ModalWindow::Shortcuts).schedule(ctx);
             }
-            Command::ToggleSidebar => ActionToPerform::ToggleSidebar.schedule(),
-            Command::ToggleInspector => ActionToPerform::ToggleInspector.schedule(),
-            Command::ToggleHidden => {
-                let Some(tab) = self.tabs.get_current_tab() else {
-                    return;
-                };
-                let mut show_hidden =
-                    ctx.data_get_path_or_persisted::<DirectoryShowHidden>(&tab.current_path);
-                show_hidden.0 = !show_hidden.0;
-                ctx.data_set_path(&tab.current_path, show_hidden.data);
-                ActionToPerform::ViewSettingsChanged(DataSource::Local).schedule();
-            }
-            Command::ViewList | Command::ViewGrid => {
-                let Some(tab) = self.tabs.get_current_tab() else {
-                    return;
-                };
-                let mut view = ctx
-                    .data_get_path_or_persisted::<DirectoryViewSettings>(&tab.current_path)
-                    .data;
-                view.display_type = if command == Command::ViewList {
-                    DisplayType::List
-                } else {
-                    DisplayType::Icons
-                };
-                ctx.data_set_path(&tab.current_path, view);
-                ActionToPerform::ViewSettingsChanged(DataSource::Local).schedule();
-            }
+            Command::ToggleSidebar => ActionToPerform::ToggleSidebar.schedule(ctx),
+            Command::ToggleInspector => ActionToPerform::ToggleInspector.schedule(ctx),
             Command::NewTab => {
                 if let Some(path) = self.tabs.get_current_path() {
                     self.tabs.open_in_new_tab(&path);
@@ -1351,7 +862,7 @@ impl App {
             }
             Command::Delete => self.trash_selection(ctx),
             Command::DeletePermanently => self.confirm_delete_selection(),
-            Command::Rename => self.rename_selection(),
+            Command::Rename => self.rename_selection(ctx),
             Command::NewFolder => self.new_item(ctx, true),
             Command::Duplicate => self.duplicate_selection(ctx),
             Command::CopyToOtherPane
@@ -1361,20 +872,22 @@ impl App {
             | Command::SelectByPattern
             | Command::SelectSameExtension
             | Command::FindDuplicates
-            | Command::CompareFolders => self.run_core_command(command),
+            | Command::CompareFolders
+            | Command::ToggleHidden
+            | Command::ViewList
+            | Command::ViewGrid
+            | Command::CopyAsPath
+            | Command::ReopenClosedTab => self.run_core_command(command),
             Command::Cut => self.copy_selection(crate::clipboard::Mode::Cut),
             Command::Copy => self.copy_selection(crate::clipboard::Mode::Copy),
             Command::Paste => {
                 if let Some(folder) = self.current_folder() {
                     self.paste_into(ctx, folder);
                 } else {
-                    toast!(Info, "Open a single folder to paste into it.");
-                }
-            }
-            Command::CopyAsPath => {
-                let paths = self.selected_paths();
-                if !paths.is_empty() {
-                    ctx.copy_text(file_ops::paths_as_text(&paths));
+                    self.toast(
+                        dirfleet_core::app::ToastKind::Info,
+                        "Open a single folder to paste into it.".to_owned(),
+                    );
                 }
             }
             Command::SaveSearch => {
@@ -1393,11 +906,12 @@ impl App {
                 let Some(tab) = self.tabs.get_current_tab() else {
                     return;
                 };
-                let tab_id = tab.id;
-                if let Some(search) = tab.search.as_mut() {
-                    search.case_sensitive = !search.case_sensitive;
-                    TabAction::FilterChanged.schedule_tab(tab_id);
-                    self.commit_search(tab_id, "match case");
+                if let Some(search) = &tab.search {
+                    let event = dirfleet_core::app::Event::SetSearchCase {
+                        tab: tab.id.number(),
+                        on: !search.case_sensitive,
+                    };
+                    self.tabs.send_to_core(event);
                 }
             }
             Command::Undo => self.undo(ctx, false),
@@ -1405,7 +919,6 @@ impl App {
             Command::CloseTab => self.tabs.close_active_tab(),
             Command::NextTab => self.tabs.cycle_active_tab(true),
             Command::SelectTab(n) => self.tabs.select_tab(n),
-            Command::ReopenClosedTab => self.tabs.reopen_closed_tab(),
             Command::PreviousTab => self.tabs.cycle_active_tab(false),
             #[cfg(feature = "profiling")]
             Command::Profiler => self.profiler_visible = !self.profiler_visible,
@@ -1414,7 +927,7 @@ impl App {
 
     pub(crate) fn render_browser(&mut self, root: &mut egui::Ui) {
         let ctx = &root.ctx().clone();
-        self.settings.appearance.apply(ctx);
+        self.settings.appearance().apply(ctx);
         if self.display_modal.is_some() {
             root.disable();
         }
@@ -1424,14 +937,12 @@ impl App {
         let takes_keys =
             self.display_modal.is_none() && !window.sidebar_overlay && !window.inspector_overlay;
         self.tabs.focused = takes_keys;
-        self.tabs.reconcile_selection();
+        self.tabs.follow_core_selections();
         if takes_keys {
             for command in keymap::pressed(ctx) {
                 self.run_command(ctx, command);
             }
-            for action in crate::plugins::PluginHost::pressed(ctx) {
-                self.run_plugin_action(&action, crate::plugins::CallContext::default());
-            }
+            self.plugin_shortcuts(ctx);
         }
         self.top_panel(root);
         #[cfg(target_os = "macos")]
@@ -1462,7 +973,11 @@ impl App {
         let window = self.tabs.window_mut();
         window.outer_rect = outer;
         window.content_rect = Some(content);
-        commands::in_window(id, || {
+        // Not while a button is held: the window may be moving still.
+        if !ctx.input(|i| i.pointer.any_down()) {
+            self.tabs.note_frame(id, outer, content);
+        }
+        commands::in_window(&ctx, id, || {
             if self.display_modal.is_none() {
                 self.handle_external_drop(&ctx);
             }
@@ -1518,16 +1033,10 @@ static WINDOW_ICON: LazyLock<std::sync::Arc<egui::IconData>> = LazyLock::new(|| 
     )
 });
 
-const fn main_window() -> WindowId {
-    WindowId::MAIN
-}
-
 impl eframe::App for App {
-    /// Called by the frame work to save state before shutdown.
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        self.open_tabs = self.tabs.open_paths();
-        self.windows = self.tabs.save();
-        eframe::set_value(storage, eframe::APP_KEY, self);
+    fn on_exit(&mut self) {
+        // Windows closing from now on stay kept for the next run.
+        self.tabs.send_to_core(dirfleet_core::app::Event::Quitting);
     }
 
     #[allow(unused_variables)]
@@ -1541,8 +1050,6 @@ impl eframe::App for App {
                 self.frame_tracker.report_gpu_status(&render_state.device);
             }
         }
-        self.assets
-            .set_selected_previews_enabled(self.settings.animate_selected_previews);
         // Nothing animates behind a dialog.
         self.assets
             .set_previews_paused(self.display_modal.is_some());
@@ -1551,17 +1058,8 @@ impl eframe::App for App {
         self.drain_command_queue(&ctx);
         #[cfg(windows)]
         self.show_pending_system_menu(&ctx);
-        self.poll_drives(&ctx);
-        self.poll_plugins();
-        self.process_file_system_changes(&ctx);
         self.sync_open_history(&ctx);
         self.forget_stale_cut();
-        self.commit_paused_typing(&ctx);
-        self.tabs.set_current_window(self.focused_window);
-        let active_directory = self.tabs.get_current_path();
-        self.assets
-            .set_active_directory(active_directory.as_deref());
-
         self.tabs.set_current_window(WindowId::MAIN);
         self.render_window(ui);
         // Closing the main window while others are open keeps the app
@@ -1578,7 +1076,7 @@ impl eframe::App for App {
         self.render_other_windows(&ctx);
         self.drain_command_queue(&ctx);
         for tab in self.tabs.take_retired() {
-            tab.release(&mut self.watchers, &ctx);
+            tab.release(&ctx);
         }
         // Defensive: keep the UI ticking while any tab is loading
         if self.tabs.has_loading() {
@@ -1602,26 +1100,9 @@ const fn core_lists(tab: &crate::app::dock::TabData) -> bool {
 
 /// Tabs to open at startup: a folder given on the command line, otherwise
 /// the windows and tabs that were open when the app last closed.
-fn restore_tabs(
-    windows: Vec<crate::app::dock::SavedWindow>,
-    saved: &[PathBuf],
-) -> crate::app::dock::Workspace {
-    let from_args = std::env::args().nth(1).is_some();
-    if !from_args && let Some(workspace) = crate::app::dock::Workspace::restore(windows) {
-        return workspace;
-    }
-    let saved: Vec<&PathBuf> = saved.iter().filter(|path| path.is_dir()).collect();
-    match saved.split_first() {
-        Some((first, rest)) if !from_args => {
-            let mut tabs = crate::app::dock::Workspace::new(first);
-            for path in rest {
-                tabs.open_in_new_tab(path);
-            }
-            tabs.select_tab(1);
-            tabs
-        }
-        _ => crate::app::dock::Workspace::new(&get_starting_path()),
-    }
+/// The folder the app was started with, if any.
+fn opened_folder() -> Option<PathBuf> {
+    std::env::args_os().nth(1).map(PathBuf::from)
 }
 
 fn get_starting_path() -> PathBuf {

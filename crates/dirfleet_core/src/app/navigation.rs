@@ -42,8 +42,23 @@ impl Tab {
             .collect();
         self.selection.set_rows(rows);
         self.scroll_to = Some(place.first_row);
+        self.scroll_top = true;
         self.scroll_count = self.scroll_count.wrapping_add(1);
     }
+}
+
+/// The folder directly inside `new` that `old` is in (or is), when both are
+/// folders on this machine and `old` is below `new`.
+fn child_toward(old: &str, new: &str) -> Option<PathBuf> {
+    let old = crate::location::Location::parse(old);
+    let new = crate::location::Location::parse(new);
+    let (old, new) = (old.as_local()?, new.as_local()?);
+    let rest = std::path::Path::new(old)
+        .strip_prefix(new)
+        .ok()?
+        .components()
+        .next()?;
+    Some(std::path::Path::new(new).join(rest))
 }
 
 /// The history entry of a folder, searched with `search`.
@@ -63,8 +78,20 @@ impl DirFleet {
             state.history.save_place(place);
         }
         state.returning_to = None;
+        // Going up (or to any folder above), the folder you came from is
+        // selected once listed, as Explorer and Finder do.
+        let came_from = state
+            .path
+            .as_deref()
+            .and_then(|old| child_toward(old, &path));
         model.sidebar.visited(&path);
-        Self::go(model, id, path, None)
+        let command = Self::go(model, id, path, None);
+        if let Some(child) = came_from
+            && let Some(state) = model.tabs.get_mut(&id)
+        {
+            state.select_after = vec![child];
+        }
+        command
     }
 
     pub(super) fn back(model: &mut Model, tab: u32) -> Command<Effect, Event> {

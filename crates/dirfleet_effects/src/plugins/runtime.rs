@@ -8,7 +8,7 @@ use super::Form;
 pub use super::Request;
 use super::permissions::PermissionSet;
 use super::sandbox::{self, QUICK_BUDGET, Vm};
-use super::{BarSegment, CallContext, InspectorRow, PluginCode, PluginMsg, send};
+use super::{BarSegment, CallContext, InspectorRow, PluginCode, PluginEnv, PluginMsg};
 use mlua::{LuaSerdeExt as _, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -23,23 +23,28 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn spawn(code: Arc<PluginCode>, permissions: PermissionSet, generation: u64) -> Self {
+    pub fn spawn(
+        code: Arc<PluginCode>,
+        permissions: PermissionSet,
+        generation: u64,
+        env: PluginEnv,
+    ) -> Self {
         let (sender, receiver) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let thread_cancel = Arc::clone(&cancel);
         let name = format!("plugin {}", code.id());
         let spawned = std::thread::Builder::new().name(name).spawn(move || {
             let plugin = code.id().to_owned();
-            match sandbox::create(&code, permissions, thread_cancel, None) {
+            match sandbox::create(&code, permissions, thread_cancel, None, env.clone()) {
                 Ok(vm) => {
-                    send(PluginMsg::Loaded {
+                    env.send(PluginMsg::Loaded {
                         plugin,
                         generation,
                         result: Ok(()),
                     });
                     serve(&vm, &code, &receiver);
                 }
-                Err(error) => send(PluginMsg::Loaded {
+                Err(error) => env.send(PluginMsg::Loaded {
                     plugin,
                     generation,
                     result: Err(error),
@@ -126,7 +131,7 @@ fn handle(vm: &Vm, code: &PluginCode, request: Request) {
                 form.check()?;
                 Ok(form)
             })();
-            send(PluginMsg::FormReady { request, result });
+            vm.send(PluginMsg::FormReady { request, result });
         }
         Request::Validate {
             request,
@@ -155,7 +160,7 @@ fn handle(vm: &Vm, code: &PluginCode, request: Request) {
                     )),
                 }
             })();
-            send(PluginMsg::Validated { request, result });
+            vm.send(PluginMsg::Validated { request, result });
         }
         Request::Run { action, context } => {
             let result = (|| {
@@ -166,7 +171,7 @@ fn handle(vm: &Vm, code: &PluginCode, request: Request) {
                 let values = values_value(vm, &context).map_err(|e| e.to_string())?;
                 vm.call::<_, ()>(&function, (ctx, values), Some(QUICK_BUDGET))
             })();
-            send(PluginMsg::ActionDone { plugin, result });
+            vm.send(PluginMsg::ActionDone { plugin, result });
         }
         Request::Bar { dir, context } => {
             let handler = code
@@ -187,7 +192,7 @@ fn handle(vm: &Vm, code: &PluginCode, request: Request) {
                     .from_value::<Vec<BarSegment>>(value)
                     .map_err(|error| format!("{handler}() returned bad segments: {error}"))
             })();
-            send(PluginMsg::Bar {
+            vm.send(PluginMsg::Bar {
                 plugin,
                 dir,
                 result,
@@ -212,7 +217,7 @@ fn handle(vm: &Vm, code: &PluginCode, request: Request) {
                     .from_value::<Vec<InspectorRow>>(value)
                     .map_err(|error| format!("{handler}() returned bad rows: {error}"))
             })();
-            send(PluginMsg::Inspector {
+            vm.send(PluginMsg::Inspector {
                 plugin,
                 key,
                 result,
@@ -233,7 +238,7 @@ fn handle(vm: &Vm, code: &PluginCode, request: Request) {
                 vm.call::<_, ()>(&function, (ctx, data), Some(QUICK_BUDGET))
             })();
             if let Err(error) = result {
-                send(PluginMsg::Error {
+                vm.send(PluginMsg::Error {
                     plugin,
                     message: format!("{handler}: {error}"),
                 });

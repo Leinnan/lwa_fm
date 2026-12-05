@@ -19,8 +19,8 @@ fn shown_text(ui: &Ui, text: &str) -> Option<String> {
     shown(ui, Some(&dirfleet_core::app::KeyView::from(key)))
 }
 
-fn send(event: Event) {
-    ActionToPerform::CoreEvent(Box::new(event)).schedule();
+fn send(ctx: &egui::Context, event: Event) {
+    ActionToPerform::CoreEvent(Box::new(event)).schedule(ctx);
 }
 
 /// What the Keyboard page needs of the core: every command with its
@@ -29,6 +29,7 @@ fn send(event: Event) {
 pub struct KeyboardCore {
     pub commands: Vec<CommandView>,
     pub keymap: KeymapView,
+    pub plugin_shortcuts: Vec<dirfleet_core::app::PluginShortcutView>,
 }
 
 /// A key press as the core writes shortcuts: "Ctrl+Shift+K", Ctrl being
@@ -100,18 +101,19 @@ pub fn keyboard_page(ui: &mut Ui, core: &KeyboardCore, choice: &mut Option<Comma
                         .on_hover_text("Click, then press the new shortcut");
                     if response.clicked() {
                         *choice = Some(id);
-                        send(Event::EditShortcut { command: id });
+                        send(ui.ctx(), Event::EditShortcut { command: id });
                     }
                 }
             });
         }
     });
-    super::keymap::view_key_rows(ui);
+    super::keymap::view_key_rows(ui, &core.plugin_shortcuts);
     editor(ui, core, choice);
 }
 
 /// The editor: the command chosen (`choice`), its shortcut and what can be
 /// done with it.
+#[allow(clippy::too_many_lines)]
 pub fn editor(ui: &mut Ui, core: &KeyboardCore, choice: &mut Option<CommandId>) {
     // Only what egui binds: another shortcut for the rest would do nothing.
     let rebindable = super::keymap::rebindable();
@@ -150,7 +152,7 @@ pub fn editor(ui: &mut Ui, core: &KeyboardCore, choice: &mut Option<CommandId>) 
                         if ui.selectable_label(each.id == chosen, text).clicked() {
                             *choice = Some(each.id);
                             if keymap.recording.is_some() {
-                                send(Event::CancelShortcut);
+                                send(ui.ctx(), Event::CancelShortcut);
                             }
                         }
                     }
@@ -160,31 +162,37 @@ pub fn editor(ui: &mut Ui, core: &KeyboardCore, choice: &mut Option<CommandId>) 
             if keymap.recording == Some(chosen) {
                 ui.strong("Press the keys, or Escape to keep it");
                 if ui.button("Cancel").clicked() {
-                    send(Event::CancelShortcut);
+                    send(ui.ctx(), Event::CancelShortcut);
                 }
                 match take_pressed(ui) {
                     Some((modifiers, Key::Escape)) if modifiers.is_none() => {
-                        send(Event::CancelShortcut);
+                        send(ui.ctx(), Event::CancelShortcut);
                     }
-                    Some((modifiers, key)) => send(Event::SetShortcut {
-                        command: chosen,
-                        text: shortcut_text(modifiers, key),
-                    }),
+                    Some((modifiers, key)) => send(
+                        ui.ctx(),
+                        Event::SetShortcut {
+                            command: chosen,
+                            text: shortcut_text(modifiers, key),
+                        },
+                    ),
                     None => {}
                 }
             } else {
                 ui.monospace(&current);
                 if ui.button("Record…").clicked() {
-                    send(Event::EditShortcut { command: chosen });
+                    send(ui.ctx(), Event::EditShortcut { command: chosen });
                 }
                 if !command.shortcut.is_empty() && ui.button("Remove").clicked() {
-                    send(Event::SetShortcut {
-                        command: chosen,
-                        text: String::new(),
-                    });
+                    send(
+                        ui.ctx(),
+                        Event::SetShortcut {
+                            command: chosen,
+                            text: String::new(),
+                        },
+                    );
                 }
                 if command.customized && ui.button("Reset").clicked() {
-                    send(Event::ResetShortcut { command: chosen });
+                    send(ui.ctx(), Event::ResetShortcut { command: chosen });
                 }
             }
         });
@@ -198,10 +206,10 @@ pub fn editor(ui: &mut Ui, core: &KeyboardCore, choice: &mut Option<CommandId>) 
             let question = format!("{} has {keys}. Give it to this command?", conflict.holder);
             group.row(&question, None, |ui| {
                 if ui.button("Give it").clicked() {
-                    send(Event::ConfirmShortcut);
+                    send(ui.ctx(), Event::ConfirmShortcut);
                 }
                 if ui.button("Keep it there").clicked() {
-                    send(Event::CancelShortcut);
+                    send(ui.ctx(), Event::CancelShortcut);
                 }
             });
         }
@@ -209,7 +217,7 @@ pub fn editor(ui: &mut Ui, core: &KeyboardCore, choice: &mut Option<CommandId>) 
             let changed = format!("{} shortcut(s) changed", keymap.customized);
             group.row(&changed, None, |ui| {
                 if ui.button("Reset all").clicked() {
-                    send(Event::ResetAllShortcuts);
+                    send(ui.ctx(), Event::ResetAllShortcuts);
                 }
             });
         }
@@ -219,13 +227,12 @@ pub fn editor(ui: &mut Ui, core: &KeyboardCore, choice: &mut Option<CommandId>) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::commands::COMMANDS_QUEUE;
     use crate::app::core_link::CoreLink;
     use egui_kittest::{Harness, kittest::Queryable as _};
 
-    fn sent() -> Vec<Event> {
+    fn sent(ctx: &egui::Context) -> Vec<Event> {
         let mut events = Vec::new();
-        while let Some(action) = COMMANDS_QUEUE.pop() {
+        while let Some(action) = crate::app::commands::pop(ctx) {
             if let ActionToPerform::CoreEvent(event) = action {
                 events.push(*event);
             }
@@ -239,6 +246,7 @@ mod tests {
         KeyboardCore {
             commands: link.view().commands.clone(),
             keymap: link.view().keymap.clone(),
+            plugin_shortcuts: Vec::new(),
         }
     }
 
@@ -255,14 +263,13 @@ mod tests {
     #[test]
     fn a_shortcut_is_recorded_removed_and_given_away_through_the_core() {
         let _guard = egui_mev_test::snapshot_lock();
-        while COMMANDS_QUEUE.pop().is_some() {}
         let mut harness = drawn(core());
         harness.get_by_label("Record…").click();
         harness.run();
         harness.get_by_label("Remove").click();
         harness.run();
         assert_eq!(
-            sent(),
+            sent(&harness.ctx),
             [
                 Event::EditShortcut {
                     command: CommandId::Back
@@ -281,7 +288,7 @@ mod tests {
         harness.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::B);
         harness.run();
         assert_eq!(
-            sent(),
+            sent(&harness.ctx),
             [Event::SetShortcut {
                 command: CommandId::Back,
                 text: "Ctrl+Shift+B".into()
@@ -298,13 +305,12 @@ mod tests {
         let mut harness = drawn(asking);
         harness.get_by_label("Give it").click();
         harness.run();
-        assert_eq!(sent(), [Event::ConfirmShortcut]);
+        assert_eq!(sent(&harness.ctx), [Event::ConfirmShortcut]);
     }
 
     #[test]
     fn a_shortcut_is_recorded_from_its_own_line_in_the_list() {
         let _guard = egui_mev_test::snapshot_lock();
-        while COMMANDS_QUEUE.pop().is_some() {}
         let mut choice = None;
         let listed = core();
         let mut harness = Harness::builder()
@@ -317,7 +323,7 @@ mod tests {
         harness.get_by_label("Backspace").click();
         harness.run();
         assert_eq!(
-            sent(),
+            sent(&harness.ctx),
             [Event::EditShortcut {
                 command: CommandId::Back
             }]

@@ -184,7 +184,7 @@ pub(super) struct Sidebar {
 impl Sidebar {
     /// Every section, in the user's order; sections it doesn't name (newer
     /// ones) keep their default place at the end.
-    fn order(&self) -> Vec<SidebarSection> {
+    pub(super) fn order(&self) -> Vec<SidebarSection> {
         let mut order: Vec<SidebarSection> = self
             .order
             .iter()
@@ -452,6 +452,10 @@ impl DirFleet {
                 }
             }
             Event::MoveSidebarSection { section, to } => sidebar.move_section(section, to),
+            Event::ResetSidebarSections => {
+                sidebar.order.clear();
+                sidebar.collapsed.clear();
+            }
             Event::SetSectionCollapsed { section, collapsed } => {
                 sidebar.collapsed.retain(|old| *old != section);
                 if collapsed {
@@ -559,6 +563,58 @@ impl DirFleet {
             .sidebar
             .drives
             .retain(|drive| drive.mount != Path::new(mount));
+        let (moves, _) = Self::tabs_off_drive(model, Path::new(mount));
+        let ejected = Self::toast(model, ToastKind::Success, format!("Ejected {name}"));
+        ejected.and(moves)
+    }
+
+    /// Takes the new drive list, saying which came and went. The first list
+    /// says nothing: those drives were there already. Tabs on a drive that
+    /// went go home, so nothing keeps showing what is gone.
+    fn drives_changed(model: &mut Model, drives: Vec<Drive>) -> Command<Effect, Event> {
+        let first = !model.sidebar.drives_known;
+        model.sidebar.drives_known = true;
+        let old = std::mem::replace(&mut model.sidebar.drives, drives);
+        if first {
+            return render();
+        }
+        let added: Vec<String> = model
+            .sidebar
+            .drives
+            .iter()
+            .filter(|drive| !old.iter().any(|o| o.mount == drive.mount))
+            .map(|drive| format!("{} connected", drive.display_name()))
+            .collect();
+        let mut command = render();
+        let mut removed = Vec::new();
+        for drive in old
+            .iter()
+            .filter(|drive| !model.sidebar.drives.iter().any(|n| n.mount == drive.mount))
+        {
+            let (going, any) = Self::tabs_off_drive(model, &drive.mount);
+            command = command.and(going);
+            let name = drive.display_name();
+            removed.push(if any {
+                format!("{name} was disconnected. Tabs on it moved to your home folder.")
+            } else {
+                format!("{name} was disconnected")
+            });
+        }
+        if !model.settings.notify_drive_changes {
+            return command;
+        }
+        for text in added {
+            command = command.and(Self::toast(model, ToastKind::Info, text));
+        }
+        for text in removed {
+            command = command.and(Self::toast(model, ToastKind::Warning, text));
+        }
+        command
+    }
+
+    /// Sends the tabs showing something on the drive at `mount` home;
+    /// whether there were any.
+    fn tabs_off_drive(model: &Model, mount: &Path) -> (Command<Effect, Event>, bool) {
         let home = model.home.clone();
         let moves: Vec<_> = model
             .tabs
@@ -575,38 +631,7 @@ impl DirFleet {
                 })
             })
             .collect();
-        let ejected = Self::toast(model, ToastKind::Success, format!("Ejected {name}"));
-        ejected.and(Command::all(moves))
-    }
-
-    /// Takes the new drive list, saying which came and went. The first list
-    /// says nothing: those drives were there already.
-    fn drives_changed(model: &mut Model, drives: Vec<Drive>) -> Command<Effect, Event> {
-        let first = !model.sidebar.drives_known;
-        model.sidebar.drives_known = true;
-        let old = std::mem::replace(&mut model.sidebar.drives, drives);
-        if first || !model.settings.notify_drive_changes {
-            return render();
-        }
-        let added: Vec<String> = model
-            .sidebar
-            .drives
-            .iter()
-            .filter(|drive| !old.iter().any(|o| o.mount == drive.mount))
-            .map(|drive| format!("{} connected", drive.display_name()))
-            .collect();
-        let removed: Vec<String> = old
-            .iter()
-            .filter(|drive| !model.sidebar.drives.iter().any(|n| n.mount == drive.mount))
-            .map(|drive| format!("{} was disconnected", drive.display_name()))
-            .collect();
-        let mut command = render();
-        for text in added {
-            command = command.and(Self::toast(model, ToastKind::Info, text));
-        }
-        for text in removed {
-            command = command.and(Self::toast(model, ToastKind::Warning, text));
-        }
-        command
+        let any = !moves.is_empty();
+        (Command::all(moves), any)
     }
 }

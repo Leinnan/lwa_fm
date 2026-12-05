@@ -3,7 +3,6 @@ use super::{MyTabViewer, PopupOpened, TabData, popup_memory_id};
 use crate::app::DisplayType;
 use crate::app::assets::AssetManager;
 use crate::app::assets::Preview;
-use crate::app::assets::PreviewIntent;
 use crate::app::commands::ActionToPerform;
 use crate::app::commands::TabAction;
 use crate::app::dock::TabId;
@@ -11,7 +10,6 @@ use crate::app::keymap::{self, Command};
 use crate::app::top_bottom::sort_submenu;
 use crate::data::files::EntryRef;
 use crate::locations::Locations;
-use crate::toast;
 use dirfleet_core::app::{BashRuntime, BashScript, Event};
 use egui::Id;
 use egui::Ui;
@@ -30,6 +28,7 @@ fn writable(tab: &TabData) -> bool {
 }
 
 /// What the entry menu's sections act on.
+#[allow(clippy::struct_excessive_bools)]
 struct EntryMenu<'a, 'e> {
     tab: &'a TabData,
     /// The right-clicked item.
@@ -46,19 +45,21 @@ struct EntryMenu<'a, 'e> {
     selection_tags: Option<&'a [u32]>,
     /// `(can extract, can compress)` where the core lists the folder.
     archive: Option<(bool, bool)>,
+    /// Opening with another app goes into the open history.
+    track_opens: bool,
 }
 
 impl EntryMenu<'_, '_> {
     /// Ways to open the selection, or to find it elsewhere.
     fn open_section(&self, ui: &mut Ui) {
         if ui.button("Open").clicked() {
-            MyTabViewer::activate_selection(self.tab, false);
+            MyTabViewer::activate_selection(ui.ctx(), self.tab, false);
             ui.close();
         }
         let path = self.entry.get_path();
         if self.single && self.entry.is_package() && ui.button("Show Package Contents").clicked() {
             TabAction::ChangePaths(crate::app::dock::existing_dir(path.clone()))
-                .schedule_tab(self.tab.id);
+                .schedule_tab(ui.ctx(), self.tab.id);
             ui.close();
         }
         if self.single && self.is_dir {
@@ -73,7 +74,7 @@ impl EntryMenu<'_, '_> {
         #[cfg(any(windows, target_os = "macos"))]
         if self.single && !self.is_dir && ui.button("Open with…").clicked() {
             crate::shell::open_with(&path);
-            crate::app::open_history::opened(&path);
+            crate::app::open_history::opened(ui.ctx(), &path, self.track_opens);
             ui.close();
         }
         if cfg!(windows)
@@ -93,7 +94,7 @@ impl EntryMenu<'_, '_> {
                             script: script.clone(),
                             runtime,
                         }))
-                        .schedule();
+                        .schedule(ui.ctx());
                         ui.close();
                     }
                 }
@@ -102,7 +103,11 @@ impl EntryMenu<'_, '_> {
         #[cfg(any(windows, target_os = "macos"))]
         if self.single && ui.button(crate::app::menus::reveal_label()).clicked() {
             crate::shell::display_in_explorer(&path).unwrap_or_else(|error| {
-                toast!(Error, "{error}");
+                crate::app::commands::show_toast(
+                    ui.ctx(),
+                    dirfleet_core::app::ToastKind::Error,
+                    error.to_string(),
+                );
             });
             ui.close();
         }
@@ -115,7 +120,7 @@ impl EntryMenu<'_, '_> {
         keymap::menu_button(ui, Command::Copy);
         ui.add_enabled_ui(writable, |ui| {
             if self.single && self.is_dir && ui.button("Paste into folder").clicked() {
-                ActionToPerform::PasteInto(self.entry.get_path()).schedule();
+                ActionToPerform::PasteInto(self.entry.get_path()).schedule(ui.ctx());
                 ui.close();
             }
             keymap::menu_button(ui, Command::Rename);
@@ -132,7 +137,8 @@ impl EntryMenu<'_, '_> {
         {
             let select = |ui: &mut Ui| {
                 if ui.button("Select thumbnail…").clicked() {
-                    ActionToPerform::SelectThumbnail(Box::new(self.entry.to_entry())).schedule();
+                    ActionToPerform::SelectThumbnail(Box::new(self.entry.to_entry()))
+                        .schedule(ui.ctx());
                     ui.close();
                 }
             };
@@ -142,7 +148,7 @@ impl EntryMenu<'_, '_> {
                 ui.menu_button("Thumbnail", |ui| {
                     select(ui);
                     if ui.button("Reset thumbnail").clicked() {
-                        ActionToPerform::ResetThumbnail(path).schedule();
+                        ActionToPerform::ResetThumbnail(path).schedule(ui.ctx());
                         ui.close();
                     }
                 });
@@ -174,14 +180,14 @@ impl EntryMenu<'_, '_> {
                     ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::ExtractHere {
                         tab,
                     }))
-                    .schedule();
+                    .schedule(ui.ctx());
                     ui.close();
                 }
                 if cells.1 && ui.button("Compress…").clicked() {
                     ActionToPerform::CoreEvent(Box::new(
                         dirfleet_core::app::Event::StartCompress { tab },
                     ))
-                    .schedule();
+                    .schedule(ui.ctx());
                     ui.close();
                 }
             }
@@ -190,7 +196,7 @@ impl EntryMenu<'_, '_> {
                     tab: self.tab.id.number(),
                     selected: true,
                 }))
-                .schedule();
+                .schedule(ui.ctx());
                 ui.close();
             }
             if self
@@ -199,7 +205,7 @@ impl EntryMenu<'_, '_> {
                 .any(|path| crate::app::open_history::get(path).is_some())
                 && ui.button("Remove from open history").clicked()
             {
-                crate::app::open_history::forget(self.paths.iter().map(PathBuf::as_path));
+                crate::app::open_history::forget(ui.ctx(), self.paths.iter().map(PathBuf::as_path));
                 ui.close();
             }
         });
@@ -230,7 +236,7 @@ impl EntryMenu<'_, '_> {
                 ui.separator();
             }
             if ui.button("Windows context menu").clicked() {
-                ActionToPerform::ShowSystemContextMenu(self.paths.to_vec()).schedule();
+                ActionToPerform::ShowSystemContextMenu(self.paths.to_vec()).schedule(ui.ctx());
                 ui.close();
             }
         }
@@ -285,28 +291,25 @@ impl MyTabViewer<'_> {
                     paths: &paths,
                     other_pane: self.other_pane,
                     tags: self.tags,
+                    track_opens: self.track_opens,
                     selection_tags: self
                         .core_cells
                         .get(&tab.id)
-                        .filter(|cells| std::sync::Arc::ptr_eq(&cells.listing, &tab.listing))
+                        .filter(|cells| std::sync::Arc::ptr_eq(&cells.listing, &tab.rows.listing))
                         .map(|cells| cells.selection_tags.as_slice()),
                     archive: self
                         .core_cells
                         .get(&tab.id)
-                        .filter(|cells| std::sync::Arc::ptr_eq(&cells.listing, &tab.listing))
+                        .filter(|cells| std::sync::Arc::ptr_eq(&cells.listing, &tab.rows.listing))
                         .map(|cells| (cells.can_extract, cells.writable)),
                 };
                 let current = tab.current_path.single_path();
                 let targets = self.transfer_targets(favorites, current.as_deref());
-                let mut entries: Vec<EntryRef<'_>> = tab
-                    .selection
-                    .rows()
-                    .filter_map(|row| tab.entry_at(row))
-                    .collect();
-                if entries.is_empty() {
-                    entries.push(*val);
-                }
-                let plugin_targets = crate::plugins::host_targets(entries.into_iter());
+                let plugin_actions = self
+                    .core_cells
+                    .get(&tab.id)
+                    .map(|cells| cells.plugin_actions.as_slice())
+                    .unwrap_or_default();
 
                 crate::app::menus::fit_to_window(ui, |ui| {
                     menu.open_section(ui);
@@ -314,7 +317,7 @@ impl MyTabViewer<'_> {
                     menu.clipboard_section(ui);
                     ui.separator();
                     menu.organize_section(ui, &targets, favorites);
-                    crate::plugins::menu_items(ui, &plugin_targets, current.as_deref(), true);
+                    crate::app::plugins_ui::menu_items(ui, plugin_actions, true);
                     menu.system_section(ui);
                 });
             });
@@ -338,6 +341,7 @@ impl MyTabViewer<'_> {
         response: &egui::Response,
         tab: &TabData,
         favorites: &Locations,
+        folder_actions: &[dirfleet_core::app::PluginActionView],
     ) {
         response.context_menu(|ui| {
             ui.menu_button("View", |ui| {
@@ -358,7 +362,7 @@ impl MyTabViewer<'_> {
                     .button(format!("Empty {}…", crate::fileops::trash_bin::LABEL))
                     .clicked()
                 {
-                    ActionToPerform::ConfirmEmptyTrash.schedule();
+                    ActionToPerform::ConfirmEmptyTrash.schedule(ui.ctx());
                     ui.close();
                 }
                 return;
@@ -369,10 +373,12 @@ impl MyTabViewer<'_> {
                 ui.menu_button("New", |ui| {
                     keymap::menu_button(ui, Command::NewFolder);
                     if ui.button("Text document").clicked() {
-                        if let Some(parent) = tab.current_path.single_path() {
-                            ActionToPerform::FileOp(crate::fileops::FileOp::NewFile { parent })
-                                .schedule();
-                        }
+                        ActionToPerform::CoreEvent(Box::new(
+                            dirfleet_core::app::Event::NewTextFile {
+                                tab: tab.id.number(),
+                            },
+                        ))
+                        .schedule(ui.ctx());
                         ui.close();
                     }
                 });
@@ -381,7 +387,7 @@ impl MyTabViewer<'_> {
             let Some(path) = tab.current_path.single_path() else {
                 return;
             };
-            crate::plugins::menu_items(ui, &[], Some(&path), false);
+            crate::app::plugins_ui::menu_items(ui, folder_actions, false);
             ui.separator();
             crate::app::menus::folder_actions(ui, &path, favorites, false);
         });
@@ -390,7 +396,7 @@ impl MyTabViewer<'_> {
     /// The row menu in the Recycle Bin view.
     fn trash_entry_menu(ui: &mut Ui) {
         if crate::fileops::trash_bin::supports_restore() && ui.button("Restore").clicked() {
-            ActionToPerform::RestoreTrashSelection.schedule();
+            ActionToPerform::RestoreTrashSelection.schedule(ui.ctx());
             ui.close();
         }
         keymap::menu_button(ui, Command::DeletePermanently);
@@ -399,23 +405,30 @@ impl MyTabViewer<'_> {
             .button(format!("Empty {}…", crate::fileops::trash_bin::LABEL))
             .clicked()
         {
-            ActionToPerform::ConfirmEmptyTrash.schedule();
+            ActionToPerform::ConfirmEmptyTrash.schedule(ui.ctx());
             ui.close();
         }
     }
 
     /// [`Self::activate_entry`], for tests elsewhere in the app.
     #[cfg(test)]
-    pub(crate) fn activate_entry_for_test(entry: &crate::data::files::DirEntry, tab: u32) {
+    pub(crate) fn activate_entry_for_test(
+        ctx: &egui::Context,
+        entry: &crate::data::files::DirEntry,
+        tab: u32,
+    ) {
         let id = TabId::new(std::num::NonZeroU32::new(tab).expect("a tab id"));
-        Self::activate_entry(&entry.entry_ref(), id, false, None);
+        Self::activate_entry(ctx, &entry.entry_ref(), 0, id, false);
     }
 
+    /// Opens `entry`, the tab's row `row`: a folder is gone into, a file
+    /// opened by the core in its app.
     pub(super) fn activate_entry(
+        ctx: &egui::Context,
         entry: &EntryRef<'_>,
+        row: usize,
         tab_id: TabId,
         open_in_new_tab: bool,
-        folder: Option<&Path>,
     ) {
         // Inside an archive or on a server, and an archive itself, the core
         // opens: it
@@ -429,16 +442,21 @@ impl MyTabViewer<'_> {
             ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::OpenSelection {
                 tab: tab_id.number(),
             }))
-            .schedule();
+            .schedule(ctx);
             return;
         }
         if entry.is_file() {
-            ActionToPerform::open_file(path, folder).schedule();
+            ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::OpenRow {
+                tab: tab_id.number(),
+                row: u32::try_from(row).unwrap_or(u32::MAX),
+            }))
+            .schedule(ctx);
         } else if let Ok(path) = std::fs::canonicalize(entry.get_path()) {
             if open_in_new_tab {
-                ActionToPerform::NewTab(path).schedule();
+                ActionToPerform::NewTab(path).schedule(ctx);
             } else {
-                TabAction::ChangePaths(crate::app::dock::existing_dir(path)).schedule_tab(tab_id);
+                TabAction::ChangePaths(crate::app::dock::existing_dir(path))
+                    .schedule_tab(ctx, tab_id);
             }
         }
     }
@@ -478,7 +496,7 @@ impl MyTabViewer<'_> {
         ui: &mut Ui,
         entry: &EntryRef<'_>,
     ) {
-        match assets.request_preview(ui.ctx(), entry, PreviewIntent::Hovered) {
+        match assets.request_preview(ui.ctx(), entry) {
             Preview::Ready(texture) => {
                 ui.add(
                     egui::Image::new(&texture)
@@ -497,10 +515,7 @@ impl MyTabViewer<'_> {
                 ui.label("Loading preview...");
                 ui.label(entry.full_path_string());
             }
-            Preview::Unavailable {
-                reason,
-                retry_after,
-            } => {
+            Preview::Unavailable { reason } => {
                 if let Some(texture) = assets.request_entry_texture(entry) {
                     ui.add(
                         egui::Image::new(&texture)
@@ -510,15 +525,9 @@ impl MyTabViewer<'_> {
                 }
                 ui.label("Preview unavailable");
                 ui.small(reason);
-                if let Some(retry_after) = retry_after {
-                    ui.small(format!(
-                        "Retrying in {} seconds",
-                        retry_after.as_secs().max(1)
-                    ));
-                }
                 ui.label(entry.full_path_string());
             }
-            Preview::Fallback | Preview::Paused => {
+            Preview::Fallback => {
                 ui.label(entry.full_path_string());
             }
         }
@@ -532,7 +541,7 @@ fn transfer_menu(ui: &mut Ui, targets: &[PathBuf], paths: &[PathBuf], moving: bo
                 srcs: paths.to_vec(),
                 moving,
             }
-            .schedule();
+            .schedule(ui.ctx());
             ui.close();
         }
         if !targets.is_empty() {
@@ -553,7 +562,7 @@ fn transfer_menu(ui: &mut Ui, targets: &[PathBuf], paths: &[PathBuf], moving: bo
                     dst: target.clone(),
                     moving,
                 }
-                .schedule();
+                .schedule(ui.ctx());
                 ui.close();
             }
         }
@@ -568,7 +577,7 @@ mod tests {
 
     #[test]
     fn nothing_inside_an_archive_is_offered_for_changing() {
-        let mut tab = TabData::unloaded(Path::new("/x"));
+        let mut tab = TabData::from_path(Path::new("/x"));
         assert!(writable(&tab), "a folder of this machine");
         tab.current_path = CurrentPath::One(PathBuf::from("archive:/x/pack.zip!/inner"));
         assert!(!writable(&tab), "inside an archive");

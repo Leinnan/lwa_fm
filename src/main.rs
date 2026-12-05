@@ -4,7 +4,6 @@ use anyhow::Context;
 use consts::APP_NAME;
 use eframe::egui;
 
-use dirfleet_effects::access_time;
 mod app;
 mod clipboard;
 mod consts;
@@ -19,10 +18,8 @@ mod locations;
 mod macos_tools;
 mod native_drag;
 mod paths;
-mod plugins;
 #[cfg(feature = "profiling")]
 mod profiler;
-mod watcher;
 mod widgets;
 #[cfg(windows)]
 mod windows_tools;
@@ -47,9 +44,8 @@ fn main() -> anyhow::Result<()> {
     paths::migrate_legacy_paths();
     // The shared core keeps its state (keymap, tags, folder views…) beside
     // the app's own settings.
-    if let Some(dirs) = paths::project_dirs() {
-        app::use_core_state_file(dirs.data_dir.join("state.json"));
-    }
+    let state_file = paths::project_dirs().map(|dirs| dirs.data_dir.join("state.json"));
+    app::open_history::keep_beside(state_file.as_deref());
     // Before any listing is read: names sort in the device's language.
     dirfleet_effects::listing_io::init_locale();
 
@@ -97,7 +93,7 @@ fn main() -> anyhow::Result<()> {
     eframe::run_native(
         APP_NAME,
         native_options,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, state_file)))),
     )
     .map_err(|e| anyhow::anyhow!(e.to_string()))
     .context("Failed to run native")

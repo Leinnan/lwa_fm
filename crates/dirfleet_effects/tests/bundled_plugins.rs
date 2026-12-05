@@ -1,25 +1,32 @@
 //! The bundled plugins, run through the real sandbox and host API.
 
-use super::permissions::PermissionSet;
-use super::sandbox::{self, JobLink, Vm};
-use super::{CallContext, PluginCode, TargetInfo};
+use dirfleet_core::plugins::permissions::PermissionSet;
+use dirfleet_core::plugins::{CallContext, PluginCode, TargetInfo};
 use dirfleet_effects::plugins::ActivationExt as _;
+use dirfleet_effects::plugins::PluginEnv;
+use dirfleet_effects::plugins::sandbox::{self, JobLink, Vm};
 use mlua::{Table, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
 fn bundled(id: &str) -> Arc<PluginCode> {
-    super::discovery::bundled()
+    dirfleet_effects::plugins::discovery::bundled()
         .into_iter()
         .find(|code| code.id() == id)
         .unwrap_or_else(|| panic!("bundled plugin {id}"))
 }
 
 fn vm(code: &Arc<PluginCode>, job: Option<JobLink>) -> Vm {
-    super::DISCARD_MESSAGES.set(true);
     let permissions = PermissionSet::from_manifest(&code.manifest.permissions);
-    sandbox::create(code, permissions, Arc::default(), job).expect("plugin loads")
+    sandbox::create(
+        code,
+        permissions,
+        Arc::default(),
+        job,
+        PluginEnv::detached(),
+    )
+    .expect("plugin loads")
 }
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -210,7 +217,7 @@ fn heic_form_by_platform() {
             .load(format!("dirfleet.os = '{os}'"))
             .exec()
             .expect("sets os");
-        let form: super::form::Form = mlua::LuaSerdeExt::from_value(
+        let form: dirfleet_core::plugins::Form = mlua::LuaSerdeExt::from_value(
             &vm.lua,
             call(&vm, &["actions", "convert", "form"], &context),
         )
@@ -259,7 +266,7 @@ fn git_bar_and_inspector_in_a_repository() {
         dir: Some(dir.clone()),
         ..Default::default()
     };
-    let bar: Vec<super::BarSegment> =
+    let bar: Vec<dirfleet_core::plugins::BarSegment> =
         mlua::LuaSerdeExt::from_value(&vm.lua, call(&vm, &["bar"], &context)).expect("segments");
     assert_eq!(bar[0].text.as_deref(), Some("trunk"));
     assert!(
@@ -273,12 +280,12 @@ fn git_bar_and_inspector_in_a_repository() {
         targets: vec![target(&file)],
         ..Default::default()
     };
-    let rows: Vec<super::InspectorRow> =
+    let rows: Vec<dirfleet_core::plugins::InspectorRow> =
         mlua::LuaSerdeExt::from_value(&vm.lua, call(&vm, &["inspector"], &inspector))
             .expect("rows");
     assert_eq!(
         rows[0],
-        super::InspectorRow::Pair("Status".into(), "Untracked".into())
+        dirfleet_core::plugins::InspectorRow::Pair("Status".into(), "Untracked".into())
     );
 
     // Commit through the action, as the form would submit it.
@@ -296,7 +303,7 @@ fn git_bar_and_inspector_in_a_repository() {
         .expect("values");
     let result: Value = vm.call(&run, (ctx, values), None).expect("commits");
     assert!(result.is_nil(), "{result:?}");
-    let bar: Vec<super::BarSegment> =
+    let bar: Vec<dirfleet_core::plugins::BarSegment> =
         mlua::LuaSerdeExt::from_value(&vm.lua, call(&vm, &["bar"], &context)).expect("segments");
     assert!(
         bar.iter().any(|s| s.text.as_deref() == Some("clean")),
@@ -324,7 +331,7 @@ fn bar_is_not_shown_outside_repositories() {
 #[test]
 #[ignore = "needs FFmpeg"]
 fn real_ffmpeg_converts_mov_to_mp4() {
-    let (ffmpeg, _) = crate::app::assets::ffmpeg_tool_paths();
+    let (ffmpeg, _) = dirfleet_effects::media::video::tool_paths();
     assert!(ffmpeg.is_file(), "FFmpeg is not installed");
     let dir = temp_dir("video_convert");
     let source = dir.join("clip.mov");
@@ -353,7 +360,7 @@ fn real_ffmpeg_converts_mov_to_mp4() {
     assert!(made.success());
 
     let code = bundled("io.github.leinnan.video-convert");
-    let vm = vm(&code, Some(JobLink::new(1)));
+    let vm = vm(&code, Some(JobLink::new(1, PluginEnv::detached())));
     let item = target(&source);
     let context = CallContext {
         dir: Some(dir.clone()),
@@ -379,7 +386,8 @@ fn real_ffmpeg_converts_mov_to_mp4() {
     // The form for one video offers a fragment up to its length.
     let form = vm.handler(&["actions", "convert", "form"]).expect("form");
     let form: Value = vm.call(&form, ctx.clone(), None).expect("form builds");
-    let form: super::form::Form = mlua::LuaSerdeExt::from_value(&vm.lua, form).expect("valid form");
+    let form: dirfleet_core::plugins::Form =
+        mlua::LuaSerdeExt::from_value(&vm.lua, form).expect("valid form");
     form.check().expect("schema");
     let finish = form
         .all_fields()
@@ -445,7 +453,8 @@ fn heic_convert(vm: &Vm, source: &Path, format: &str, side: &str, exists: &str) 
         .expect("item");
     let form = vm.handler(&["actions", "convert", "form"]).expect("form");
     let form: Value = vm.call(&form, ctx.clone(), None).expect("form builds");
-    let form: super::form::Form = mlua::LuaSerdeExt::from_value(&vm.lua, form).expect("valid form");
+    let form: dirfleet_core::plugins::Form =
+        mlua::LuaSerdeExt::from_value(&vm.lua, form).expect("valid form");
     let mut values = form.initial_values(None);
     values.insert("format".into(), format.into());
     values.insert("side".into(), side.into());
@@ -463,7 +472,7 @@ fn heic_convert(vm: &Vm, source: &Path, format: &str, side: &str, exists: &str) 
 #[test]
 #[ignore = "needs macOS wallpapers and FFmpeg"]
 fn real_heic_converts_with_both_backends() {
-    let (ffmpeg, _) = crate::app::assets::ffmpeg_tool_paths();
+    let (ffmpeg, _) = dirfleet_effects::media::video::tool_paths();
     assert!(ffmpeg.is_file(), "FFmpeg is not installed");
     let wallpaper = Path::new("/System/Library/Desktop Pictures/iMac Blue.heic");
     assert!(wallpaper.is_file(), "no wallpaper to convert");
@@ -504,7 +513,7 @@ fn real_heic_converts_with_both_backends() {
         std::fs::remove_file(&png).expect("remove");
 
         let code = bundled("io.github.leinnan.heic-convert");
-        let vm = vm(&code, Some(JobLink::new(1)));
+        let vm = vm(&code, Some(JobLink::new(1, PluginEnv::detached())));
         vm.lua
             .load(format!("dirfleet.os = '{os}'"))
             .exec()
@@ -577,7 +586,7 @@ fn real_heic_converts_with_both_backends() {
 #[test]
 #[ignore = "needs FFmpeg"]
 fn real_ffmpeg_silent_video_in_inspector_and_form() {
-    let (ffmpeg, _) = crate::app::assets::ffmpeg_tool_paths();
+    let (ffmpeg, _) = dirfleet_effects::media::video::tool_paths();
     assert!(ffmpeg.is_file(), "FFmpeg is not installed");
     let dir = temp_dir("video_silent");
     let source = dir.join("silent.mov");
@@ -605,124 +614,22 @@ fn real_ffmpeg_silent_video_in_inspector_and_form() {
         targets: vec![target(&source)],
         ..Default::default()
     };
-    let rows: Vec<super::InspectorRow> =
+    let rows: Vec<dirfleet_core::plugins::InspectorRow> =
         mlua::LuaSerdeExt::from_value(&vm.lua, call(&vm, &["inspector"], &context)).expect("rows");
     assert!(
-        rows.contains(&super::InspectorRow::Pair("Audio".into(), "None".into())),
+        rows.contains(&dirfleet_core::plugins::InspectorRow::Pair(
+            "Audio".into(),
+            "None".into()
+        )),
         "{rows:?}"
     );
-    let form: super::form::Form = mlua::LuaSerdeExt::from_value(
+    let form: dirfleet_core::plugins::Form = mlua::LuaSerdeExt::from_value(
         &vm.lua,
         call(&vm, &["actions", "convert", "form"], &context),
     )
     .expect("valid form");
     form.check().expect("schema");
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-fn snapshot_harness<'a>(
-    size: egui::Vec2,
-    mut draw: impl FnMut(&mut egui::Ui) + 'a,
-) -> egui_kittest::Harness<'a> {
-    egui_kittest::Harness::builder()
-        .with_options(egui_mev_test::snapshot_options())
-        .with_size(size)
-        .build_ui(move |ui| {
-            let ctx = ui.ctx().clone();
-            if !ctx.data(|data| {
-                data.get_temp::<bool>(egui::Id::unique("fonts_set"))
-                    .unwrap_or(false)
-            }) {
-                crate::app::ui::configure_test(&ctx, false);
-                ctx.data_mut(|data| data.insert_temp(egui::Id::unique("fonts_set"), true));
-                return;
-            }
-            egui::Frame::new()
-                .fill(ui.visuals().panel_fill)
-                .inner_margin(12)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    draw(ui);
-                });
-        })
-}
-
-/// The directory bar, the video converter's form for one video and the
-/// Plugins settings page.
-#[test]
-fn plugin_ui_snapshots() {
-    let _guard = egui_mev_test::snapshot_lock();
-    let mut snapshots = egui_kittest::SnapshotResults::new();
-
-    let segment = |json: serde_json::Value| -> super::BarSegment {
-        serde_json::from_value(json).expect("segment")
-    };
-    let mut state = super::host::BarState::default();
-    state.segments = vec![
-        segment(serde_json::json!({ "text": "main", "icon": "git-branch" })),
-        segment(serde_json::json!({ "text": "2", "icon": "arrow-up" })),
-        segment(serde_json::json!({ "badge": "3 changed", "tone": "warn" })),
-        segment(
-            serde_json::json!({ "button": "Pull", "action": "pull", "icon": "arrow-down-to-line" }),
-        ),
-        segment(
-            serde_json::json!({ "button": "Push", "action": "push", "icon": "arrow-up-from-line" }),
-        ),
-        segment(serde_json::json!({ "button": "Commit…", "action": "commit" })),
-    ];
-    let views = [super::host::BarView {
-        plugin: "io.github.leinnan.git",
-        name: "Git",
-        state: &state,
-    }];
-    let mut harness = snapshot_harness(egui::vec2(720.0, 56.0), |ui| {
-        super::ui::bar_ui(ui, &views);
-    });
-    harness.run_steps(4);
-    snapshots.add(harness.try_snapshot("plugin_bar"));
-    drop(harness);
-
-    // The converter's form as its Lua builds it, for one video
-    // (the file doesn't exist, so the summary says its details are unknown).
-    let code = bundled("io.github.leinnan.video-convert");
-    let vm = vm(&code, None);
-    let form = vm.handler(&["actions", "convert", "form"]).expect("form");
-    let context = CallContext {
-        targets: vec![TargetInfo {
-            path: if cfg!(windows) {
-                "C:/videos/holiday.mov"
-            } else {
-                "/videos/holiday.mov"
-            }
-            .into(),
-            is_dir: false,
-            size: 1,
-            modified: 0,
-        }],
-        ..Default::default()
-    };
-    let form: Value = vm
-        .call(&form, vm.context(&context).expect("ctx"), None)
-        .expect("form");
-    let form: super::form::Form = mlua::LuaSerdeExt::from_value(&vm.lua, form).expect("form");
-    let mut state = super::form::FormState::new(form, None);
-    state.values.insert("range".into(), "part".into());
-    let mut harness = snapshot_harness(egui::vec2(520.0, 460.0), move |ui| {
-        state.ui(ui, "Convert video…");
-    });
-    harness.run_steps(4);
-    snapshots.add(harness.try_snapshot("plugin_convert_form"));
-    drop(harness);
-
-    // Git only: the converter's FFmpeg row depends on the machine.
-    let mut host = super::PluginHost::with_plugins(vec![bundled("io.github.leinnan.git")]);
-    let mut settings = super::host::SettingsMap::new();
-    let mut harness = snapshot_harness(egui::vec2(640.0, 900.0), move |ui| {
-        super::ui::settings_page(ui, &mut host, &mut settings);
-    });
-    harness.run_steps(4);
-    snapshots.add(harness.try_snapshot("plugin_settings"));
-    snapshots.unwrap();
 }
 
 const RUST_CLEAN: &str = "io.github.leinnan.rust-clean";
@@ -887,9 +794,13 @@ fn rust_clean_incremental_finds_only_real_caches() {
 
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let measure = |path: &Path| {
-        super::usage::measure(path, &super::usage::Options::default(), &cancel)
-            .expect("walks")
-            .expect("not cancelled")
+        dirfleet_effects::usage::measure(
+            path,
+            &dirfleet_effects::usage::Options::default(),
+            &cancel,
+        )
+        .expect("walks")
+        .expect("not cancelled")
     };
     let preview: u64 = paths
         .iter()
@@ -1150,7 +1061,7 @@ fn folder_usage_table_rows() {
     std::fs::write(dir.join("node_modules/dep/Cargo.toml"), "").expect("writes");
 
     let code = bundled(FOLDER_USAGE);
-    let vm = vm(&code, Some(JobLink::new(1)));
+    let vm = vm(&code, Some(JobLink::new(1, PluginEnv::detached())));
     observe_folder_usage(&vm);
     let run = |show: &str| -> Table {
         let function = vm.handler(&["actions", "scan", "run"]).expect("run");
@@ -1214,35 +1125,6 @@ fn folder_usage_table_rows() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(not(windows))]
-#[test]
-fn plugin_table_snapshot() {
-    let _guard = egui_mev_test::snapshot_lock();
-    let spec: super::table::TableSpec = serde_json::from_value(serde_json::json!({
-        "title": "Folder Usage: Documents",
-        "subtitle": "3 projects, 201.0 GB",
-        "columns": [
-            { "id": "name", "label": "Folder" },
-            { "id": "size", "label": "Size", "kind": "size" },
-            { "id": "target", "label": "target", "kind": "size" },
-            { "id": "modified", "label": "Last change", "kind": "time" },
-        ],
-        "rows": [
-            { "path": "/d/lwa_fm", "cells": { "name": "APPS/lwa_fm", "size": 31_000_000_000_i64, "target": 23_000_000_000_i64, "modified": 1_793_000_000 } },
-            { "path": "/d/rpg", "cells": { "name": "GAMES/IdleRPG", "size": 151_000_000_000_i64, "target": 148_000_000_000_i64, "modified": 1_773_000_000 } },
-            { "path": "/d/notes", "cells": { "name": "NOTES", "size": 19_000_000, "modified": 1_754_000_000 } },
-        ],
-        "sort": { "column": "size", "descending": true },
-    }))
-    .expect("spec");
-    let mut table = super::table::TableView::new(spec);
-    let mut harness = snapshot_harness(egui::vec2(640.0, 180.0), move |ui| {
-        table.contents_ui(ui);
-    });
-    harness.run_steps(4);
-    harness.snapshot("plugin_table");
-}
-
 /// `fs.usage` against `du -sk`, on the folders in `DIRFLEET_USAGE_PATHS`
 /// (separated by `:`). Read-only. Nothing may be building in them.
 #[cfg(unix)]
@@ -1251,9 +1133,9 @@ fn plugin_table_snapshot() {
 fn real_usage_matches_du() {
     let paths = std::env::var("DIRFLEET_USAGE_PATHS").expect("DIRFLEET_USAGE_PATHS");
     for path in paths.split(':') {
-        let usage = super::usage::measure(
+        let usage = dirfleet_effects::usage::measure(
             Path::new(path),
-            &super::usage::Options::default(),
+            &dirfleet_effects::usage::Options::default(),
             &std::sync::atomic::AtomicBool::new(false),
         )
         .expect("walks")
@@ -1284,7 +1166,7 @@ fn real_usage_matches_du() {
 fn real_folder_usage_rows() {
     let dir = PathBuf::from(std::env::var("DIRFLEET_SCAN_DIR").expect("DIRFLEET_SCAN_DIR"));
     let code = bundled(FOLDER_USAGE);
-    let vm = vm(&code, Some(JobLink::new(1)));
+    let vm = vm(&code, Some(JobLink::new(1, PluginEnv::detached())));
     observe_folder_usage(&vm);
     let started = std::time::Instant::now();
     let stamp = vm
@@ -1350,7 +1232,7 @@ fn real_folder_usage_rows() {
 fn real_scan_cancels_quickly() {
     let dir = PathBuf::from(std::env::var("DIRFLEET_SCAN_DIR").expect("DIRFLEET_SCAN_DIR"));
     let code = bundled(FOLDER_USAGE);
-    let vm = vm(&code, Some(JobLink::new(1)));
+    let vm = vm(&code, Some(JobLink::new(1, PluginEnv::detached())));
     let cancel = Arc::clone(&vm.cancel);
     let delay = std::env::var("DIRFLEET_SCAN_CANCEL_MS")
         .ok()
@@ -1514,7 +1396,7 @@ fn remove_folder_trashes_by_default_and_refuses_home() {
     let scan_refuses = |path: &str| -> bool {
         vm.lua
             .load(format!(
-                "return require('lib.scan').removal_refusal([[{path}]]) ~= nil"
+                "return require('lib.rows').removal_refusal([[{path}]]) ~= nil"
             ))
             .eval()
             .expect("checks")
@@ -1525,41 +1407,13 @@ fn remove_folder_trashes_by_default_and_refuses_home() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The confirmation before a folder is removed.
-#[cfg(not(windows))]
-#[test]
-fn plugin_remove_confirmation_snapshot() {
-    let _guard = egui_mev_test::snapshot_lock();
-    let form: super::form::Form = serde_json::from_value(serde_json::json!({
-        "title": "Remove slavic_castles?",
-        "submit": "Move to Trash",
-        "submit_when": [
-            { "when": { "field": "how", "equals": "delete" }, "label": "Delete 341 GB", "danger": true },
-        ],
-        "fields": [
-            { "type": "info", "text": "This whole folder and everything in it:" },
-            { "type": "paths", "rows": [{ "path": "/Users/test/Documents/GAMES/slavic_castles", "size": "341 GB" }] },
-            { "type": "info", "text": "It has a git repository: unpushed commits and uncommitted changes go with it." },
-            { "id": "how", "type": "radio", "label": "How",
-              "options": [["trash", "Move to Trash"], ["delete", "Delete permanently"]], "default": "delete" },
-        ],
-    }))
-    .expect("form");
-    let mut state = super::form::FormState::new(form, None);
-    let mut harness = snapshot_harness(egui::vec2(520.0, 260.0), move |ui| {
-        state.ui(ui, "Remove");
-    });
-    harness.run_steps(4);
-    harness.snapshot("plugin_remove_confirmation");
-}
-
 /// Plugins write these specs in Lua, so their keys are a public API: this reads
 /// everything `docs/plugins.md` documents, through the same conversion the host uses.
 #[test]
 fn documented_form_and_table_keys_keep_working() {
     use mlua::LuaSerdeExt as _;
     let lua = mlua::Lua::new();
-    let form: super::form::Form = lua
+    let form: dirfleet_core::plugins::Form = lua
         .from_value(
             lua.load(
                 r#"{
@@ -1600,7 +1454,7 @@ fn documented_form_and_table_keys_keep_working() {
     assert_eq!(form.fields[1].rows[0].size.as_deref(), Some("1 GB"));
     assert_eq!(form.fields[1].rows[1].path, "/a/c");
 
-    let spec: super::table::TableSpec = lua
+    let spec: dirfleet_core::plugins::TableSpec = lua
         .from_value(
             lua.load(
                 r#"{
@@ -1620,11 +1474,11 @@ fn documented_form_and_table_keys_keep_working() {
         )
         .expect("table");
     spec.check().expect("valid table");
-    let table = super::table::TableView::new(spec);
+    let table = dirfleet_core::plugins::Table::new(spec);
     assert!(table.has_row(Path::new("/a/b")));
     assert_eq!(table.refresh_action(), Some("my.name.measure"));
 
-    let update: super::table::RowUpdate = lua
+    let update: dirfleet_core::plugins::RowUpdate = lua
         .from_value(
             lua.load(
                 r#"{ path = "/a/b", cells = { size = 1 }, clear = { "when" }, remove = false }"#,
@@ -1642,7 +1496,8 @@ fn documented_form_and_table_keys_keep_working() {
     ] {
         let value = lua.load(spec).eval::<Value>().expect("lua");
         assert!(
-            lua.from_value::<super::form::Form>(value).is_err(),
+            lua.from_value::<dirfleet_core::plugins::Form>(value)
+                .is_err(),
             "{spec}"
         );
     }
@@ -1650,5 +1505,8 @@ fn documented_form_and_table_keys_keep_working() {
         .load(r#"{ title = "t", columns = {}, colour = "red" }"#)
         .eval::<Value>()
         .expect("lua");
-    assert!(lua.from_value::<super::table::TableSpec>(value).is_err());
+    assert!(
+        lua.from_value::<dirfleet_core::plugins::TableSpec>(value)
+            .is_err()
+    );
 }

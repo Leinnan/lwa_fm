@@ -325,7 +325,7 @@ fn run_with_capture(
             Ok(None) => match lines.recv_timeout(Duration::from_millis(15)) {
                 Ok(line) => take_line(line, &mut stdout),
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    thread::sleep(Duration::from_millis(15))
+                    thread::sleep(Duration::from_millis(15));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             },

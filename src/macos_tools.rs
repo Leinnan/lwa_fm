@@ -4,7 +4,7 @@
 
 use crate::helper::DetachedSpawn;
 use anyhow::Context;
-pub use dirfleet_effects::access::{app_bundle, has_full_disk_access, relaunch_after_exit};
+pub use dirfleet_effects::access::has_full_disk_access;
 use objc2::{AnyThread, MainThreadMarker, rc::Retained};
 use objc2_app_kit::{
     NSBitmapImageFileType, NSBitmapImageRep, NSModalResponseOK, NSOpenPanel, NSWorkspace,

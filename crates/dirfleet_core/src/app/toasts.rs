@@ -27,6 +27,12 @@ pub struct ToastView {
     pub id: u64,
     pub text: String,
     pub kind: ToastKind,
+    /// Said only by the core: a plugin's, about plugins, how a file
+    /// operation went, or the media service's. Rust shells that say other things themselves show
+    /// these. Never serialized.
+    #[serde(skip)]
+    #[facet(skip)]
+    pub core_only: bool,
 }
 
 #[derive(Default)]
@@ -55,13 +61,51 @@ impl DirFleet {
         kind: ToastKind,
         text: impl Into<String>,
     ) -> Command<Effect, Event> {
+        Self::add_toast(model, kind, text.into(), false)
+    }
+
+    /// As [`Self::toast`], for what plugins say and what is said of them.
+    pub(super) fn plugin_toast(
+        model: &mut Model,
+        kind: ToastKind,
+        text: impl Into<String>,
+    ) -> Command<Effect, Event> {
+        Self::add_toast(model, kind, text.into(), true)
+    }
+
+    /// As [`Self::toast`], for what the media service says (`FFmpeg` being
+    /// fetched, say), which no shell says itself.
+    pub(super) fn media_toast(
+        model: &mut Model,
+        kind: ToastKind,
+        text: impl Into<String>,
+    ) -> Command<Effect, Event> {
+        Self::add_toast(model, kind, text.into(), true)
+    }
+
+    /// As [`Self::toast`], for how a file operation went.
+    pub(super) fn file_op_toast(
+        model: &mut Model,
+        kind: ToastKind,
+        text: impl Into<String>,
+    ) -> Command<Effect, Event> {
+        Self::add_toast(model, kind, text.into(), true)
+    }
+
+    fn add_toast(
+        model: &mut Model,
+        kind: ToastKind,
+        text: String,
+        core_only: bool,
+    ) -> Command<Effect, Event> {
         let toasts = &mut model.toasts;
         toasts.next_id += 1;
         let id = toasts.next_id;
         toasts.shown.push(ToastView {
             id,
-            text: text.into(),
+            text,
             kind,
+            core_only,
         });
         let excess = toasts.shown.len().saturating_sub(MAX_TOASTS);
         toasts.shown.drain(..excess);

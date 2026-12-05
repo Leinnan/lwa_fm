@@ -9,7 +9,7 @@ use super::{
     top_bottom::TopDisplayPathPart,
     ui::{self, Palette},
 };
-use crate::{helper::DataHolder as _, locations::Locations};
+use crate::locations::Locations;
 use egui::{Response, Ui, text::LayoutJob};
 use egui_mev_widgets::fit;
 use lucide_icons::Icon;
@@ -218,9 +218,9 @@ pub fn show(ui: &mut Ui, tab: &TabData) {
     }
 }
 
-fn navigate(path: &str, new_tab: bool) {
+fn navigate(ctx: &egui::Context, path: &str, new_tab: bool) {
     if let Some(action) = ActionToPerform::path_from_str(path, new_tab) {
-        action.schedule();
+        action.schedule(ctx);
     }
 }
 
@@ -238,7 +238,7 @@ fn crumb_button(ui: &mut Ui, crumb: &Crumb, job: LayoutJob) -> Response {
     let new_tab =
         response.middle_clicked() || (response.clicked() && ui.input(|i| i.modifiers.command));
     if response.clicked() || new_tab {
-        navigate(&crumb.path, new_tab);
+        navigate(ui.ctx(), &crumb.path, new_tab);
     }
     super::file_ops::folder_drop_target(ui, &response, Path::new(&crumb.path));
     let part = TopDisplayPathPart {
@@ -248,7 +248,7 @@ fn crumb_button(ui: &mut Ui, crumb: &Crumb, job: LayoutJob) -> Response {
     response.context_menu(|ui| {
         super::top_bottom::breadcrumb_menu_entry(ui, &part);
         ui.separator();
-        let favorites = ui.data_get_persisted::<Locations>().unwrap_or_default();
+        let favorites = Locations::favorites(ui.ctx());
         super::menus::folder_actions(ui, Path::new(&part.path), &favorites, false);
     });
     response
@@ -286,7 +286,7 @@ fn chevron(ui: &mut Ui, tab: &TabData, parent: &Crumb, next: Option<&Crumb>) {
                 tab: tab.id.number(),
                 path: parent.path.clone(),
             }))
-            .schedule();
+            .schedule(ui.ctx());
         }
         let Some(children) = ui.data(|data| data.get_temp::<Children>(children_id)) else {
             ui.weak("…");
@@ -303,7 +303,7 @@ fn chevron(ui: &mut Ui, tab: &TabData, parent: &Crumb, next: Option<&Crumb>) {
                     let on = next.is_some_and(|next| Path::new(&next.path) == path.as_path());
                     if ui.add(egui::Button::selectable(on, name)).clicked() {
                         TabAction::ChangePaths(crate::app::dock::existing_dir(path.clone()))
-                            .schedule_tab(tab.id);
+                            .schedule_tab(ui.ctx(), tab.id);
                         ui.close();
                     }
                 }
@@ -359,7 +359,7 @@ fn folder_list(ui: &mut Ui, folders: &[Crumb]) {
         let new_tab =
             response.middle_clicked() || (response.clicked() && ui.input(|i| i.modifiers.command));
         if response.clicked() || new_tab {
-            navigate(&crumb.path, new_tab);
+            navigate(ui.ctx(), &crumb.path, new_tab);
             ui.close();
         }
     }

@@ -117,5 +117,9 @@ profiling = ["dep:puffin"]
 [dev-dependencies]
 tempfile = "3"
 
+[[test]]
+name = "bundled_plugins"
+required-features = ["plugins"]
+
 [lints]
 workspace = true

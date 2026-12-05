@@ -14,7 +14,7 @@ use crate::history::HistoryEntry;
 use crate::ids::TabId;
 
 /// The key the Trash's own view is kept under among folder views.
-pub(super) const TRASH_VIEW: &str = ":trash";
+pub const TRASH_VIEW: &str = ":trash";
 
 /// List the Trash, sorted and filtered for display.
 #[derive(Clone, Debug, PartialEq, Eq)]

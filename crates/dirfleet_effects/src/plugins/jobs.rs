@@ -7,7 +7,7 @@
 
 use super::permissions::PermissionSet;
 use super::sandbox::{self, JobLink};
-use super::{CallContext, JobEvent, PluginCode, PluginMsg, send};
+use super::{CallContext, JobEvent, PluginCode, PluginEnv, PluginMsg};
 use mlua::{LuaSerdeExt as _, Table, Value};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +20,8 @@ pub struct JobSpec {
     pub context: CallContext,
     pub per_item: bool,
     pub cancel: Arc<AtomicBool>,
+    /// Where the job reports.
+    pub env: PluginEnv,
 }
 
 /// How one call went.
@@ -47,11 +49,12 @@ fn item_result(value: &Value) -> ItemResult {
 pub fn spawn(spec: JobSpec) {
     let name = format!("plugin job {}", spec.code.id());
     let id = spec.id;
+    let env = spec.env.clone();
     let spawned = std::thread::Builder::new()
         .name(name)
         .spawn(move || run(spec));
     if let Err(error) = spawned {
-        send(PluginMsg::Job {
+        env.send(PluginMsg::Job {
             id,
             event: JobEvent::Finished {
                 done: 0,
@@ -73,9 +76,10 @@ fn run(spec: JobSpec) {
         context,
         per_item,
         cancel,
+        env,
     } = spec;
     let finish = |done, skipped, failures: Vec<String>| {
-        send(PluginMsg::Job {
+        env.send(PluginMsg::Job {
             id,
             event: JobEvent::Finished {
                 done,
@@ -89,7 +93,8 @@ fn run(spec: JobSpec) {
         &code,
         permissions,
         Arc::clone(&cancel),
-        Some(JobLink::new(id)),
+        Some(JobLink::new(id, env.clone())),
+        env.clone(),
     ) {
         Ok(vm) => vm,
         Err(error) => {

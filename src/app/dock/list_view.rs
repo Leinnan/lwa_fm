@@ -1,15 +1,15 @@
 //! Details (list) view of a tab: virtualized rows, column header and row interaction.
-use super::columns::{CELL_PADDING, Column, ListColumns};
+use super::columns::{CELL_PADDING, COLUMN_MAX_WIDTH, COLUMN_MIN_WIDTH, Column, ListColumns};
 use super::{
     MyTabViewer, RowResult, SIZES_POOL, ScrollRequest, TIME_POOL, TabData, ViewHeader,
     draw_cursor_ring, ensure_text_cache_style, file_name_galley, highlighted_name_galley,
     populate_sizes_pool, populate_time_pool, text_fit,
 };
 use crate::app::Sort;
+use crate::app::assets::IconSizeExt as _;
 use crate::app::commands::ActionToPerform;
 use crate::app::directory_view_settings::DirectoryViewSettings;
 use crate::data::files::EntryRef;
-use crate::helper::DataHolder;
 use egui::{Color32, CornerRadius, FontId, Galley, Id, Layout, Sense, Ui, Vec2};
 use egui_taffy::TuiBuilderLogic;
 use egui_taffy::taffy;
@@ -101,7 +101,7 @@ impl MyTabViewer<'_> {
             weak: ui.visuals().weak_text_color(),
         };
         let row_height = crate::app::ui::control_height(ui);
-        let mut columns: ListColumns = ui.data_get_persisted().unwrap_or_default();
+        let columns: &ListColumns = self.list_columns;
         let core_cells = self.core_cells.get(&tab.id);
         let mut layout = columns.layout(ui.available_width(), with_folder);
         // A content search's matching lines follow the names (and folders).
@@ -124,11 +124,11 @@ impl MyTabViewer<'_> {
             })
             .collect();
 
-        let entries_len = tab.visible_entries.len();
+        let entries_len = tab.rows.order.len();
         // The core's group headings, while the rows are the core's own.
         let headings: Vec<(usize, String)> = core_cells
             .filter(|cells| {
-                Arc::ptr_eq(&cells.listing, &tab.listing) && cells.order_len == entries_len
+                Arc::ptr_eq(&cells.listing, &tab.rows.listing) && cells.order_len == entries_len
             })
             .map(|cells| {
                 cells
@@ -144,8 +144,7 @@ impl MyTabViewer<'_> {
         let heading_rows = tab.view.headings.clone();
         let line_of = |row: usize| crate::app::dock::line_of(&heading_rows, row);
         let at_line = |line: usize| crate::app::dock::row_or_heading(&heading_rows, line);
-        let view_settings: DirectoryViewSettings =
-            ui.data_get_path_or_persisted(&tab.current_path).data;
+        let view_settings = tab.view_settings();
         let mut events = HeaderEvents::default();
 
         let visuals = ui.visuals();
@@ -273,7 +272,7 @@ impl MyTabViewer<'_> {
                                                                     .unwrap_or(u32::MAX),
                                                             },
                                                         ))
-                                                        .schedule();
+                                                        .schedule(ui.ctx());
                                                     }
                                                 }
                                             });
@@ -341,7 +340,7 @@ impl MyTabViewer<'_> {
                                                     }
                                                     let core_row = core_cells.and_then(|core| {
                                                         let entry =
-                                                            tab.visible_entries.get(row_index)?;
+                                                            tab.rows.order.get(row_index)?;
                                                         core.rows.get(entry)
                                                     });
                                                     self.list_cell(
@@ -418,6 +417,16 @@ impl MyTabViewer<'_> {
                                             None,
                                         ))
                                     }
+                                    Some(ScrollRequest::Top(row)) => Some((
+                                        egui::Rect::from_min_size(
+                                            egui::pos2(
+                                                x,
+                                                (line_of(row) as f32).mul_add(pitch, content_top),
+                                            ),
+                                            egui::vec2(1.0, viewport.height()),
+                                        ),
+                                        Some(egui::Align::Min),
+                                    )),
                                     Some(ScrollRequest::Offset(offset)) => Some((
                                         egui::Rect::from_min_size(
                                             egui::pos2(x, content_top + offset),
@@ -447,7 +456,6 @@ impl MyTabViewer<'_> {
                     for (position, &(column, _)) in layout.iter().enumerate() {
                         let resize = resize_target(&layout, position);
                         let events = &mut events;
-                        let columns = &columns;
                         let view_settings = &view_settings;
                         tui.sticky([false, true].into())
                             .id(tid(("header", column, tab_id)))
@@ -522,29 +530,17 @@ impl MyTabViewer<'_> {
             tab.view.columns = 1;
         }
 
-        let columns_before = columns.clone();
-        if let Some((column, width)) = events.resize {
-            columns.set_width(column, width);
-        }
-        if let Some(column) = events.reset_width {
-            columns.reset_width(column);
-        }
-        if let Some(column) = events.toggle {
-            columns.toggle(column);
-        }
-        if events.reset_columns {
-            columns = ListColumns::default();
-        }
-        if columns != columns_before {
-            ui.data_set_persisted(columns);
+        for event in column_events(&events) {
+            crate::app::commands::ActionToPerform::CoreEvent(Box::new(event)).schedule(ui.ctx());
         }
         if let Some(new_sort) = events.sort {
-            let mut settings: DirectoryViewSettings =
-                ui.data_get_path_or_persisted(&tab.current_path).data;
+            let mut settings = tab.view_settings();
             settings.change_sort(new_sort);
-            ui.data_set_path(&tab.current_path, settings);
-
-            ActionToPerform::ViewSettingsChanged(crate::app::DataSource::Local).schedule();
+            crate::app::directory_view_settings::change_folder_view(
+                ui.ctx(),
+                tab,
+                settings.applied_to(tab.folder_view),
+            );
         }
         self.quick_look_ui(ui.ctx(), tab);
     }
@@ -565,7 +561,7 @@ impl MyTabViewer<'_> {
         (line >= 0.0)
             .then(|| tab.view.row_at_line(line as usize))
             .flatten()
-            .filter(|&row| row < tab.visible_entries.len())
+            .filter(|&row| row < tab.rows.order.len())
     }
 
     /// The contents of one cell, inside its padding.
@@ -885,6 +881,22 @@ fn header_cell_background(
         egui::Rangef::new(rect.top() + inset, rect.bottom() - inset),
         separator_stroke,
     );
+}
+
+/// What the header's drags and menu ask the core to change.
+fn column_events(events: &HeaderEvents) -> Vec<dirfleet_core::app::Event> {
+    use dirfleet_core::app::Event;
+    let resize = events.resize.map(|(column, width)| Event::SetColumnWidth {
+        column,
+        width: width.clamp(COLUMN_MIN_WIDTH, COLUMN_MAX_WIDTH).round() as u32,
+    });
+    let reset = events.reset_width.map(|column| Event::SetColumnWidth {
+        column,
+        width: column.default_width() as u32,
+    });
+    let toggle = events.toggle.map(|column| Event::ToggleColumn { column });
+    let all = events.reset_columns.then_some(Event::ResetColumns);
+    [resize, reset, toggle, all].into_iter().flatten().collect()
 }
 
 /// The header's context menu: show or hide columns, reset their widths.

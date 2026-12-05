@@ -15,24 +15,57 @@ use dirfleet_core::app::{
 use super::jobs::{self, JobSpec};
 use super::permissions::PermissionSet;
 use super::runtime::Worker;
-use super::{JobEvent, PluginCode, PluginMsg, Source, discovery};
+use super::{JobEvent, PluginCode, PluginDirs, PluginEnv, PluginMsg, Source, discovery};
 
 /// How long a plugin folder rests after a change before it is reloaded.
 const RELOAD_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(300);
 
+type Outlet = Mutex<Option<Box<dyn Fn(PluginMsg) + Send + Sync>>>;
+
 /// Plugins as of the last load, and the workers of the running ones.
-#[derive(Default)]
 pub struct PluginHandler {
     codes: Mutex<HashMap<String, Arc<PluginCode>>>,
     workers: Mutex<HashMap<String, Worker>>,
     /// Each running job's Cancel flag.
     jobs: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    /// What this handler's plugins run with: their messages go to `outlet`.
+    env: PluginEnv,
+    /// The core's message stream, once it asked for one. Messages sent
+    /// before that are dropped.
+    outlet: Arc<Outlet>,
+}
+
+impl Default for PluginHandler {
+    fn default() -> Self {
+        Self::new(PluginDirs::default())
+    }
+}
+
+impl PluginHandler {
+    /// A handler for plugins kept in `dirs`.
+    pub fn new(dirs: PluginDirs) -> Self {
+        let outlet: Arc<Outlet> = Arc::default();
+        let to = Arc::clone(&outlet);
+        let env = PluginEnv::new(dirs, move |message| {
+            if let Some(outlet) = to.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+                outlet(message);
+            }
+        });
+        Self {
+            codes: Mutex::default(),
+            workers: Mutex::default(),
+            jobs: Mutex::default(),
+            env,
+            outlet,
+        }
+    }
 }
 
 /// Every plugin: the user's folders first; a user plugin with a bundled
 /// plugin's id replaces it, and two user plugins can't share an id.
-fn find() -> PluginsFound {
-    let (user, broken) = discovery::plugins_dir()
+fn find(env: &PluginEnv) -> PluginsFound {
+    let (user, broken) = env
+        .plugins_dir()
         .map(|dir| {
             discovery::prepare_dir(&dir);
             discovery::scan(&dir)
@@ -73,10 +106,14 @@ fn find() -> PluginsFound {
         .then(crate::media::video::installed_ffmpeg)
         .flatten()
         .map(|path| path.to_string_lossy().into_owned());
+    let folder = env
+        .plugins_dir()
+        .map(|dir| dir.to_string_lossy().into_owned());
     PluginsFound {
         plugins,
         broken,
         ffmpeg,
+        folder,
     }
 }
 
@@ -88,7 +125,7 @@ impl PluginHandler {
     {
         let handler = Arc::clone(self);
         std::thread::spawn(move || {
-            let found = find();
+            let found = find(&handler.env);
             *handler.codes.lock().unwrap_or_else(PoisonError::into_inner) = found
                 .plugins
                 .iter()
@@ -114,7 +151,10 @@ impl PluginHandler {
                 if let Some(code) = code {
                     let permissions = PermissionSet::from_manifest(&code.manifest.permissions);
                     // The old worker, if any, ends as it drops.
-                    workers.insert(id.clone(), Worker::spawn(code, permissions, *generation));
+                    workers.insert(
+                        id.clone(),
+                        Worker::spawn(code, permissions, *generation, self.env.clone()),
+                    );
                 }
             }
             PluginControl::Stop { id } => {
@@ -139,7 +179,7 @@ impl PluginHandler {
                     .get(id)
                     .cloned();
                 let Some(code) = code else {
-                    super::send(PluginMsg::Job {
+                    self.env.send(PluginMsg::Job {
                         id: *job,
                         event: JobEvent::Finished {
                             done: 0,
@@ -163,6 +203,7 @@ impl PluginHandler {
                     context: context.clone(),
                     per_item: *per_item,
                     cancel,
+                    env: self.env.clone(),
                 });
             }
             PluginControl::CancelJob { job } => {
@@ -180,12 +221,12 @@ impl PluginHandler {
 
     /// Reports each plugin folder whose files change, once they rest for a
     /// moment, as egui's host does; for as long as the core is there.
-    pub fn watch<R>(mut request: CruxRequest<WatchPlugins>, sink: Weak<R>)
+    pub fn watch<R>(&self, mut request: CruxRequest<WatchPlugins>, sink: Weak<R>)
     where
         R: ResolveSink<WatchPlugins> + Send + Sync + 'static,
     {
         use notify::Watcher as _;
-        let Some(dir) = discovery::plugins_dir() else {
+        let Some(dir) = self.env.plugins_dir() else {
             return;
         };
         discovery::prepare_dir(&dir);
@@ -270,24 +311,25 @@ impl PluginHandler {
     {
         let request = Mutex::new(request);
         let handler = Arc::downgrade(self);
-        super::set_sink(move |message| {
-            if let PluginMsg::Job {
-                id,
-                event: JobEvent::Finished { .. },
-            } = &message
-                && let Some(handler) = handler.upgrade()
-            {
-                handler
-                    .jobs
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(id);
-            }
-            let Some(sink) = sink.upgrade() else {
-                return;
-            };
-            let mut request = request.lock().unwrap_or_else(PoisonError::into_inner);
-            let _ = sink.resolve_request(&mut request, PluginNotice(message));
-        });
+        *self.outlet.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(Box::new(move |message| {
+                if let PluginMsg::Job {
+                    id,
+                    event: JobEvent::Finished { .. },
+                } = &message
+                    && let Some(handler) = handler.upgrade()
+                {
+                    handler
+                        .jobs
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(id);
+                }
+                let Some(sink) = sink.upgrade() else {
+                    return;
+                };
+                let mut request = request.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = sink.resolve_request(&mut request, PluginNotice(message));
+            }));
     }
 }

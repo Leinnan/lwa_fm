@@ -36,9 +36,11 @@ impl Step {
 
 /// How a search changed, in words: "type “report”", "add filter ext:pdf".
 pub(super) fn describe(before: Option<&Search>, after: Option<&Search>) -> String {
+    let opened = Search::default();
     let (before, after) = match (before, after) {
-        (None, Some(after)) if after.value.is_empty() => return "open search".to_owned(),
-        (None, Some(after)) => return format!("type \u{201c}{}\u{201d}", after.value),
+        (None, Some(after)) if !after.has_query() => return "open search".to_owned(),
+        // A search opened with a query says what the query did.
+        (None, Some(after)) => (&opened, after),
         (Some(_), None) => return "close search".to_owned(),
         (Some(before), Some(after)) => (before, after),
         (None, None) => return "search".to_owned(),

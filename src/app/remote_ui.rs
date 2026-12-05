@@ -8,8 +8,8 @@ use super::App;
 use super::commands::{ActionToPerform, ModalWindow};
 use super::ui::{self, DialogButton};
 
-fn send(event: Event) {
-    ActionToPerform::CoreEvent(Box::new(event)).schedule();
+fn send(ctx: &egui::Context, event: Event) {
+    ActionToPerform::CoreEvent(Box::new(event)).schedule(ctx);
 }
 
 /// The saved connection a place is on, when it is on a server.
@@ -36,16 +36,19 @@ pub fn servers(view: &dirfleet_core::app::ViewModel, window: u32) -> Vec<Sidebar
 /// Server… while the tab is on one.
 pub fn server_menu_items(ui: &mut Ui, tab: u32, shown: Option<&str>) {
     if ui.button("Connect to server…").clicked() {
-        send(Event::OpenConnect { tab, edit: None });
+        send(ui.ctx(), Event::OpenConnect { tab, edit: None });
         ui.close();
     }
     if let Some(id) = shown.and_then(connection_of)
         && ui.button("Edit this server…").clicked()
     {
-        send(Event::OpenConnect {
-            tab,
-            edit: Some(id),
-        });
+        send(
+            ui.ctx(),
+            Event::OpenConnect {
+                tab,
+                edit: Some(id),
+            },
+        );
         ui.close();
     }
 }
@@ -84,22 +87,28 @@ impl App {
             )
             .on_hover_text(&server.detail);
             if response.clicked() {
-                send(Event::Navigate {
-                    tab: tab.number(),
-                    path: server.path.clone(),
-                });
+                send(
+                    ui.ctx(),
+                    Event::Navigate {
+                        tab: tab.number(),
+                        path: server.path.clone(),
+                    },
+                );
             }
             let id = connection_of(&server.path).unwrap_or_default();
             response.context_menu(|ui| {
                 if server.eject.is_some() && ui.button("Disconnect").clicked() {
-                    send(Event::DisconnectServer { id: id.clone() });
+                    send(ui.ctx(), Event::DisconnectServer { id: id.clone() });
                     ui.close();
                 }
                 if ui.button("Edit server…").clicked() {
-                    send(Event::OpenConnect {
-                        tab: tab.number(),
-                        edit: Some(id.clone()),
-                    });
+                    send(
+                        ui.ctx(),
+                        Event::OpenConnect {
+                            tab: tab.number(),
+                            edit: Some(id.clone()),
+                        },
+                    );
                     ui.close();
                 }
             });
@@ -109,7 +118,7 @@ impl App {
     /// Draws the core's Connect dialog.
     pub(crate) fn connect_ui(&mut self, ctx: &Context) {
         let Some(view) = self.tabs.core_view().connect.clone() else {
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
             return;
         };
         let secret_id = egui::Id::unique("connect_secret");
@@ -203,7 +212,7 @@ impl App {
         }
         if ends {
             ctx.data_mut(|data| data.remove::<(String, bool)>(secret_id));
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
         } else {
             ctx.data_mut(|data| data.insert_temp(secret_id, (secret, remember)));
         }
@@ -212,7 +221,7 @@ impl App {
     /// Asks whether a server showing a key nobody accepted is the right one.
     pub(crate) fn host_key_ui(&mut self, ctx: &Context) {
         let Some(view) = self.tabs.core_view().host_key.clone() else {
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
             return;
         };
         let mut answer = None;
@@ -242,7 +251,7 @@ impl App {
         }
         if let Some(accept) = answer {
             self.tabs.send_to_core(Event::AcceptHostKey { accept });
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
         }
     }
 }
@@ -250,7 +259,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::commands::COMMANDS_QUEUE;
     use crate::app::dock::{TabData, Workspace};
     use std::path::PathBuf;
 
@@ -266,7 +274,6 @@ mod tests {
     #[test]
     fn a_server_is_connected_to_from_the_core_s_dialog_and_kept_in_the_sidebar() {
         let _guard = egui_mev_test::snapshot_lock();
-        while COMMANDS_QUEUE.pop().is_some() {}
         let here = std::env::temp_dir();
         let mut app = App {
             tabs: Workspace::from_tabs(vec![TabData::from_path(&here)]),
@@ -277,7 +284,7 @@ mod tests {
         let tab = app.tabs.get_current_index().expect("tab").number();
 
         // As the toolbar's Connect to server… does.
-        send(Event::OpenConnect { tab, edit: None });
+        send(&ctx, Event::OpenConnect { tab, edit: None });
         run(&mut app, &ctx, "asked", &|app| {
             app.display_modal == Some(ModalWindow::Connect)
         });
@@ -310,13 +317,12 @@ mod tests {
         assert_eq!(servers, ["Nowhere"]);
         app.tabs.send_to_core(Event::CancelConnect);
         assert!(app.tabs.core_view().connect.is_none());
-        while COMMANDS_QUEUE.pop().is_some() {}
     }
 
     /// The names the current tab lists, sorted.
     fn names(app: &mut App) -> Vec<String> {
         let tab = app.tabs.get_current_tab().expect("tab");
-        let mut names: Vec<String> = (0..tab.visible_entries.len())
+        let mut names: Vec<String> = (0..tab.rows.order.len())
             .filter_map(|row| tab.entry_at(row).map(|entry| entry.file_name.to_owned()))
             .collect();
         names.sort();
@@ -325,13 +331,14 @@ mod tests {
 
     fn select(app: &mut App, ctx: &Context, wanted: &[&str]) {
         let tab = app.tabs.get_current_tab().expect("tab");
-        let rows: Vec<usize> = (0..tab.visible_entries.len())
+        let rows: Vec<usize> = (0..tab.rows.order.len())
             .filter(|&row| {
                 tab.entry_at(row)
                     .is_some_and(|entry| wanted.contains(&entry.file_name))
             })
             .collect();
-        tab.selection.set_rows(rows);
+        let id = tab.id;
+        app.tabs.select_rows(id, rows);
         app.drain_command_queue(ctx);
     }
 
@@ -351,7 +358,6 @@ mod tests {
     #[allow(clippy::too_many_lines, reason = "one story, told in order")]
     fn a_real_server_is_trusted_browsed_copied_to_and_from_changed_and_forgotten() {
         let _guard = egui_mev_test::snapshot_lock();
-        while COMMANDS_QUEUE.pop().is_some() {}
         let root = std::env::temp_dir()
             .canonicalize()
             .expect("temp dir")
@@ -377,7 +383,7 @@ mod tests {
         let tab = app.tabs.get_current_index().expect("tab").number();
 
         // Connect: the server's key is asked about in egui's dialog first.
-        send(Event::OpenConnect { tab, edit: None });
+        send(&ctx, Event::OpenConnect { tab, edit: None });
         run(&mut app, &ctx, "asked", &|app| {
             app.display_modal == Some(ModalWindow::Connect)
         });
@@ -436,7 +442,7 @@ mod tests {
                 .map(|entry| entry.to_entry())
                 .expect("entry")
         };
-        crate::app::dock::MyTabViewer::activate_entry_for_test(&docs, tab);
+        crate::app::dock::MyTabViewer::activate_entry_for_test(&ctx, &docs, tab);
         run(&mut app, &ctx, "in docs", &|app| {
             shown(app).ends_with("/docs") && names(app).is_empty()
         });
@@ -479,7 +485,7 @@ mod tests {
         });
 
         // Disconnected, then back with the kept password.
-        send(Event::DisconnectServer { id: id.clone() });
+        send(&ctx, Event::DisconnectServer { id: id.clone() });
         app.drain_command_queue(&ctx);
         assert_eq!(saved(&app), [("Test server".to_owned(), false)]);
         app.tabs.send_to_core(Event::Navigate {
@@ -499,7 +505,6 @@ mod tests {
                 to: from.with_file_name("uploaded.txt"),
                 from,
             },
-            crate::app::file_ops::AfterOp::Select,
         );
         run(&mut app, &ctx, "renamed there", &|app| {
             served.join("uploaded.txt").is_file() && names(app).contains(&"uploaded.txt".to_owned())
@@ -510,11 +515,7 @@ mod tests {
             std::fs::read_dir(&served).map_or(0, Iterator::count) == 4
         });
         let parent = PathBuf::from(&top);
-        app.submit_file_op(
-            &ctx,
-            crate::fileops::FileOp::NewFolder { parent },
-            crate::app::file_ops::AfterOp::Nothing,
-        );
+        app.submit_file_op(&ctx, crate::fileops::FileOp::NewFolder { parent });
         run(&mut app, &ctx, "a new folder there", &|_| {
             std::fs::read_dir(&served).map_or(0, Iterator::count) == 5
         });
@@ -526,23 +527,26 @@ mod tests {
         run(&mut app, &ctx, "asked first", &|app| {
             app.display_modal == Some(ModalWindow::ConfirmDelete)
         });
-        assert!(app.pending_delete.permanent, "a server has no Trash");
+        assert_eq!(
+            app.pending_delete.removal,
+            crate::app::file_ops::Removal::Delete,
+            "a server has no Trash"
+        );
         let paths = std::mem::take(&mut app.pending_delete.paths);
         app.display_modal = None;
-        app.submit_file_op(
-            &ctx,
-            crate::fileops::FileOp::Delete(paths),
-            crate::app::file_ops::AfterOp::Nothing,
-        );
+        app.submit_file_op(&ctx, crate::fileops::FileOp::Delete(paths));
         run(&mut app, &ctx, "deleted there", &|_| {
             !served.join("uploaded.txt").exists()
         });
 
         // Edited, then removed.
-        send(Event::OpenConnect {
-            tab,
-            edit: Some(id.clone()),
-        });
+        send(
+            &ctx,
+            Event::OpenConnect {
+                tab,
+                edit: Some(id.clone()),
+            },
+        );
         run(&mut app, &ctx, "editing", &|app| {
             app.tabs
                 .core_view()
@@ -562,6 +566,5 @@ mod tests {
         app.tabs.send_to_core(Event::CancelConnect);
         assert_eq!(saved(&app), []);
         let _ = std::fs::remove_dir_all(&root);
-        while COMMANDS_QUEUE.pop().is_some() {}
     }
 }

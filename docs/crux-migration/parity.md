@@ -10,6 +10,13 @@ The item-by-item record is [`parity.toml`](parity.toml), checked by
 comparison it was built from, written on 2026-11-08 at `5a9ac7c`, before the
 P0 groundwork (windows, an Open Folder picker and saved windows in the core).
 
+**Since (2026-12-03):** the egui app runs on the core too. It starts the
+core with the same `Started` event as the native shells and draws from its
+view model; `just parity` counts the features whose egui code is gone
+(`egui_on_core`, each with an egui test and the deleted code named in
+`egui_removed`): 175 of 286 at this date, by area in its output. The
+"today" table below is the 2026-11-08 picture and is kept as written.
+
 ## Where each app stands today
 
 | | egui app | Mac app |

@@ -173,16 +173,35 @@ impl DirFleet {
                 if terminal_changed {
                     return render().and(started).and(Self::check_terminal(model));
                 }
-                return render().and(started);
+                render().and(started)
             }
             Event::RestoreDefaultSettings => {
                 model.settings = Settings::default();
                 model.default_view = FolderView::default();
-                return render().and(Self::pump(model));
+                let shown = Self::follow_folder_defaults(model);
+                render().and(Self::pump(model)).and(shown)
             }
-            Event::SetFolderDefaults { view } => model.default_view = view,
-            _ => return Command::done(),
+            Event::SetFolderDefaults { view } => {
+                model.default_view = view;
+                render().and(Self::follow_folder_defaults(model))
+            }
+            _ => Command::done(),
         }
-        render()
+    }
+
+    /// Shows the folder defaults in the tabs of folders without a view of
+    /// their own.
+    fn follow_folder_defaults(model: &mut Model) -> Command<Effect, Event> {
+        let keys: std::collections::BTreeSet<String> = model
+            .tabs
+            .values()
+            .filter_map(super::Tab::view_key)
+            .filter(|key| !model.folder_views.contains_key(key))
+            .collect();
+        let shown: Vec<_> = keys
+            .iter()
+            .map(|key| Self::follow_folder_view(model, key))
+            .collect();
+        Command::all(shown)
     }
 }

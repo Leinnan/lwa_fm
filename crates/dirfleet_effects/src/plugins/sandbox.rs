@@ -58,11 +58,14 @@ pub struct JobLink {
     pub scale: Cell<f32>,
     pub label: RefCell<String>,
     pub last_report: Cell<Option<Instant>>,
+    /// Where the progress goes.
+    pub env: super::PluginEnv,
 }
 
 impl JobLink {
-    pub const fn new(id: u64) -> Self {
+    pub const fn new(id: u64, env: super::PluginEnv) -> Self {
         Self {
+            env,
             id,
             base: Cell::new(0.0),
             scale: Cell::new(1.0),
@@ -86,7 +89,7 @@ impl JobLink {
             return;
         }
         self.last_report.set(Some(now));
-        super::send(super::PluginMsg::Job {
+        self.env.send(super::PluginMsg::Job {
             id: self.id,
             event: super::JobEvent::Progress {
                 fraction: fraction
@@ -106,6 +109,8 @@ pub struct Services {
     pub cancel: Arc<AtomicBool>,
     pub budget: Rc<Budget>,
     pub job: Option<JobLink>,
+    /// Where messages go and where storage is kept.
+    pub env: super::PluginEnv,
 }
 
 /// The native path for the current call. Lua's display strings can be lossy.
@@ -140,6 +145,7 @@ pub fn create(
     permissions: PermissionSet,
     cancel: Arc<AtomicBool>,
     job: Option<JobLink>,
+    env: super::PluginEnv,
 ) -> Result<Vm, String> {
     let lua = Lua::new_with(
         StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8 | StdLib::COROUTINE,
@@ -178,6 +184,7 @@ pub fn create(
         cancel: Arc::clone(&cancel),
         budget: Rc::clone(&budget),
         job,
+        env,
     });
     restrict_globals(&lua, code).map_err(|error| error.to_string())?;
     super::api::install(&lua).map_err(|error| error.to_string())?;
@@ -400,6 +407,12 @@ impl Vm {
         Ok(table)
     }
 
+    /// Hands a message to the host this plugin runs for.
+    pub fn send(&self, message: super::PluginMsg) {
+        let env = self.services().env.clone();
+        env.send(message);
+    }
+
     fn services(&self) -> mlua::AppDataRef<'_, Services> {
         self.lua
             .app_data_ref::<Services>()
@@ -515,6 +528,7 @@ pub mod tests {
             PermissionSet::from_manifest(&permissions),
             Arc::default(),
             None,
+            crate::plugins::PluginEnv::detached(),
         )
         .expect("vm")
     }
@@ -549,7 +563,14 @@ pub mod tests {
             &[],
             &[("lib/args.lua", "return { answer = 42 }")],
         );
-        let vm = create(&code, PermissionSet::default(), Arc::default(), None).expect("vm");
+        let vm = create(
+            &code,
+            PermissionSet::default(),
+            Arc::default(),
+            None,
+            crate::plugins::PluginEnv::detached(),
+        )
+        .expect("vm");
         assert_eq!(vm.module.get::<i64>("value").expect("value"), 42);
         assert!(vm.lua.load("require('../secret')").exec().is_err());
         assert!(vm.lua.load("require('missing')").exec().is_err());
@@ -583,14 +604,26 @@ pub mod tests {
     #[test]
     fn main_must_return_a_table_and_errors_are_described() {
         let plugin = code("return 5", &[]);
-        let error = create(&plugin, PermissionSet::default(), Arc::default(), None)
-            .err()
-            .expect("not a table");
+        let error = create(
+            &plugin,
+            PermissionSet::default(),
+            Arc::default(),
+            None,
+            crate::plugins::PluginEnv::detached(),
+        )
+        .err()
+        .expect("not a table");
         assert!(error.contains("must return a table"), "{error}");
         let plugin = code("local x = = 1", &[]);
-        let error = create(&plugin, PermissionSet::default(), Arc::default(), None)
-            .err()
-            .expect("syntax");
+        let error = create(
+            &plugin,
+            PermissionSet::default(),
+            Arc::default(),
+            None,
+            crate::plugins::PluginEnv::detached(),
+        )
+        .err()
+        .expect("syntax");
         assert!(error.contains("main.lua:1"), "{error}");
     }
 

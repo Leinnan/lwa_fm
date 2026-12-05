@@ -1,58 +1,72 @@
 use crate::app::dock::{TabId, WindowId};
 use crate::app::{DataSource, dock::CurrentPath};
 use crossbeam::queue::SegQueue;
-use std::cell::Cell;
-use std::{
-    borrow::Cow,
-    fmt::Display,
-    path::{Path, PathBuf},
-    str::FromStr,
-};
+use std::sync::Arc;
+use std::{borrow::Cow, fmt::Display, path::PathBuf, str::FromStr};
 
-pub static COMMANDS_QUEUE: std::sync::LazyLock<CommandQueue> =
-    std::sync::LazyLock::new(CommandQueue::default);
+/// Where the context keeps its waiting actions.
+fn queue_id() -> egui::Id {
+    egui::Id::unique("dirfleet_commands")
+}
 
-thread_local! {
-    /// The window being drawn or handling a command on this thread.
-    static CURRENT_WINDOW: Cell<Option<WindowId>> = const { Cell::new(None) };
+/// Where the context keeps the window being drawn or handling a command.
+fn window_id() -> egui::Id {
+    egui::Id::unique("dirfleet_command_window")
+}
+
+/// The actions waiting for the app in `ctx`.
+fn queue(ctx: &egui::Context) -> Arc<CommandQueue> {
+    ctx.data_mut(|data| Arc::clone(data.get_temp_mut_or_default::<Arc<CommandQueue>>(queue_id())))
 }
 
 /// Runs `f` with commands scheduled meanwhile marked as coming from `window`.
-pub fn in_window<R>(window: WindowId, f: impl FnOnce() -> R) -> R {
-    let previous = CURRENT_WINDOW.replace(Some(window));
+pub fn in_window<R>(ctx: &egui::Context, window: WindowId, f: impl FnOnce() -> R) -> R {
+    let previous = ctx.data_mut(|data| {
+        let previous = data.get_temp::<WindowId>(window_id());
+        data.insert_temp(window_id(), window);
+        previous
+    });
     let result = f();
-    CURRENT_WINDOW.set(previous);
+    ctx.data_mut(|data| {
+        if let Some(previous) = previous {
+            data.insert_temp(window_id(), previous);
+        } else {
+            data.remove::<WindowId>(window_id());
+        }
+    });
     result
 }
 
-/// An action and the window it came from: `None` for background threads,
-/// whose actions name their tab.
+/// Leaves `action` for the app to do once this frame's drawing is done,
+/// as coming from the window being drawn.
+fn push(ctx: &egui::Context, action: ActionToPerform) {
+    let window = ctx.data(|data| data.get_temp::<WindowId>(window_id()));
+    queue(ctx).0.push(Queued { window, action });
+}
+
+/// The next action waiting in `ctx`, without its window, for tests.
+#[cfg(test)]
+pub fn pop(ctx: &egui::Context) -> Option<ActionToPerform> {
+    queue(ctx).0.pop().map(|queued| queued.action)
+}
+
+/// The next action waiting in `ctx`, with the window it came from.
+pub fn pop_queued(ctx: &egui::Context) -> Option<Queued> {
+    queue(ctx).0.pop()
+}
+
+/// An action and the window it came from: `None` when it was scheduled
+/// outside any window's drawing, and names its tab.
 #[derive(Debug)]
 pub struct Queued {
     pub window: Option<WindowId>,
     pub action: ActionToPerform,
 }
 
-/// Actions waiting for the UI thread. Each remembers the window that
-/// scheduled it, so "the active tab" means that window's active tab.
+/// Actions waiting for the app. Each remembers the window that scheduled
+/// it, so "the active tab" means that window's active tab.
 #[derive(Debug, Default)]
-pub struct CommandQueue(SegQueue<Queued>);
-
-impl CommandQueue {
-    pub fn push(&self, action: ActionToPerform) {
-        self.0.push(Queued {
-            window: CURRENT_WINDOW.get(),
-            action,
-        });
-    }
-    #[cfg(test)]
-    pub fn pop(&self) -> Option<ActionToPerform> {
-        self.0.pop().map(|queued| queued.action)
-    }
-    pub fn pop_queued(&self) -> Option<Queued> {
-        self.0.pop()
-    }
-}
+struct CommandQueue(SegQueue<Queued>);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ModalWindow {
@@ -119,29 +133,23 @@ impl Display for ModalWindow {
 pub enum TabAction {
     /// Change the current working path to the specified path.
     ChangePaths(CurrentPath),
-    /// Go back or forward to a history entry: its folder and its search.
-    Restore(crate::app::history::HistoryEntry),
     /// Request a refresh of the currently displayed files.
     RequestFilesRefresh,
     /// Force a full refresh: invalidates sled cache and re-reads from filesystem.
     ForceRefresh,
-    /// Request a sort of the currently displayed files.
-    FilesSort,
     /// `SearchInFavorites`
     SearchInFavorites(bool),
-    /// Search filter changed
-    FilterChanged,
 }
 
 impl TabAction {
-    pub fn schedule_tab(self, tab_id: TabId) {
-        COMMANDS_QUEUE.push(ActionToPerform::TabAction(
-            TabTarget::TabWithId(tab_id),
-            self,
-        ));
+    pub fn schedule_tab(self, ctx: &egui::Context, tab_id: TabId) {
+        push(
+            ctx,
+            ActionToPerform::TabAction(TabTarget::TabWithId(tab_id), self),
+        );
     }
-    pub fn schedule_active_tab(self) {
-        COMMANDS_QUEUE.push(ActionToPerform::TabAction(TabTarget::ActiveTab, self));
+    pub fn schedule_active_tab(self, ctx: &egui::Context) {
+        push(ctx, ActionToPerform::TabAction(TabTarget::ActiveTab, self));
     }
 }
 
@@ -181,9 +189,6 @@ pub enum ActionToPerform {
     /// Put the selected Recycle Bin rows back where they came from.
     RestoreTrashSelection,
 
-    /// Open the specified path in a terminal window.
-    OpenInTerminal(PathBuf),
-
     /// Toggles the modal window.
     ToggleModalWindow(ModalWindow),
     /// Closes the active modal window.
@@ -198,14 +203,8 @@ pub enum ActionToPerform {
     RemoveFromFavorites(Cow<'static, str>),
     /// Search filter changed
     ViewSettingsChanged(DataSource),
-    /// Open the specified path in the system's default application.
-    SystemOpen(Cow<'static, str>),
-    /// Open a shell script in its default application with its pane's directory.
-    OpenBashScript(dirfleet_core::app::BashScript),
     /// Run an app-wide command, the same one its keyboard shortcut runs.
     RunCommand(crate::app::keymap::Command),
-    /// Run a file operation on the background worker.
-    FileOp(crate::fileops::FileOp),
     /// Progress or completion reported by the file operation worker.
     /// Stop the file operation with this id.
     CancelFileOp(u64),
@@ -248,26 +247,9 @@ pub enum ActionToPerform {
         id: u64,
         to: usize,
     },
-    /// Eject (or disconnect) the drive mounted at this path. `force` skips
-    /// asking about file operations still running on it.
-    EjectDrive {
-        mount: PathBuf,
-        force: bool,
-    },
-    /// The background eject of a drive finished.
-    DriveEjected {
-        mount: PathBuf,
-        name: String,
-        result: Result<(), String>,
-    },
-    /// Start a plugin action (`<plugin id>.<action id>`): its form, or the
-    /// action itself. Empty targets and folder mean the active tab's.
-    RunPluginAction {
-        action: String,
-        context: crate::plugins::CallContext,
-    },
-    /// A message from a plugin's thread.
-    Plugin(Box<crate::plugins::PluginMsg>),
+    /// Run a plugin action in the active tab (its form, or the action
+    /// itself), asking first when it says to.
+    RunPluginAction(dirfleet_core::app::PluginActionView),
     /// Open the dialog choosing a video's thumbnail from its overview frames.
     SelectThumbnail(Box<crate::data::files::DirEntry>),
     /// Go back to the default thumbnail of a video.
@@ -278,20 +260,18 @@ pub enum ActionToPerform {
 }
 
 impl ActionToPerform {
-    pub(crate) fn open_file(path: String, folder: Option<&Path>) -> Self {
-        if cfg!(windows)
-            && dirfleet_core::Location::parse(&path).as_local().is_some()
-            && let Some(script) =
-                dirfleet_core::app::BashScript::from_path(Path::new(&path), folder)
-        {
-            return Self::OpenBashScript(script);
-        }
-        Self::SystemOpen(path.into())
+    pub fn schedule(self, ctx: &egui::Context) {
+        push(ctx, self);
     }
+}
 
-    pub fn schedule(self) {
-        COMMANDS_QUEUE.push(self);
-    }
+/// Says `text` through the core, from code that has no `App` at hand.
+pub fn show_toast(ctx: &egui::Context, kind: dirfleet_core::app::ToastKind, text: String) {
+    ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::ShowToast {
+        kind,
+        text,
+    }))
+    .schedule(ctx);
 }
 
 impl From<&ActionToPerform> for Cow<'static, str> {
@@ -301,10 +281,8 @@ impl From<&ActionToPerform> for Cow<'static, str> {
             ActionToPerform::ToggleInspector => Cow::Borrowed("Toggle inspector"),
             ActionToPerform::TabAction(_, action) => match action {
                 TabAction::ChangePaths(_) => Cow::Borrowed("Open"),
-                TabAction::Restore(_) => Cow::Borrowed("Go to"),
                 TabAction::RequestFilesRefresh => Cow::Borrowed("Refresh"),
                 TabAction::ForceRefresh => Cow::Borrowed("Force refresh"),
-                TabAction::FilesSort => Cow::Borrowed("Sort"),
                 TabAction::SearchInFavorites(favorites) => {
                     if *favorites {
                         Cow::Borrowed("Search in favorites")
@@ -312,7 +290,6 @@ impl From<&ActionToPerform> for Cow<'static, str> {
                         Cow::Borrowed("Search")
                     }
                 }
-                TabAction::FilterChanged => Cow::Borrowed("Filter changed"),
             },
             ActionToPerform::AddToFavorites(_) => Cow::Borrowed("Add to favorites"),
             ActionToPerform::RemoveFromFavorites(_) => Cow::Borrowed("Remove from favorites"),
@@ -323,7 +300,6 @@ impl From<&ActionToPerform> for Cow<'static, str> {
             }
             ActionToPerform::ConfirmEmptyTrash => Cow::Borrowed("Empty the Recycle Bin"),
             ActionToPerform::RestoreTrashSelection => Cow::Borrowed("Restore"),
-            ActionToPerform::OpenInTerminal(_) => Cow::Borrowed("Open in terminal"),
             ActionToPerform::ToggleModalWindow(modal_window) => {
                 Cow::Owned(format!("Toggle {modal_window}"))
             }
@@ -336,12 +312,7 @@ impl From<&ActionToPerform> for Cow<'static, str> {
                     Cow::Borrowed("Global view settings changed")
                 }
             }
-            ActionToPerform::SystemOpen(path) => Cow::Owned(format!("Open {path}")),
-            ActionToPerform::OpenBashScript(script) => {
-                Cow::Owned(format!("Open {}", script.path.display()))
-            }
             ActionToPerform::RunCommand(command) => Cow::Borrowed(command.label()),
-            ActionToPerform::FileOp(op) => Cow::Owned(op.describe()),
             ActionToPerform::CancelFileOp(_) => Cow::Borrowed("Cancel file operation"),
             ActionToPerform::CoreEvent(_) => Cow::Borrowed("Core event"),
             ActionToPerform::Transfer { moving, .. }
@@ -358,19 +329,7 @@ impl From<&ActionToPerform> for Cow<'static, str> {
             ActionToPerform::ChooseTransferTarget { moving, .. } => {
                 Cow::Borrowed(if *moving { "Move to…" } else { "Copy to…" })
             }
-            ActionToPerform::EjectDrive { .. } => Cow::Borrowed("Eject"),
-            ActionToPerform::DriveEjected { .. } => Cow::Borrowed("Drive ejected"),
-            ActionToPerform::RunPluginAction { action, .. } => {
-                let registry = crate::plugins::registry();
-                Cow::Owned(
-                    registry
-                        .actions
-                        .iter()
-                        .find(|entry| entry.full_id == *action)
-                        .map_or_else(|| action.clone(), |entry| entry.def.title.clone()),
-                )
-            }
-            ActionToPerform::Plugin(_) => Cow::Borrowed("Plugin message"),
+            ActionToPerform::RunPluginAction(action) => Cow::Owned(action.title.clone()),
             ActionToPerform::SelectThumbnail(_) => Cow::Borrowed("Select thumbnail…"),
             ActionToPerform::ResetThumbnail(_) => Cow::Borrowed("Reset thumbnail"),
             #[cfg(windows)]

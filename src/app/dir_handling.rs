@@ -1,198 +1,17 @@
-use std::{
-    collections::BTreeSet,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
-
-use notify::RecursiveMode;
-
-use rayon::{iter::ParallelIterator, slice::ParallelSlice};
+use std::path::{Path, PathBuf};
 
 use crate::{
-    app::{
-        Data, Search, Sort,
-        directory_view_settings::{DirectoryShowHidden, DirectoryViewSettings},
-        dock::CurrentPath,
-        open_history,
-    },
-    data::files::{Listing, ListingChange, is_hidden_entry, is_shown},
-    helper::{DataHolder, canonical_form, normalize_path},
+    app::{directory_view_settings::DirectoryViewSettings, dock::CurrentPath},
+    data::files::is_hidden_entry,
 };
 
 use super::dock::TabData;
 
-/// Inputs that determine a tab's watcher specs, stored alongside the cached
-/// specs so a recompute is triggered only when these change (not every frame).
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SpecsInputs {
-    roots: Vec<PathBuf>,
-    is_recursive: bool,
-    depth: usize,
-}
-
-/// Memoisation store for `TabData::watcher_specs`, so the change-detection
-/// path (`should_refresh_for_directories`) does not rebuild and re-normalise
-/// the specs for every watcher batch.
-#[derive(Debug, Default)]
-pub struct WatcherSpecsCache {
-    specs: Vec<(PathBuf, RecursiveMode)>,
-    inputs: Option<SpecsInputs>,
-}
-
-fn resolve_path_setting<T, F, R>(path: &CurrentPath, data_source: &impl DataHolder, extract: F) -> R
-where
-    T: 'static
-        + Clone
-        + Default
-        + std::any::Any
-        + egui::util::id_type_map::SerializableAny
-        + Send
-        + Sync,
-    F: Fn(crate::app::Data<T>) -> R,
-    R: Default,
-{
-    match path {
-        CurrentPath::One(single) => {
-            extract(data_source.data_get_path_or_persisted::<T>(&CurrentPath::One(single.clone())))
-        }
-        CurrentPath::Multiple(paths) => {
-            for p in paths {
-                let data =
-                    data_source.data_get_path_or_persisted::<T>(&CurrentPath::One(p.clone()));
-                if data.is_local() {
-                    return extract(data);
-                }
-            }
-            extract(data_source.data_get_path_or_persisted::<T>(path))
-        }
-        CurrentPath::Trash => extract(data_source.data_get_path_or_persisted::<T>(path)),
-        CurrentPath::None => extract(Data::default()),
-    }
-}
-
 impl TabData {
-    pub fn watcher_specs(&mut self) -> Vec<(PathBuf, RecursiveMode)> {
-        // The specs are a pure function of the tab state and never walk
-        // the filesystem here.
-        self.ensure_watcher_specs_cached();
-        self.watcher_specs_cache.specs.clone()
-    }
-
-    /// Recompute the cached watcher specs only if the spec-relevant inputs
-    /// (`current_path`, search depth, `extra_dirs`) have changed since the last
-    /// compute. This is the cheap path used by the per-frame change handler and
-    /// avoids re-normalising every root in `compute_watcher_specs`.
-    fn ensure_watcher_specs_cached(&mut self) {
-        let inputs = self.specs_inputs();
-        let needs_recompute = self.watcher_specs_cache.inputs.as_ref() != Some(&inputs);
-        if needs_recompute {
-            self.watcher_specs_cache.specs = self.compute_watcher_specs();
-            self.watcher_specs_cache.inputs = Some(inputs);
-        }
-    }
-
-    fn specs_inputs(&self) -> SpecsInputs {
-        let is_recursive = self.search.as_ref().is_some_and(|s| s.depth > 1);
-        let mut roots = Vec::new();
-        match &self.current_path {
-            CurrentPath::None | CurrentPath::Trash => {}
-            CurrentPath::One(p) => roots.push(p.clone()),
-            CurrentPath::Multiple(ps) => roots.extend(ps.iter().cloned()),
-        }
-        if let Some(s) = &self.search {
-            roots.extend(s.extra_dirs().cloned());
-        }
-        SpecsInputs {
-            roots,
-            is_recursive,
-            depth: self.search_depth(),
-        }
-    }
-
-    fn compute_watcher_specs(&self) -> Vec<(PathBuf, RecursiveMode)> {
-        // Gather every root this view covers: the current path(s) plus any extra
-        // search directories.
-        let mut roots: Vec<PathBuf> = self.current_path.get_paths();
-        if let Some(search) = &self.search {
-            roots.extend(search.extra_dirs().cloned());
-        }
-
-        // A recursive watch does not follow directory symlinks: what changes
-        // behind one a deep search followed shows at the next refresh.
-        //
-        // Recursive watching is only used for a SINGLE root. Multi-root views (favorites, multi-dir searches)
-        // watch each root non-recursively instead: a change directly inside a
-        // root still triggers a refresh, while deeper changes require a manual
-        // re-search — an acceptable trade-off for not stalling the UI.
-        //
-        // The listing depth itself is NOT affected: the core still walks
-        // every root to the full requested depth; only the live-update watch
-        // is bounded.
-        let single_root = roots.len() <= 1;
-        let depth = self.search_depth();
-        let recursive = single_root && depth > 1;
-        let mode = if recursive {
-            RecursiveMode::Recursive
-        } else {
-            RecursiveMode::NonRecursive
-        };
-
-        let mut specs = BTreeSet::new();
-        for root in &roots {
-            specs.insert((normalize_path(root), mode));
-        }
-        specs.into_iter().collect()
-    }
-
-    /// How deep to scan. Subfolders are only walked while there is a query,
-    /// so an empty search box shows the folder itself, not its whole tree.
-    pub fn search_depth(&self) -> usize {
-        if !self.is_searching() {
-            return 1;
-        }
-        self.search.as_ref().map_or(1, |search| search.depth.max(1))
-    }
-
-    pub fn should_refresh_for_directories(
-        &mut self,
-        changed_directories: &BTreeSet<PathBuf>,
-    ) -> bool {
-        self.ensure_watcher_specs_cached();
-        // Paths in the cached specs were normalised at compute time, and
-        // `changed_directories` arrive already normalised from the watcher, so
-        // this hot path performs no `canonicalize` syscalls.
-        self.watcher_specs_cache.specs.iter().any(|(root, mode)| {
-            changed_directories.iter().any(|changed| match mode {
-                RecursiveMode::Recursive => changed.starts_with(root),
-                RecursiveMode::NonRecursive => changed == root,
-            })
-        })
-    }
-
+    /// Shows `path`: the core keeps the history and selects what you came
+    /// from.
     pub fn set_path(&mut self, path: impl Into<CurrentPath>) -> &CurrentPath {
         let path = path.into();
-        // Back / Forward already saved where you were and set what to restore.
-        let restoring = self.view_restoring();
-        if !restoring && path != self.current_path {
-            let place = self.current_place();
-            self.history.save_place(place);
-            // Going up (or to any folder above), select the folder you came
-            // from, as Explorer does.
-            if let (Some(old), CurrentPath::One(new)) = (self.current_path.single_path(), &path)
-                && let Ok(rest) = old.strip_prefix(new)
-                && let Some(child) = rest.components().next()
-            {
-                self.pending_select = Some(crate::app::file_ops::PendingSelect {
-                    paths: vec![new.join(child)],
-                    rename: false,
-                    since: std::time::Instant::now(),
-                });
-            }
-        }
-        self.history.visit(crate::app::history::HistoryEntry::new(
-            path.clone(),
-            self.search.clone(),
-        ));
         self.current_path = path;
         if let Some(path) = self.current_path.get_path() {
             self.top_display_path.build(&path);
@@ -202,171 +21,35 @@ impl TabData {
         &self.current_path
     }
 
-    pub fn update_settings(&mut self, data_source: &impl DataHolder) {
-        self.show_hidden = resolve_path_setting::<DirectoryShowHidden, _, _>(
-            &self.current_path,
-            data_source,
-            |d: Data<DirectoryShowHidden>| d.data.0,
-        );
-        self.display_type = resolve_path_setting::<DirectoryViewSettings, _, _>(
-            &self.current_path,
-            data_source,
-            |d: Data<DirectoryViewSettings>| d.data.display_type,
-        );
+    /// Takes `view`, the core's view of the tab's folder.
+    pub fn update_settings(&mut self, view: dirfleet_core::app::FolderView) {
+        self.folder_view = view;
+        self.show_hidden = view.show_hidden;
+        self.display_type = view.display;
         if let Some(path) = self.current_path.get_path() {
             self.top_display_path.build(&path);
         }
     }
 
-    pub fn update_visible_entries(&mut self) {
-        #[cfg(feature = "profiling")]
-        puffin::profile_scope!(
-            "dir_handling::update_visible_entries",
-            self.total_entry_count().to_string()
-        );
-        let key = FilterKey::new(
-            &self.listing,
-            self.order_generation,
-            self.show_hidden,
-            self.search.as_ref(),
-        );
-        // Typing extends the query: names matching the longer query are a
-        // subset of the previous matches, so only those need re-checking.
-        let narrowing = key
-            .as_ref()
-            .zip(self.filter_key.as_ref())
-            .is_some_and(|(next, previous)| next.narrows(previous));
-        let visible = if narrowing {
-            filter_visible(
-                &self.listing,
-                &self.visible_entries,
-                self.show_hidden,
-                self.search.as_ref(),
-            )
-        } else {
-            filter_visible(
-                &self.listing,
-                &self.order,
-                self.show_hidden,
-                self.search.as_ref(),
-            )
-        };
-        self.visible_entries = visible;
-        self.filter_key = key;
+    /// How the tab's folder is sorted, as egui's own sorting takes it.
+    pub fn view_settings(&self) -> DirectoryViewSettings {
+        DirectoryViewSettings::from(self.folder_view)
     }
 
-    pub fn sort_entries(&mut self, sort_settings: &DirectoryViewSettings) {
-        #[cfg(feature = "profiling")]
-        puffin::profile_scope!("lwa_fm::dir_handling::sort_entries");
-        self.display_type = sort_settings.display_type;
-        self.order = sort_order(&self.listing, sort_settings);
-        self.order_generation = self.order_generation.wrapping_add(1);
-    }
-
-    /// Install a freshly loaded listing together with its precomputed sort
-    /// order and visible rows.
-    pub fn set_listing(&mut self, listing: Arc<Listing>, order: Vec<u32>, visible: Vec<u32>) {
-        self.listing = listing;
-        self.order = order;
-        self.visible_entries = visible;
-        self.order_generation = self.order_generation.wrapping_add(1);
-        self.filter_key = None;
+    /// Shows the core's rows.
+    pub fn set_rows(&mut self, rows: dirfleet_core::app::SharedListing) {
+        self.rows = rows;
     }
 
     /// Show `entries` in the given order, unfiltered (tests and fixtures).
     #[cfg(test)]
     pub fn set_entries(&mut self, entries: &[crate::data::files::DirEntry]) {
-        let listing = Arc::new(Listing::from_entries(entries));
+        let listing = std::sync::Arc::new(crate::data::files::Listing::from_entries(entries));
         let order: Vec<u32> = (0..listing.len() as u32).collect();
-        let visible = order.clone();
-        self.set_listing(listing, order, visible);
-    }
-
-    #[cfg(test)]
-    pub fn update_file_metadata(
-        &mut self,
-        path: &Path,
-        sort_settings: &DirectoryViewSettings,
-    ) -> bool {
-        self.apply_listing_changes(
-            &[crate::watcher::ResolvedChange::from_disk(
-                path.to_path_buf(),
-                false,
-            )],
-            sort_settings,
-        ) == Some(true)
-    }
-
-    /// Apply a coalesced watcher batch to a single-directory listing. Returns
-    /// `false` when the batch cannot be applied surgically and the caller
-    /// should fall back to a structural refresh.
-    pub fn apply_file_changes(
-        &mut self,
-        changes: &[crate::watcher::ResolvedChange],
-        sort_settings: &DirectoryViewSettings,
-    ) -> bool {
-        self.apply_listing_changes(changes, sort_settings).is_some()
-    }
-
-    /// `None`: not applicable (refresh instead). `Some(changed)` otherwise.
-    /// Metadata was read on the watcher thread, so this never touches disk.
-    fn apply_listing_changes(
-        &mut self,
-        changes: &[crate::watcher::ResolvedChange],
-        sort_settings: &DirectoryViewSettings,
-    ) -> Option<bool> {
-        let listing_dir = canonical_form(Path::new(self.listing.single_dir()?.as_ref()));
-        let mut listing_changes: Vec<ListingChange<'_>> = Vec::with_capacity(changes.len());
-        for change in changes {
-            if change.path.parent().map(canonical_form).as_ref() != Some(&listing_dir) {
-                return None;
-            }
-            listing_changes.push(change.listing_change()?);
-        }
-        let Some(next) = self.listing.with_changes(&listing_changes) else {
-            return Some(false);
-        };
-        let structural = changes
-            .iter()
-            .any(|change| !matches!(change.kind, crate::watcher::ChangeKind::Update(_)));
-        self.listing = Arc::new(next);
-        // Metadata-only edits keep entry indices stable, so a name (or random)
-        // order and the filter results remain valid as they are.
-        if structural || !matches!(sort_settings.sorting, Sort::Name | Sort::Random) {
-            self.sort_entries(sort_settings);
-            self.update_visible_entries();
-        }
-        Some(true)
-    }
-
-    #[cfg(test)]
-    pub fn insert_file_entry(
-        &mut self,
-        path: &Path,
-        sort_settings: &DirectoryViewSettings,
-    ) -> bool {
-        self.apply_listing_changes(
-            &[crate::watcher::ResolvedChange::from_disk(
-                path.to_path_buf(),
-                true,
-            )],
-            sort_settings,
-        ) == Some(true)
-    }
-
-    #[cfg(test)]
-    pub fn remove_file_entry(
-        &mut self,
-        path: &Path,
-        sort_settings: &DirectoryViewSettings,
-    ) -> bool {
-        self.apply_listing_changes(
-            &[crate::watcher::ResolvedChange {
-                path: path.to_path_buf(),
-                kind: crate::watcher::ChangeKind::Remove,
-            }],
-            sort_settings,
-        ) == Some(true)
+        self.set_rows(dirfleet_core::app::SharedListing {
+            listing,
+            order: order.into(),
+        });
     }
 
     pub fn deep_or_multiple_paths(&self) -> bool {
@@ -389,7 +72,7 @@ pub fn read_directory(
     depth: usize,
     show_hidden: bool,
     cancel: &std::sync::atomic::AtomicBool,
-) -> Arc<Listing> {
+) -> std::sync::Arc<crate::data::files::Listing> {
     walk_roots(paths, depth, show_hidden, cancel).listing
 }
 
@@ -400,7 +83,10 @@ fn walk_roots(
     show_hidden: bool,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> dirfleet_effects::walk::WalkResult {
-    let mut roots: Vec<PathBuf> = paths.iter().map(|path| normalize_path(path)).collect();
+    let mut roots: Vec<PathBuf> = paths
+        .iter()
+        .map(|path| crate::helper::normalize_path(path))
+        .collect();
     roots.sort();
     roots.dedup();
     dirfleet_effects::walk::walk(
@@ -411,146 +97,6 @@ fn walk_roots(
         dirfleet_effects::walk::WalkOptions::default(),
         &|_| {},
     )
-}
-
-/// "Date opened" and "Times opened" from the app's open history, falling
-/// back to the file system's access time. History is looked up once per
-/// folder, then by name.
-pub struct OpenHistoryKeys;
-
-impl dirfleet_effects::sort::OpeningHistory for OpenHistoryKeys {
-    fn keys(&self, listing: &Listing) -> Vec<(u32, u32)> {
-        let by_dir: Vec<_> = if open_history::is_empty() {
-            Vec::new()
-        } else {
-            listing
-                .dirs()
-                .iter()
-                .map(|dir| open_history::records_in(Path::new(dir.as_ref())))
-                .collect()
-        };
-        (0..listing.len())
-            .map(|index| {
-                let record = by_dir
-                    .get(listing.dir_index(index))
-                    .and_then(Option::as_ref)
-                    .and_then(|names| names.get(listing.name(index)).copied());
-                (
-                    record.map_or(0, |record| record.count),
-                    *open_history::last_opened(record, listing.meta(index).accessed_at),
-                )
-            })
-            .collect()
-    }
-}
-
-/// Compute the display order (indices into `listing`) for `settings`.
-pub fn sort_order(listing: &Listing, settings: &DirectoryViewSettings) -> Vec<u32> {
-    dirfleet_effects::sort::sort_order(
-        listing,
-        settings.sorting,
-        settings.invert_sort,
-        &OpenHistoryKeys,
-    )
-}
-
-/// Snapshot of the inputs of the last filter run, used to detect when a new
-/// query only narrows the previous one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FilterKey {
-    listing: usize,
-    order_generation: u64,
-    show_hidden: bool,
-    case_sensitive: bool,
-    /// Present only for a single plain term (the typing case).
-    plain: Option<String>,
-}
-
-impl FilterKey {
-    fn new(
-        listing: &Arc<Listing>,
-        order_generation: u64,
-        show_hidden: bool,
-        search: Option<&Search>,
-    ) -> Option<Self> {
-        let (case_sensitive, plain) = match search {
-            None => (false, None),
-            Some(s) if s.simple_text().is_some() || !s.has_query() => {
-                let text = s.simple_text().unwrap_or_default();
-                let value = if s.case_sensitive {
-                    text.to_owned()
-                } else {
-                    text.to_lowercase()
-                };
-                (s.case_sensitive, Some(value))
-            }
-            Some(_) => return None,
-        };
-        Some(Self {
-            listing: Arc::as_ptr(listing) as usize,
-            order_generation,
-            show_hidden,
-            case_sensitive,
-            plain,
-        })
-    }
-
-    fn narrows(&self, previous: &Self) -> bool {
-        self.listing == previous.listing
-            && self.order_generation == previous.order_generation
-            && self.show_hidden == previous.show_hidden
-            && self.case_sensitive == previous.case_sensitive
-            && match (&self.plain, &previous.plain) {
-                (Some(next), Some(prev)) => next.len() > prev.len() && next.contains(prev.as_str()),
-                _ => false,
-            }
-    }
-}
-
-const PARALLEL_FILTER_THRESHOLD: usize = 16 * 1024;
-
-/// Indices from `candidates` (in their order) that pass the hidden-file and
-/// search filters.
-pub fn filter_visible(
-    listing: &Listing,
-    candidates: &[u32],
-    show_hidden: bool,
-    search: Option<&Search>,
-) -> Vec<u32> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let compiled = crate::app::search::filter::CompiledQuery::new(search, now);
-    let folded = compiled
-        .as_ref()
-        .filter(|query| query.needs_folded)
-        .map(|_| listing.folded_names());
-    let opened: Vec<u32> = if compiled.as_ref().is_some_and(|query| query.needs_opened) {
-        dirfleet_effects::sort::OpeningHistory::keys(&OpenHistoryKeys, listing)
-            .into_iter()
-            .map(|(_, last)| last)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let keep = |&index: &u32| -> bool {
-        let index = index as usize;
-        let name = listing.name(index);
-        if !is_shown(name, listing.meta(index), show_hidden) {
-            return false;
-        }
-        compiled
-            .as_ref()
-            .is_none_or(|cs| cs.matches(listing, folded, &opened, index))
-    };
-    if candidates.len() < PARALLEL_FILTER_THRESHOLD {
-        return candidates.iter().copied().filter(|i| keep(i)).collect();
-    }
-    let chunks: Vec<Vec<u32>> = candidates
-        .par_chunks(4096)
-        .map(|chunk| chunk.iter().copied().filter(|i| keep(i)).collect())
-        .collect();
-    chunks.concat()
 }
 
 /// Immediate sub-directories of `path` as `(name, path)`, sorted by path.
@@ -580,26 +126,33 @@ pub fn child_directories(path: &Path, show_hidden: bool) -> Vec<(String, PathBuf
 
 #[cfg(test)]
 mod tests {
-    use crate::app::dock::TabData;
     use crate::data::files::{DirEntry, Listing};
 
-    use super::{Search, filter_visible, sort_order};
+    use crate::app::Search;
 
-    fn identity(listing: &Listing) -> Vec<u32> {
-        (0..listing.len() as u32).collect()
+    /// What the core shows of `listing`, as listing indices in their order.
+    fn shown(listing: &Listing, show_hidden: bool, search: Option<&Search>) -> Vec<u32> {
+        let view = dirfleet_core::app::ListView {
+            sort: crate::app::Sort::Name,
+            invert: false,
+            show_hidden,
+            filter: search.cloned().map(std::sync::Arc::new),
+        };
+        let mut rows = dirfleet_effects::display_order(listing, &view);
+        rows.sort_unstable();
+        rows
     }
 
     #[test]
-    fn filter_visible_includes_all_entries_uniformly() {
+    fn the_core_shows_matches_from_every_folder_alike() {
         let listing = Listing::from_entries(&[
             DirEntry::test_new("/fav/file_report.txt"),
             DirEntry::test_new("/fav/subdir/report.txt"),
             DirEntry::test_new("/fav/notes.txt"),
             DirEntry::test_new("/fav/subdir/deep/report.txt"),
         ]);
-        let all = identity(&listing);
 
-        let visible = filter_visible(&listing, &all, true, None);
+        let visible = shown(&listing, true, None);
         assert_eq!(visible.len(), 4, "no search should include all entries");
 
         let search = Search {
@@ -607,40 +160,33 @@ mod tests {
             depth: 2,
             ..Default::default()
         };
-        assert_eq!(
-            filter_visible(&listing, &all, true, Some(&search)),
-            [0, 1, 3]
-        );
+        assert_eq!(shown(&listing, true, Some(&search)), [0, 1, 3]);
 
         let search = Search {
             value: "notes".to_string(),
             depth: 2,
             ..Default::default()
         };
-        assert_eq!(filter_visible(&listing, &all, true, Some(&search)), [2]);
+        assert_eq!(shown(&listing, true, Some(&search)), [2]);
     }
 
     #[test]
-    fn filter_visible_hides_hidden_files() {
+    fn the_core_hides_hidden_files() {
         let listing = Listing::from_entries(&[
             DirEntry::test_new("/fav/.hidden.txt"),
             DirEntry::test_new("/fav/visible.txt"),
             DirEntry::test_new("/fav/subdir/.hidden.txt"),
         ]);
-        assert_eq!(
-            filter_visible(&listing, &identity(&listing), false, None),
-            [1]
-        );
+        assert_eq!(shown(&listing, false, None), [1]);
     }
 
     #[test]
-    fn filter_visible_hides_attribute_hidden_entries() {
+    fn the_core_hides_attribute_hidden_entries() {
         let mut hidden = DirEntry::test_new("/fav/desktop.ini");
         hidden.meta.flags = crate::data::files::EntryFlags::SYSTEM;
         let listing = Listing::from_entries(&[hidden, DirEntry::test_new("/fav/normal.txt")]);
-        let all = identity(&listing);
-        assert_eq!(filter_visible(&listing, &all, false, None), [1]);
-        assert_eq!(filter_visible(&listing, &all, true, None), [0, 1]);
+        assert_eq!(shown(&listing, false, None), [1]);
+        assert_eq!(shown(&listing, true, None), [0, 1]);
     }
 
     #[cfg(windows)]
@@ -686,63 +232,17 @@ mod tests {
             DirEntry::test_new("/fav/REPORT_final.txt"),
             DirEntry::test_new("/fav/ŻÓŁW.txt"),
         ]);
-        let all = identity(&listing);
         let search = |value: &str| Search {
             value: value.to_string(),
             ..Default::default()
         };
-        assert_eq!(
-            filter_visible(&listing, &all, false, Some(&search("report"))),
-            [0, 3]
-        );
-        assert_eq!(
-            filter_visible(&listing, &all, false, Some(&search("żółw"))),
-            [4]
-        );
+        assert_eq!(shown(&listing, false, Some(&search("report"))), [0, 3]);
+        assert_eq!(shown(&listing, false, Some(&search("żółw"))), [4]);
         let sensitive = Search {
             case_sensitive: true,
             ..search("REPORT")
         };
-        assert_eq!(filter_visible(&listing, &all, false, Some(&sensitive)), [3]);
-    }
-
-    #[test]
-    fn filter_preserves_candidate_order_in_parallel_path() {
-        let entries: Vec<DirEntry> = (0..40_000)
-            .map(|index| DirEntry::test_new(&format!("/d/{}_{index}", index % 3)))
-            .collect();
-        let listing = Listing::from_entries(&entries);
-        let reversed: Vec<u32> = identity(&listing).into_iter().rev().collect();
-        let search = Search {
-            value: "1_".to_string(),
-            ..Default::default()
-        };
-        let visible = filter_visible(&listing, &reversed, false, Some(&search));
-        assert_eq!(visible.len(), 13_333);
-        assert!(visible.windows(2).all(|pair| pair[0] > pair[1]));
-    }
-
-    #[test]
-    fn narrowing_search_reuses_previous_matches() {
-        let mut tab = TabData::from_path(std::path::Path::new("/virtual"));
-        tab.set_entries(&[
-            DirEntry::test_new("/v/report_a.txt"),
-            DirEntry::test_new("/v/notes.txt"),
-            DirEntry::test_new("/v/report_b.txt"),
-        ]);
-        tab.search = Some(Search {
-            value: "rep".to_string(),
-            ..Default::default()
-        });
-        tab.update_visible_entries();
-        assert_eq!(tab.visible_entries, [0, 2]);
-        tab.search.as_mut().expect("search").value = "report_b".to_string();
-        tab.update_visible_entries();
-        assert_eq!(tab.visible_entries, [2]);
-        // Widening must re-scan the full order, not the narrowed subset.
-        tab.search.as_mut().expect("search").value = "o".to_string();
-        tab.update_visible_entries();
-        assert_eq!(tab.visible_entries, [0, 1, 2]);
+        assert_eq!(shown(&listing, false, Some(&sensitive)), [3]);
     }
 
     fn unique_test_dir(name: &str) -> std::path::PathBuf {
@@ -756,114 +256,6 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp test dir");
         crate::helper::normalize_path(&dir)
-    }
-
-    #[test]
-    fn update_file_metadata_updates_entry_without_refresh() {
-        let dir = unique_test_dir("lazy_meta");
-        let file = dir.join("hot.log");
-        std::fs::write(&file, b"abcdef").expect("write temp file");
-
-        let mut tab = TabData::from_path(&dir);
-        tab.set_entries(&[DirEntry::test_new(&file.to_string_lossy())]);
-
-        let settings = super::super::directory_view_settings::DirectoryViewSettings::default();
-        assert!(tab.update_file_metadata(&file, &settings));
-        assert_eq!(tab.listing.meta(0).size, 6);
-        assert_eq!(tab.visible_entries, [0]);
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn insert_file_entry_adds_new_entry() {
-        let dir = unique_test_dir("insert_new");
-        let existing = dir.join("a.txt");
-        std::fs::write(&existing, b"a").expect("write existing file");
-        let new_file = dir.join("b.txt");
-        std::fs::write(&new_file, b"hello").expect("write new file");
-
-        let mut tab = TabData::from_path(&dir);
-        tab.set_entries(&[DirEntry::test_new(&existing.to_string_lossy())]);
-
-        let settings = super::super::directory_view_settings::DirectoryViewSettings::default();
-        assert!(tab.insert_file_entry(&new_file, &settings));
-
-        assert_eq!(tab.listing.len(), 2, "entry should be inserted");
-        let inserted = tab
-            .listing
-            .iter()
-            .find(|e| e.file_name == "b.txt")
-            .expect("inserted entry present");
-        assert_eq!(inserted.meta.size, 5);
-        assert_eq!(tab.visible_entries.len(), 2);
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn insert_file_entry_replaces_same_name_entry() {
-        let dir = unique_test_dir("insert_replace");
-        let file = dir.join("hot.log");
-        std::fs::write(&file, b"old").expect("write initial file");
-
-        let mut tab = TabData::from_path(&dir);
-        tab.set_entries(&[DirEntry::test_new(&file.to_string_lossy())]);
-        std::fs::write(&file, b"new-contents").expect("rewrite file");
-
-        let settings = super::super::directory_view_settings::DirectoryViewSettings::default();
-        assert!(tab.insert_file_entry(&file, &settings));
-        assert_eq!(tab.listing.len(), 1, "no duplicate created");
-        assert_eq!(tab.listing.meta(0).size, 12, "metadata refreshed");
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn insert_file_entry_returns_false_for_wrong_parent() {
-        let dir = unique_test_dir("insert_wrong");
-        let other = unique_test_dir("insert_other");
-        let file = other.join("stray.txt");
-        std::fs::write(&file, b"x").expect("write file");
-
-        let mut tab = TabData::from_path(&dir);
-        tab.set_entries(&[DirEntry::test_new(&dir.join("a.txt").to_string_lossy())]);
-
-        let settings = super::super::directory_view_settings::DirectoryViewSettings::default();
-        assert!(
-            !tab.insert_file_entry(&file, &settings),
-            "different parent should not apply"
-        );
-
-        let _ = std::fs::remove_dir_all(dir);
-        let _ = std::fs::remove_dir_all(other);
-    }
-
-    #[test]
-    fn remove_file_entry_drops_entry() {
-        let dir = unique_test_dir("remove_entry");
-        let keep = dir.join("keep.txt");
-        let gone = dir.join("gone.txt");
-
-        let mut tab = TabData::from_path(&dir);
-        tab.set_entries(&[
-            DirEntry::test_new(&keep.to_string_lossy()),
-            DirEntry::test_new(&gone.to_string_lossy()),
-        ]);
-
-        let settings = super::super::directory_view_settings::DirectoryViewSettings::default();
-        assert!(tab.remove_file_entry(&gone, &settings));
-        assert_eq!(tab.listing.len(), 1, "entry removed");
-        assert_eq!(tab.listing.name(0), "keep.txt");
-        assert_eq!(tab.visible_entries.len(), 1);
-
-        assert!(
-            !tab.remove_file_entry(&dir.join("nope.txt"), &settings),
-            "absent entry should not apply"
-        );
-        assert_eq!(tab.listing.len(), 1, "listing unchanged");
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -948,29 +340,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&outside);
     }
 
-    #[test]
-    fn search_depth_clamps_to_one() {
-        let mut tab = TabData::from_path(std::path::Path::new("/virtual"));
-        assert_eq!(tab.search_depth(), 1, "no search should use depth 1");
-        for (depth, expected) in [(0, 1), (1, 1), (3, 3)] {
-            tab.search = Some(Search {
-                depth,
-                ..Default::default()
-            });
-            assert_eq!(
-                tab.search_depth(),
-                1,
-                "an empty query only lists the folder"
-            );
-            tab.search = Some(Search {
-                depth,
-                value: "query".to_owned(),
-                ..Default::default()
-            });
-            assert_eq!(tab.search_depth(), expected, "unexpected depth for {depth}");
-        }
-    }
-
     /// Build a file entry with explicit size and modification/creation times so
     /// the numeric sort keys can be exercised (`DirEntry::test_new` zeroes them).
     fn entry_with(name: &str, size: u64, modified: u32, created: u32) -> DirEntry {
@@ -1001,12 +370,8 @@ mod tests {
         invert: bool,
     ) -> Vec<String> {
         let listing = Listing::from_entries(entries);
-        let settings = super::super::directory_view_settings::DirectoryViewSettings {
-            sorting,
-            display_type: super::super::DisplayType::default(),
-            invert_sort: invert,
-        };
-        sort_order(&listing, &settings)
+        let history = crate::app::open_history::history();
+        dirfleet_effects::sort::sort_order(&listing, sorting, invert, &*history)
             .into_iter()
             .map(|index| listing.name(index as usize).to_owned())
             .collect()
@@ -1087,7 +452,10 @@ mod tests {
         for entry in &mut entries {
             entry.dir = std::sync::Arc::from("/sort_history_date");
         }
-        crate::app::open_history::record(std::path::Path::new("/sort_history_date/opened_here"));
+        crate::app::open_history::record(
+            &egui::Context::default(),
+            std::path::Path::new("/sort_history_date/opened_here"),
+        );
         assert_eq!(
             sorted_names(&entries, super::super::Sort::Accessed, true),
             ["opened_here", "recent_atime"]
@@ -1105,9 +473,18 @@ mod tests {
         for entry in &mut entries {
             entry.dir = std::sync::Arc::from("/sort_history_count");
         }
-        crate::app::open_history::record(std::path::Path::new("/sort_history_count/once"));
-        crate::app::open_history::record(std::path::Path::new("/sort_history_count/twice"));
-        crate::app::open_history::record(std::path::Path::new("/sort_history_count/twice"));
+        crate::app::open_history::record(
+            &egui::Context::default(),
+            std::path::Path::new("/sort_history_count/once"),
+        );
+        crate::app::open_history::record(
+            &egui::Context::default(),
+            std::path::Path::new("/sort_history_count/twice"),
+        );
+        crate::app::open_history::record(
+            &egui::Context::default(),
+            std::path::Path::new("/sort_history_count/twice"),
+        );
         assert_eq!(
             sorted_names(&entries, super::super::Sort::MostOpened, true),
             ["twice", "once", "never", "never_older"]

@@ -35,6 +35,12 @@ pub struct SavedBadge {
     pub modified: bool,
 }
 
+/// A saved search as a Rust shell's editor left it. Opaque to facet: it
+/// never leaves Rust.
+#[derive(Clone, Debug, PartialEq, Eq, Facet)]
+#[facet(opaque)]
+pub struct SharedSavedSearch(pub SavedSearch);
+
 pub(super) fn views(saved: &[SavedSearch]) -> Vec<SavedSearchView> {
     saved
         .iter()
@@ -83,6 +89,14 @@ impl DirFleet {
             Event::DuplicateSavedSearch { .. } => "duplicate saved search".to_owned(),
             Event::MoveSavedSearch { .. } => "reorder saved searches".to_owned(),
             Event::EditSavedSearch { .. } => "edit saved search".to_owned(),
+            Event::PutSavedSearch { saved, .. } => {
+                let name = saved.0.name.trim();
+                if model.saved.get(saved.0.id).is_some() {
+                    format!("edit saved search \u{201c}{name}\u{201d}")
+                } else {
+                    format!("save search \u{201c}{name}\u{201d}")
+                }
+            }
             _ => return Self::change_saved(model, event),
         };
         let before = model.saved.searches.clone();
@@ -148,6 +162,9 @@ impl DirFleet {
                 }
             }
             event @ Event::EditSavedSearch { .. } => Self::edit_saved(model, event),
+            Event::PutSavedSearch { saved, attach, run } => {
+                return Self::put_saved(model, saved.0, attach, run);
+            }
             _ => return Command::done(),
         }
         render()
@@ -181,6 +198,35 @@ impl DirFleet {
             saved_from: Some(id),
             ..search
         }));
+        render()
+    }
+
+    /// A Rust shell's edited saved search: replaces the one with its id, or
+    /// is added; then run in `run`, or `attach`'s search comes from it.
+    fn put_saved(
+        model: &mut Model,
+        mut saved: SavedSearch,
+        attach: Option<u32>,
+        run: Option<u32>,
+    ) -> Command<Effect, Event> {
+        saved.query.commit_text();
+        saved.query.saved_from = None;
+        saved.name = String::from(saved.name.trim());
+        let id = saved.id;
+        match model.saved.searches.iter_mut().find(|s| s.id == id) {
+            Some(existing) => *existing = saved,
+            None => model.saved.searches.push(saved),
+        }
+        if let Some(tab) = run {
+            return Self::run_saved(model, tab, id);
+        }
+        if let Some(state) = attach
+            .and_then(tab_id)
+            .and_then(|tab| model.tabs.get_mut(&tab))
+            && let Some(search) = &mut state.search
+        {
+            search.saved_from = Some(id);
+        }
         render()
     }
 

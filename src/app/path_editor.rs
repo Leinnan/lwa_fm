@@ -115,22 +115,22 @@ pub fn show(
         response.request_focus();
     }
     if ui.input(|i| i.key_pressed(Key::Escape)) {
-        ActionToPerform::ToggleTopEdit.schedule();
+        ActionToPerform::ToggleTopEdit.schedule(ui.ctx());
     } else if let Some(clicked) = clicked {
         if clicked.new_tab {
             // Closed first: the new tab becomes the current one.
-            ActionToPerform::ToggleTopEdit.schedule();
+            ActionToPerform::ToggleTopEdit.schedule(ui.ctx());
             if let Some(action) =
                 ActionToPerform::path_from_str(clicked.path.to_string_lossy(), true)
             {
-                action.schedule();
+                action.schedule(ui.ctx());
             }
         } else {
-            open(index, info, current_path, clicked.path);
+            open(ui.ctx(), index, info, current_path, clicked.path);
         }
     } else if focused && ui.input(|i| i.key_pressed(Key::Enter)) {
         let target = info.target();
-        open(index, info, current_path, target);
+        open(ui.ctx(), index, info, current_path, target);
     }
     ui.input(|i| {
         i.pointer.any_pressed()
@@ -141,18 +141,28 @@ pub fn show(
 }
 
 /// Goes to `target` and closes the editor.
-fn open(index: TabId, info: &mut DirectoryPathInfo, current_path: &Path, target: PathBuf) {
+fn open(
+    ctx: &egui::Context,
+    index: TabId,
+    info: &mut DirectoryPathInfo,
+    current_path: &Path,
+    target: PathBuf,
+) {
     if !target.is_dir() {
-        crate::toast!(Warning, "Directory does not exist");
+        crate::app::commands::show_toast(
+            ctx,
+            dirfleet_core::app::ToastKind::Warning,
+            "Directory does not exist".to_owned(),
+        );
         return;
     }
     // Keeps the editor alive through the navigation, so the toggle closes it
     // rather than opening it again.
     info.text_input = target.to_string_lossy().into_owned();
     if target != current_path {
-        TabAction::ChangePaths(crate::app::dock::existing_dir(target)).schedule_tab(index);
+        TabAction::ChangePaths(crate::app::dock::existing_dir(target)).schedule_tab(ctx, index);
     }
-    ActionToPerform::ToggleTopEdit.schedule();
+    ActionToPerform::ToggleTopEdit.schedule(ctx);
 }
 
 /// The text starts where the first breadcrumb's does, so it stays put when

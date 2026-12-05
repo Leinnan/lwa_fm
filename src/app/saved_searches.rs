@@ -1,16 +1,11 @@
 //! Saved searches in the UI: the sidebar section, the save / edit dialog,
 //! running, updating and reverting. Every change to the list is undoable.
 
-use super::commands::{ActionToPerform, ModalWindow, TabAction, TabTarget};
-use super::dock::CurrentPath;
+use super::commands::{ActionToPerform, ModalWindow};
 use super::search::{MatchMode, SavedScope, SavedSearch, SavedSearches, Search, query};
-use super::undo::UndoItem;
 use super::{App, ui};
 use crate::app::dock::TabId;
-use crate::fileops::Origin;
-use crate::helper::DataHolder;
 use crate::locations::Locations;
-use crate::toast;
 use crate::widgets::chip_input::{ChipContext, chip_input};
 use egui::{Context, Ui};
 use lucide_icons::Icon;
@@ -42,43 +37,27 @@ pub struct SavedSearchEditor {
     focused: bool,
 }
 
-pub fn load_saved(ctx: &Context) -> SavedSearches {
-    ctx.data_get_persisted::<SavedSearches>()
-        .unwrap_or_default()
-        .normalized()
+/// The saved searches, as the core keeps them.
+pub fn saved_list(tabs: &crate::app::dock::Workspace) -> SavedSearches {
+    SavedSearches {
+        searches: tabs
+            .core_view()
+            .saved_list
+            .iter()
+            .map(|saved| saved.0.clone())
+            .collect(),
+    }
 }
 
 impl App {
-    /// Changes the saved searches and records the change for undo.
-    pub(crate) fn update_saved_searches(
-        &mut self,
-        ctx: &Context,
-        label: &str,
-        change: impl FnOnce(&mut Vec<SavedSearch>),
-    ) {
-        let before = load_saved(ctx).searches;
-        let mut after = before.clone();
-        change(&mut after);
-        if before == after {
-            return;
-        }
-        ctx.data_set_persisted(SavedSearches {
-            searches: after.clone(),
-        });
-        self.file_ops.undo.record(
-            Origin::User,
-            UndoItem::SavedSearches {
-                before,
-                after,
-                label: label.to_owned(),
-            },
-        );
-    }
-
-    /// Opens the folder(s) of a saved search with its query.
+    /// Runs a saved search in a tab: the core opens its folders with its
+    /// query, and egui follows.
     pub(crate) fn run_saved_search(&mut self, ctx: &Context, id: u64, target: RunTarget) {
-        let Some(saved) = load_saved(ctx).get(id).cloned() else {
-            toast!(Info, "That saved search no longer exists.");
+        let Some(saved) = saved_list(&self.tabs).get(id).cloned() else {
+            self.toast(
+                dirfleet_core::app::ToastKind::Info,
+                "That saved search no longer exists.".to_owned(),
+            );
             return;
         };
         let tab_id = match target {
@@ -90,14 +69,15 @@ impl App {
                     _ => None,
                 }
                 .or_else(|| self.tabs.get_current_path());
-                if let Some(path) = start {
-                    let new_id = self.tabs.open_in_new_tab(&path);
+                if let Some(path) = start
+                    && let Some(new_id) = self.tabs.open_in_new_tab(&path)
+                {
                     // Runs after the new tab has opened its folder.
                     ActionToPerform::RunSavedSearch {
                         id,
                         target: RunTarget::Tab(new_id),
                     }
-                    .schedule();
+                    .schedule(ctx);
                 }
                 return;
             }
@@ -105,53 +85,25 @@ impl App {
         let Some(tab_id) = tab_id else {
             return;
         };
-        let favorites = ctx.data_get_persisted::<Locations>().unwrap_or_default();
-        let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
-            return;
-        };
-        let path = match &saved.scope {
-            SavedScope::CurrentFolder => match &tab.current_path {
-                // Leave favorites mode for the folder the search started from.
-                CurrentPath::Multiple(paths) => paths.first().cloned().map(CurrentPath::One),
-                _ => None,
-            },
-            SavedScope::Favorites => Some(CurrentPath::Multiple(favorites.paths())),
-            SavedScope::Folders(paths) => match paths.as_slice() {
-                [] => None,
-                [one] => Some(CurrentPath::One(one.clone())),
-                many => Some(CurrentPath::Multiple(many.to_vec())),
-            },
-        };
-        tab.search = Some(Search {
-            saved_from: Some(id),
-            ..saved.query.clone()
-        });
-        tab.search_dirty_since = None;
-        if let Some(path) = path.filter(|path| *path != tab.current_path) {
-            {
-                tab.keep_search_once = true;
-                self.handle_action(
-                    ctx,
-                    ActionToPerform::TabAction(
-                        TabTarget::TabWithId(tab_id),
-                        TabAction::ChangePaths(path),
-                    ),
-                );
-            }
-        } else {
-            tab.update_visible_entries();
-            TabAction::RequestFilesRefresh.schedule_tab(tab_id);
-        }
-        self.commit_search(tab_id, &format!("run saved search \"{}\"", saved.name));
+        self.tabs
+            .send_to_core(dirfleet_core::app::Event::RunSavedSearch {
+                tab: tab_id.number(),
+                id,
+            });
+        self.follow_core(ctx);
     }
 
     /// Opens the dialog that saves the active tab's search.
-    pub(crate) fn open_save_dialog(&mut self, ctx: &Context) {
+    pub(crate) fn open_save_dialog(&mut self, _ctx: &Context) {
+        let saved = saved_list(&self.tabs);
         let Some(tab) = self.tabs.get_current_tab() else {
             return;
         };
         let Some(search) = tab.search.clone() else {
-            toast!(Info, "Start a search to save it.");
+            self.toast(
+                dirfleet_core::app::ToastKind::Info,
+                "Start a search to save it.".to_owned(),
+            );
             return;
         };
         let scope = if tab.current_path.multiple_paths() {
@@ -160,7 +112,7 @@ impl App {
             SavedScope::CurrentFolder
         };
         let text = query::format(&search);
-        let name = load_saved(ctx).free_name(&text.chars().take(40).collect::<String>());
+        let name = saved.free_name(&text.chars().take(40).collect::<String>());
         self.saved_editor = Some(SavedSearchEditor {
             id: None,
             name,
@@ -176,8 +128,8 @@ impl App {
         self.display_modal = Some(ModalWindow::EditSavedSearch);
     }
 
-    pub(crate) fn open_edit_dialog(&mut self, ctx: &Context, id: u64) {
-        let Some(saved) = load_saved(ctx).get(id).cloned() else {
+    pub(crate) fn open_edit_dialog(&mut self, _ctx: &Context, id: u64) {
+        let Some(saved) = saved_list(&self.tabs).get(id).cloned() else {
             return;
         };
         self.saved_editor = Some(SavedSearchEditor {
@@ -193,30 +145,22 @@ impl App {
     }
 
     /// Writes the active tab's search over the saved search it came from.
-    pub(crate) fn update_saved_from_tab(&mut self, ctx: &Context) {
-        let Some(search) = self
-            .tabs
-            .get_current_tab()
-            .and_then(|tab| tab.search.clone())
-        else {
+    pub(crate) fn update_saved_from_tab(&mut self, _ctx: &Context) {
+        let saved = saved_list(&self.tabs);
+        let Some(tab) = self.tabs.get_current_tab() else {
             return;
         };
-        let Some(id) = search.saved_from else {
+        let Some(id) = tab.search.as_ref().and_then(|search| search.saved_from) else {
             return;
         };
-        let name = load_saved(ctx)
-            .get(id)
-            .map(|s| s.name.clone())
-            .unwrap_or_default();
-        self.update_saved_searches(ctx, &format!("update saved search \"{name}\""), |list| {
-            if let Some(saved) = list.iter_mut().find(|s| s.id == id) {
-                saved.query = Search {
-                    saved_from: None,
-                    ..search
-                };
-            }
-        });
-        toast!(Success, "Updated \"{name}\" · Ctrl+Z to undo");
+        let tab = tab.id.number();
+        let name = saved.get(id).map(|s| s.name.clone()).unwrap_or_default();
+        self.tabs
+            .send_to_core(dirfleet_core::app::Event::UpdateSavedSearch { tab });
+        self.toast(
+            dirfleet_core::app::ToastKind::Success,
+            format!("Updated \"{name}\" · Ctrl+Z to undo"),
+        );
     }
 
     /// Puts the saved version back into the active tab's search.
@@ -224,59 +168,42 @@ impl App {
         let Some(tab) = self.tabs.get_current_tab() else {
             return;
         };
-        let Some(id) = tab.search.as_ref().and_then(|s| s.saved_from) else {
-            return;
-        };
-        let tab_id = tab.id;
-        if let Some(saved) = load_saved(ctx).get(id) {
-            tab.search = Some(Search {
-                saved_from: Some(id),
-                ..saved.query.clone()
-            });
-            tab.update_visible_entries();
-            TabAction::RequestFilesRefresh.schedule_tab(tab_id);
-            self.commit_search(tab_id, "revert to saved search");
-        }
+        let tab = tab.id.number();
+        self.tabs
+            .send_to_core(dirfleet_core::app::Event::RevertSearch { tab });
+        self.follow_core(ctx);
     }
 
-    pub(crate) fn delete_saved_search(&mut self, ctx: &Context, id: u64) {
-        let name = load_saved(ctx)
+    pub(crate) fn delete_saved_search(&mut self, _ctx: &Context, id: u64) {
+        let name = saved_list(&self.tabs)
             .get(id)
             .map(|s| s.name.clone())
             .unwrap_or_default();
-        self.update_saved_searches(ctx, &format!("delete saved search \"{name}\""), |list| {
-            list.retain(|s| s.id != id);
-        });
-        toast!(Info, "Deleted \"{name}\" · Ctrl+Z to undo");
+        self.tabs
+            .send_to_core(dirfleet_core::app::Event::DeleteSavedSearch { id });
+        self.toast(
+            dirfleet_core::app::ToastKind::Info,
+            format!("Deleted \"{name}\" · Ctrl+Z to undo"),
+        );
     }
 
-    pub(crate) fn duplicate_saved_search(&mut self, ctx: &Context, id: u64) {
-        let saved = load_saved(ctx);
-        let Some(original) = saved.get(id).cloned() else {
-            return;
-        };
-        let copy = SavedSearch {
-            id: saved.next_id(),
-            name: saved.free_name(&format!("{} copy", original.name)),
-            ..original
-        };
-        self.update_saved_searches(ctx, "duplicate saved search", |list| {
-            let at = list
-                .iter()
-                .position(|s| s.id == id)
-                .map_or(list.len(), |i| i + 1);
-            list.insert(at, copy);
-        });
+    pub(crate) fn duplicate_saved_search(&mut self, _ctx: &Context, id: u64) {
+        self.tabs
+            .send_to_core(dirfleet_core::app::Event::DuplicateSavedSearch { id });
     }
 
     /// Moves a saved search to `to` (an index in the list).
-    pub(crate) fn move_saved_search(&mut self, ctx: &Context, id: u64, to: usize) {
-        self.update_saved_searches(ctx, "reorder saved searches", |list| {
-            if let Some(from) = list.iter().position(|s| s.id == id) {
-                let item = list.remove(from);
-                list.insert(to.min(list.len()), item);
-            }
-        });
+    pub(crate) fn move_saved_search(&mut self, _ctx: &Context, id: u64, to: usize) {
+        let list = saved_list(&self.tabs).searches;
+        let Some(from) = list.iter().position(|s| s.id == id) else {
+            return;
+        };
+        let to = to.min(list.len().saturating_sub(1));
+        self.tabs
+            .send_to_core(dirfleet_core::app::Event::MoveSavedSearch {
+                from: u32::try_from(from).unwrap_or(u32::MAX),
+                to: u32::try_from(to).unwrap_or(u32::MAX),
+            });
     }
 
     /// The rows of the "Saved searches" section of the sidebar.
@@ -306,7 +233,7 @@ impl App {
                         RunTarget::ActiveTab
                     },
                 }
-                .schedule();
+                .schedule(ui.ctx());
             }
             // Drag a row onto another to reorder.
             response.dnd_set_drag_payload(DraggedSavedSearch(item.id));
@@ -325,7 +252,7 @@ impl App {
                     id: dragged.0,
                     to: index,
                 }
-                .schedule();
+                .schedule(ui.ctx());
             }
             response.context_menu(|ui| saved_search_menu(ui, item, index, count));
         }
@@ -335,18 +262,14 @@ impl App {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn saved_search_editor_ui(&mut self, ctx: &Context) {
         let Some(editor) = &mut self.saved_editor else {
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
             return;
         };
         let mut save = false;
         let mut run = false;
         let mut cancel = false;
-        let has_favorites = !ctx
-            .data_get_persisted::<Locations>()
-            .unwrap_or_default()
-            .locations
-            .is_empty();
-        let name_taken = load_saved(ctx)
+        let has_favorites = !Locations::favorites(ctx).locations.is_empty();
+        let name_taken = saved_list(&self.tabs)
             .searches
             .iter()
             .any(|s| s.name == editor.name.trim() && Some(s.id) != editor.id);
@@ -497,10 +420,10 @@ impl App {
             && let Some(editor) = self.saved_editor.take()
         {
             self.finish_saved_search_editor(ctx, editor, run);
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
         } else if cancel || modal.should_close() || super::file_ops::escape_pressed(ctx) {
             self.saved_editor = None;
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
         }
     }
 
@@ -510,37 +433,30 @@ impl App {
         editor: SavedSearchEditor,
         run: bool,
     ) {
-        let mut query = editor.query;
-        query.commit_text();
-        query.saved_from = None;
         let name = editor.name.trim().to_owned();
-        let id = editor.id.unwrap_or_else(|| load_saved(ctx).next_id());
-        let item = SavedSearch {
+        let id = editor
+            .id
+            .unwrap_or_else(|| saved_list(&self.tabs).next_id());
+        let saved = SavedSearch {
             id,
             name: name.clone(),
-            query,
+            query: editor.query,
             scope: editor.scope,
         };
-        let label = if editor.id.is_some() {
-            format!("edit saved search \"{name}\"")
-        } else {
-            format!("save search \"{name}\"")
-        };
-        self.update_saved_searches(ctx, &label, |list| {
-            match list.iter_mut().find(|s| s.id == id) {
-                Some(existing) => *existing = item,
-                None => list.push(item),
-            }
-        });
+        let current = self.tabs.get_current_tab().map(|tab| tab.id.number());
+        self.tabs
+            .send_to_core(dirfleet_core::app::Event::PutSavedSearch {
+                saved: dirfleet_core::app::SharedSavedSearch(saved),
+                attach: editor.attach_to_tab.map(TabId::number),
+                run: current.filter(|_| run),
+            });
         if run {
-            self.run_saved_search(ctx, id, RunTarget::ActiveTab);
-        } else if let Some(tab_id) = editor.attach_to_tab
-            && let Some(tab) = self.tabs.get_tab_by_id(tab_id)
-            && let Some(search) = &mut tab.search
-        {
-            // The open search is now that saved search.
-            search.saved_from = Some(id);
-            toast!(Success, "Saved \"{name}\"");
+            self.follow_core(ctx);
+        } else if editor.attach_to_tab.is_some() {
+            self.toast(
+                dirfleet_core::app::ToastKind::Success,
+                format!("Saved \"{name}\""),
+            );
         }
     }
 }
@@ -552,7 +468,7 @@ fn saved_search_menu(ui: &mut Ui, item: &SavedSearch, index: usize, count: usize
             id,
             target: RunTarget::ActiveTab,
         }
-        .schedule();
+        .schedule(ui.ctx());
         ui.close();
     }
     if ui.button("Run in new tab").clicked() {
@@ -560,16 +476,16 @@ fn saved_search_menu(ui: &mut Ui, item: &SavedSearch, index: usize, count: usize
             id,
             target: RunTarget::NewTab,
         }
-        .schedule();
+        .schedule(ui.ctx());
         ui.close();
     }
     ui.separator();
     if ui.button("Edit…").clicked() {
-        ActionToPerform::EditSavedSearch(id).schedule();
+        ActionToPerform::EditSavedSearch(id).schedule(ui.ctx());
         ui.close();
     }
     if ui.button("Duplicate").clicked() {
-        ActionToPerform::DuplicateSavedSearch(id).schedule();
+        ActionToPerform::DuplicateSavedSearch(id).schedule(ui.ctx());
         ui.close();
     }
     if ui.button("Copy query").clicked() {
@@ -581,19 +497,19 @@ fn saved_search_menu(ui: &mut Ui, item: &SavedSearch, index: usize, count: usize
         .add_enabled(index > 0, egui::Button::new("Move up"))
         .clicked()
     {
-        ActionToPerform::MoveSavedSearch { id, to: index - 1 }.schedule();
+        ActionToPerform::MoveSavedSearch { id, to: index - 1 }.schedule(ui.ctx());
         ui.close();
     }
     if ui
         .add_enabled(index + 1 < count, egui::Button::new("Move down"))
         .clicked()
     {
-        ActionToPerform::MoveSavedSearch { id, to: index + 1 }.schedule();
+        ActionToPerform::MoveSavedSearch { id, to: index + 1 }.schedule(ui.ctx());
         ui.close();
     }
     ui.separator();
     if ui.button("Delete").clicked() {
-        ActionToPerform::DeleteSavedSearch(id).schedule();
+        ActionToPerform::DeleteSavedSearch(id).schedule(ui.ctx());
         ui.close();
     }
 }

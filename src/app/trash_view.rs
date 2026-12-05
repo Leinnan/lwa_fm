@@ -6,9 +6,9 @@ use super::{
     App,
     commands::{ActionToPerform, ModalWindow, TabAction, TabTarget},
     dock::CurrentPath,
-    file_ops::{AfterOp, PendingDelete},
+    file_ops::{PendingDelete, Removal},
 };
-use crate::fileops::{FileOp, trash_bin, trash_bin::TrashKey};
+use crate::fileops::{trash_bin, trash_bin::TrashKey};
 use egui::{Context, Ui};
 
 impl App {
@@ -20,7 +20,7 @@ impl App {
                 .get_current_path()
                 .or_else(|| directories::UserDirs::new().map(|d| d.home_dir().to_path_buf()))
                 .unwrap_or_default();
-            Some(self.tabs.open_in_new_tab(&start))
+            self.tabs.open_in_new_tab(&start)
         } else {
             self.tabs.get_current_index()
         };
@@ -29,7 +29,7 @@ impl App {
         };
         if new_tab {
             // The new tab opens its start folder first; the Trash follows it.
-            TabAction::ChangePaths(CurrentPath::Trash).schedule_tab(tab_id);
+            TabAction::ChangePaths(CurrentPath::Trash).schedule_tab(ctx, tab_id);
         } else {
             self.handle_action(
                 ctx,
@@ -65,10 +65,14 @@ impl App {
             .collect()
     }
 
-    pub(crate) fn restore_trash_selection(&mut self, ctx: &Context) {
-        let keys = self.selected_trash_keys();
-        if !keys.is_empty() && trash_bin::supports_restore() {
-            self.submit_file_op(ctx, FileOp::RestoreTrashed(keys), AfterOp::Nothing);
+    /// Puts the selected Recycle Bin rows back where they were deleted
+    /// from, where the system allows it: the core restores them.
+    pub(crate) fn restore_trash_selection(&mut self, _ctx: &Context) {
+        if let Some(tab) = self.tabs.get_current_index()
+            && self.in_trash_view()
+        {
+            self.tabs
+                .send_to_core(dirfleet_core::app::Event::RestoreSelection { tab: tab.number() });
         }
     }
 
@@ -80,9 +84,7 @@ impl App {
         }
         self.pending_delete = PendingDelete {
             paths: keys.iter().map(|key| key.path.clone()).collect(),
-            permanent: true,
-            trash: Some(keys),
-            empty_trash: false,
+            removal: Removal::Purge,
         };
         self.display_modal = Some(ModalWindow::ConfirmDelete);
     }
@@ -91,9 +93,7 @@ impl App {
     pub(crate) fn confirm_empty_trash(&mut self) {
         self.pending_delete = PendingDelete {
             paths: Vec::new(),
-            permanent: true,
-            trash: None,
-            empty_trash: true,
+            removal: Removal::EmptyTrash,
         };
         self.display_modal = Some(ModalWindow::ConfirmDelete);
     }
@@ -110,18 +110,18 @@ impl App {
         let new_tab =
             response.middle_clicked() || (response.clicked() && ui.input(|i| i.modifiers.command));
         if response.clicked() || new_tab {
-            ActionToPerform::OpenTrash { new_tab }.schedule();
+            ActionToPerform::OpenTrash { new_tab }.schedule(ui.ctx());
         }
         if let Some(payload) = response.dnd_release_payload::<crate::app::file_ops::DraggedPaths>()
         {
-            ActionToPerform::DropToTrash(payload.0.clone()).schedule();
+            ActionToPerform::DropToTrash(payload.0.clone()).schedule(ui.ctx());
         }
         response.context_menu(|ui| {
             if ui.button("Open in new tab").clicked() {
-                ActionToPerform::OpenTrash { new_tab: true }.schedule();
+                ActionToPerform::OpenTrash { new_tab: true }.schedule(ui.ctx());
             }
             if ui.button(format!("Empty {}…", trash_bin::LABEL)).clicked() {
-                ActionToPerform::ConfirmEmptyTrash.schedule();
+                ActionToPerform::ConfirmEmptyTrash.schedule(ui.ctx());
             }
         });
     }

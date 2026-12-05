@@ -44,32 +44,38 @@ impl App {
         })
     }
 
-    /// Shows the core's errors that egui doesn't already say itself (a
-    /// file operation's failure is egui's own toast).
-    pub(crate) fn follow_core_toasts(&mut self) {
-        let fresh: Vec<String> = self
+    /// Says what the core says, each toast once.
+    pub(crate) fn follow_core_toasts(&mut self, ctx: &Context) {
+        use dirfleet_core::app::ToastKind;
+        let seen = self.core_toasts_seen;
+        for toast in self
             .tabs
             .core_view()
             .toasts
             .iter()
-            .filter(|toast| toast.id > self.core_toasts_seen)
-            .filter(|toast| toast.kind == dirfleet_core::app::ToastKind::Error)
-            .map(|toast| toast.text.clone())
-            .collect();
-        if let Some(last) = self.tabs.core_view().toasts.iter().map(|t| t.id).max() {
-            self.core_toasts_seen = self.core_toasts_seen.max(last);
+            .filter(|toast| toast.id > seen)
+        {
+            let kind = match toast.kind {
+                ToastKind::Error => egui_mev_widgets::ToastKind::Error,
+                ToastKind::Info => egui_mev_widgets::ToastKind::Info,
+                ToastKind::Success => egui_mev_widgets::ToastKind::Ok,
+                ToastKind::Warning => egui_mev_widgets::ToastKind::Warn,
+            };
+            egui_mev_widgets::Toasts::push(ctx, toast.text.clone(), kind);
+            self.core_toasts_seen = self.core_toasts_seen.max(toast.id);
         }
-        for text in fresh {
-            if !self.file_ops.said_error(&text) {
-                crate::toast!(Error, "{text}");
-            }
-        }
+    }
+
+    /// Says `text` through the core, as its own toasts are.
+    pub(crate) fn toast(&mut self, kind: dirfleet_core::app::ToastKind, text: String) {
+        self.tabs
+            .send_to_core(dirfleet_core::app::Event::ShowToast { kind, text });
     }
 
     /// Draws the core's Compress dialog.
     pub(crate) fn compress_ui(&mut self, ctx: &Context) {
         let Some((tab, view)) = self.compressing() else {
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
             return;
         };
         let id = egui::Id::unique(("compress_name", tab));
@@ -131,14 +137,14 @@ impl App {
         }
         if ends {
             ctx.data_mut(|data| data.remove::<String>(id));
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
         }
     }
 
     /// Draws the password prompt of an archive the core waits on.
     pub(crate) fn archive_password_ui(&mut self, ctx: &Context) {
         let Some(view) = self.tabs.core_view().archive_password.clone() else {
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
             return;
         };
         let id = egui::Id::unique("archive_password");
@@ -193,7 +199,7 @@ impl App {
                 } else {
                     Event::CancelArchivePassword
                 });
-                ActionToPerform::CloseActiveModalWindow.schedule();
+                ActionToPerform::CloseActiveModalWindow.schedule(ctx);
             }
             None => {
                 ctx.data_mut(|data| {
@@ -207,7 +213,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::commands::COMMANDS_QUEUE;
     use crate::app::dock::{CurrentPath, TabData, Workspace};
 
     fn run(app: &mut App, ctx: &Context, what: &str, done: &dyn Fn(&mut App) -> bool) {
@@ -221,7 +226,7 @@ mod tests {
 
     fn names(app: &mut App) -> Vec<String> {
         let tab = app.tabs.get_current_tab().expect("tab");
-        let mut names: Vec<String> = (0..tab.visible_entries.len())
+        let mut names: Vec<String> = (0..tab.rows.order.len())
             .filter_map(|row| tab.entry_at(row).map(|entry| entry.file_name.to_owned()))
             .collect();
         names.sort();
@@ -230,20 +235,20 @@ mod tests {
 
     fn select(app: &mut App, ctx: &Context, wanted: &[&str]) {
         let tab = app.tabs.get_current_tab().expect("tab");
-        let rows: Vec<usize> = (0..tab.visible_entries.len())
+        let rows: Vec<usize> = (0..tab.rows.order.len())
             .filter(|&row| {
                 tab.entry_at(row)
                     .is_some_and(|entry| wanted.contains(&entry.file_name))
             })
             .collect();
-        tab.selection.set_rows(rows);
+        let id = tab.id;
+        app.tabs.select_rows(id, rows);
         app.drain_command_queue(ctx);
     }
 
     #[test]
     fn archives_are_made_browsed_extracted_and_kept_as_they_are() {
         let _guard = egui_mev_test::snapshot_lock();
-        while COMMANDS_QUEUE.pop().is_some() {}
         let here = std::env::temp_dir()
             .canonicalize()
             .expect("temp dir")
@@ -263,7 +268,7 @@ mod tests {
 
         // Compress…, as the item menu and the dialog do.
         select(&mut app, &ctx, &["a.txt", "b.txt"]);
-        ActionToPerform::CoreEvent(Box::new(Event::StartCompress { tab })).schedule();
+        ActionToPerform::CoreEvent(Box::new(Event::StartCompress { tab })).schedule(&ctx);
         run(&mut app, &ctx, "asked", &|app| {
             app.display_modal == Some(ModalWindow::Compress)
         });
@@ -287,7 +292,7 @@ mod tests {
                 .map(|entry| entry.to_entry())
                 .expect("entry")
         };
-        crate::app::dock::MyTabViewer::activate_entry_for_test(&activated, tab);
+        crate::app::dock::MyTabViewer::activate_entry_for_test(&ctx, &activated, tab);
         run(&mut app, &ctx, "inside", &|app| {
             app.tabs.get_current_tab().is_some_and(|tab| {
                 matches!(&tab.current_path, CurrentPath::One(path)
@@ -301,21 +306,15 @@ mod tests {
             .get_current_tab()
             .and_then(|tab| tab.current_path.single_path())
             .expect("a place");
-        app.submit_file_op(
-            &ctx,
-            crate::fileops::FileOp::NewFolder { parent: inside },
-            crate::app::file_ops::AfterOp::Nothing,
-        );
+        app.submit_file_op(&ctx, crate::fileops::FileOp::NewFolder { parent: inside });
         app.drain_command_queue(&ctx);
-        let toasts = crate::app::PENDING_TOASTS
-            .lock()
-            .map(|toasts| {
-                toasts
-                    .iter()
-                    .map(|(_, text)| text.clone())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let toasts: Vec<String> = app
+            .tabs
+            .core_view()
+            .toasts
+            .iter()
+            .map(|toast| toast.text.clone())
+            .collect();
         assert!(
             toasts.iter().any(|text| text.contains("inside an archive")),
             "{toasts:?}"
@@ -325,12 +324,11 @@ mod tests {
         app.tabs.send_to_core(Event::Back { tab });
         run(&mut app, &ctx, "back", &|app| names(app).len() == 3);
         select(&mut app, &ctx, &["pack.zip"]);
-        ActionToPerform::CoreEvent(Box::new(Event::ExtractHere { tab })).schedule();
+        ActionToPerform::CoreEvent(Box::new(Event::ExtractHere { tab })).schedule(&ctx);
         run(&mut app, &ctx, "extracted", &|_| {
             here.join("pack/a.txt").is_file()
         });
         let _ = std::fs::remove_dir_all(&here);
-        while COMMANDS_QUEUE.pop().is_some() {}
     }
 
     /// Selects `name` and opens it as a double click does.
@@ -343,7 +341,7 @@ mod tests {
                 .map(|entry| entry.to_entry())
                 .expect("entry")
         };
-        crate::app::dock::MyTabViewer::activate_entry_for_test(&entry, tab);
+        crate::app::dock::MyTabViewer::activate_entry_for_test(ctx, &entry, tab);
     }
 
     fn inside(app: &mut App, archive: &str) -> bool {
@@ -371,7 +369,6 @@ mod tests {
     #[test]
     fn a_file_in_an_archive_opens_from_a_copy_after_the_password_it_asks_for() {
         let _guard = egui_mev_test::snapshot_lock();
-        while COMMANDS_QUEUE.pop().is_some() {}
         let here = std::env::temp_dir()
             .canonicalize()
             .expect("temp dir")
@@ -441,6 +438,5 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&copy).expect("a copy"), "inside");
         assert!(app.tabs.core_view().archive_password.is_none());
         let _ = std::fs::remove_dir_all(&here);
-        while COMMANDS_QUEUE.pop().is_some() {}
     }
 }

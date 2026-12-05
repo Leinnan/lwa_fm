@@ -2,47 +2,24 @@
 //! built app can't read every folder. With the grant, macOS stops asking
 //! for Desktop, Documents, Downloads, iCloud Drive and external drives one
 //! by one.
+//!
+//! The core decides when it shows ([`AccessView::prompt`]), watches for the
+//! grant and restarts the app; egui draws it and sends what was clicked.
+//!
+//! [`AccessView::prompt`]: dirfleet_core::app::AccessView
 
 use super::App;
-use std::time::Duration;
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum DiskAccessPrompt {
-    #[default]
-    Hidden,
-    /// Access is missing: offer to open System Settings.
-    Ask,
-    /// System Settings was opened: watch for the grant.
-    Waiting,
-    /// Granted, but only a new process gets it.
-    Restart,
-}
-
-impl DiskAccessPrompt {
-    /// The banner's state at launch.
-    pub fn at_launch(ask: bool) -> Self {
-        if ask && crate::shell::app_bundle().is_some() && !crate::shell::has_full_disk_access() {
-            Self::Ask
-        } else {
-            Self::Hidden
-        }
-    }
-}
+use dirfleet_core::app::{DiskAccessPrompt, Event};
 
 impl App {
     pub(crate) fn disk_access_banner(&mut self, root: &mut egui::Ui) {
-        if self.disk_access == DiskAccessPrompt::Hidden {
+        let prompt = self.tabs.core_view().access.prompt;
+        if prompt == DiskAccessPrompt::Hidden {
             return;
         }
         let ctx = root.ctx().clone();
-        if self.disk_access == DiskAccessPrompt::Waiting {
-            if crate::shell::has_full_disk_access() {
-                self.disk_access = DiskAccessPrompt::Restart;
-            } else {
-                ctx.request_repaint_after(Duration::from_secs(1));
-            }
-        }
         let palette = egui_mev_theme::Theme::of(&ctx).palette(ctx.global_style().visuals.dark_mode);
+        let mut clicked = None;
         egui::Panel::top("disk_access")
             .resizable(false)
             .frame(
@@ -52,7 +29,7 @@ impl App {
             )
             .show(root, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(match self.disk_access {
+                    ui.label(match prompt {
                         DiskAccessPrompt::Restart => {
                             "Full Disk Access is on. Restart DirFleet to use it."
                         }
@@ -65,35 +42,36 @@ impl App {
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        self.disk_access_buttons(ui);
+                        clicked = disk_access_buttons(ui, prompt);
                     });
                 });
             });
+        if let Some(event) = clicked {
+            self.tabs.send_to_core(event);
+        }
     }
+}
 
-    fn disk_access_buttons(&mut self, ui: &mut egui::Ui) {
-        if self.disk_access == DiskAccessPrompt::Restart {
-            if ui.button("Restart DirFleet").clicked() {
-                if let Err(error) = crate::shell::relaunch_after_exit() {
-                    log::warn!("{error}");
-                }
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            if ui.button("Later").clicked() {
-                self.disk_access = DiskAccessPrompt::Hidden;
-            }
-            return;
+/// The banner's buttons; the event of the one clicked.
+fn disk_access_buttons(ui: &mut egui::Ui, prompt: DiskAccessPrompt) -> Option<Event> {
+    let mut clicked = None;
+    if prompt == DiskAccessPrompt::Restart {
+        if ui.button("Restart DirFleet").clicked() {
+            clicked = Some(Event::RestartApp);
         }
-        if ui.button("Don't ask again").clicked() {
-            self.settings.ask_full_disk_access = false;
-            self.disk_access = DiskAccessPrompt::Hidden;
+        if ui.button("Later").clicked() {
+            clicked = Some(Event::DismissDiskAccess { forever: false });
         }
-        if ui.button("Not now").clicked() {
-            self.disk_access = DiskAccessPrompt::Hidden;
-        }
-        if ui.button("Open System Settings").clicked() {
-            crate::shell::open_full_disk_access_settings();
-            self.disk_access = DiskAccessPrompt::Waiting;
-        }
+        return clicked;
     }
+    if ui.button("Don't ask again").clicked() {
+        clicked = Some(Event::DismissDiskAccess { forever: true });
+    }
+    if ui.button("Not now").clicked() {
+        clicked = Some(Event::DismissDiskAccess { forever: false });
+    }
+    if ui.button("Open System Settings").clicked() {
+        clicked = Some(Event::OpenDiskAccessSettings);
+    }
+    clicked
 }

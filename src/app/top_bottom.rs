@@ -1,16 +1,15 @@
 use super::keymap::{self, Command};
 use super::search::{Age, Chip, Cmp, FileKind};
 use super::{
-    ActionToPerform, App, DataSource, DisplayType, MatchMode, SavedSearches, Search,
-    SearchTermType, Sort,
+    ActionToPerform, App, DisplayType, MatchMode, SavedSearches, Search, SearchTermType, Sort,
     commands::TabAction,
-    directory_view_settings::{DirectoryShowHidden, DirectoryViewSettings},
+    directory_view_settings::{DirectoryViewSettings, change_folder_view},
     dock::TabData,
     ui::{self, Palette},
 };
 use crate::app::dock::TabId;
+use crate::locations::Locations;
 use crate::widgets::chip_input;
-use crate::{helper::DataHolder, locations::Locations};
 use egui::{Ui, Vec2};
 use lucide_icons::Icon;
 use std::{
@@ -92,8 +91,8 @@ impl App {
     fn trash_display(tab: &TabData, ui: &mut Ui) {
         ui.label(ui::glyph(Icon::Trash2));
         ui.strong(crate::fileops::trash_bin::LABEL);
-        if !tab.listing.is_empty() && ui.button("Empty…").clicked() {
-            ActionToPerform::ConfirmEmptyTrash.schedule();
+        if !tab.rows.listing.is_empty() && ui.button("Empty…").clicked() {
+            ActionToPerform::ConfirmEmptyTrash.schedule(ui.ctx());
         }
     }
 
@@ -110,7 +109,7 @@ impl App {
             .on_hover_text(keymap::tooltip(ui.ctx(), Command::FocusAddress))
             .on_hover_cursor(egui::CursorIcon::Text);
         if background.clicked() && editable && tab.path_edit.is_none() {
-            ActionToPerform::ToggleTopEdit.schedule();
+            ActionToPerform::ToggleTopEdit.schedule(ui.ctx());
         }
         let editing = tab.path_edit.is_some();
         if !editing {
@@ -168,7 +167,7 @@ impl App {
         let ctx = &root.ctx().clone();
         let layout = ui::PanelLayout::new(
             ctx.content_rect().width(),
-            self.settings.sidebar_visible,
+            self.settings.panels.sidebar_shown,
             self.settings.inspector_visible,
         );
         // Show what is on screen, not the preference: narrow windows hide
@@ -181,18 +180,17 @@ impl App {
             .core_view()
             .window(window.id.number())
             .is_some_and(|window| window.other_pane.is_some());
-        let undo = self
-            .file_ops
-            .undo
-            .peek_undo()
-            .map(super::undo::UndoItem::label);
-        let redo = self
-            .file_ops
-            .undo
-            .peek_redo()
-            .map(super::undo::UndoItem::label);
+        // What Undo and Redo would do, as the core words it.
+        let undo = self.tabs.core_view().undo.clone();
+        let redo = self.tabs.core_view().redo.clone();
         let mut inline_search = false;
-        let mut search_out = SearchBarOutput::default();
+        let mut search_out = SearchBarOutput {
+            before: self
+                .tabs
+                .get_current_tab()
+                .and_then(|tab| tab.search.clone()),
+            ..SearchBarOutput::default()
+        };
         // A fixed height: a resizable panel keeps whatever height it once
         // had in memory, and the bar used to grow and never shrink back.
         let margin = ui::toolbar_margin(root);
@@ -212,21 +210,23 @@ impl App {
             .show(root, |ui| {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
+                    // The core keeps each tab's history.
+                    let (back, forward) = self
+                        .tabs
+                        .get_current_index()
+                        .and_then(|id| self.tabs.shown_in_core(id))
+                        .map_or((false, false), |tab| (tab.nav.back, tab.nav.forward));
                     let Some(tab) = self.tabs.get_current_tab() else {
                         return;
                     };
-                    ui.add_enabled_ui(tab.can_go_back(), |ui| {
-                        if toolbar_button(ui, Icon::ArrowLeft, Command::Back, false).clicked()
-                            && let Some(action) = tab.go_back()
-                        {
-                            action.schedule();
+                    ui.add_enabled_ui(back, |ui| {
+                        if toolbar_button(ui, Icon::ArrowLeft, Command::Back, false).clicked() {
+                            ActionToPerform::RunCommand(Command::Back).schedule(ui.ctx());
                         }
                     });
-                    ui.add_enabled_ui(tab.can_go_forward(), |ui| {
-                        if toolbar_button(ui, Icon::ArrowRight, Command::Forward, false).clicked()
-                            && let Some(action) = tab.go_forward()
-                        {
-                            action.schedule();
+                    ui.add_enabled_ui(forward, |ui| {
+                        if toolbar_button(ui, Icon::ArrowRight, Command::Forward, false).clicked() {
+                            ActionToPerform::RunCommand(Command::Forward).schedule(ui.ctx());
                         }
                     });
                     ui.add_enabled_ui(tab.current_path.parent().is_some(), |ui| {
@@ -234,7 +234,7 @@ impl App {
                             && let Some(parent) = tab.current_path.parent()
                         {
                             TabAction::ChangePaths(crate::app::dock::existing_dir(parent))
-                                .schedule_tab(tab.id);
+                                .schedule_tab(ui.ctx(), tab.id);
                         }
                     });
                     // Decide from the space left what fits beside the path,
@@ -289,7 +289,7 @@ impl App {
                         )
                         .clicked()
                         {
-                            ActionToPerform::RunCommand(Command::FocusSearch).schedule();
+                            ActionToPerform::RunCommand(Command::FocusSearch).schedule(ui.ctx());
                         }
                         Self::path_field(tab, ui);
                     });
@@ -304,7 +304,7 @@ impl App {
     #[allow(clippy::too_many_lines)]
     fn search_panel(&mut self, root: &mut Ui, inline: bool, mut out: SearchBarOutput) {
         let ctx = &root.ctx().clone();
-        let saved = super::saved_searches::load_saved(ctx);
+        let saved = super::saved_searches::saved_list(&self.tabs);
         let Some(tab) = self.tabs.get_current_tab() else {
             return;
         };
@@ -315,9 +315,9 @@ impl App {
         let tab_id = tab.id;
         let favorites_scope = tab.current_path.multiple_paths();
         let loading = tab.load.is_loading();
-        let result_count = tab.visible_entries.len();
+        let result_count = tab.rows.order.len();
         let was_searching = tab.is_searching();
-        let favorites = ctx.data_get_persisted::<Locations>().unwrap_or_default();
+        let favorites = Locations::favorites(ctx);
         let has_favorites = !favorites.locations.is_empty();
         let field_id = egui::Id::unique(("search_field", tab_id));
         let (extensions, folders) = search_suggestions(ctx, tab, field_id);
@@ -373,7 +373,7 @@ impl App {
                         usize::from(favorites_scope),
                     );
                     if let Some(index) = choice {
-                        TabAction::SearchInFavorites(index == 1).schedule_tab(tab_id);
+                        TabAction::SearchInFavorites(index == 1).schedule_tab(ui.ctx(), tab_id);
                     }
                     wrap_unless_room(ui, SUBFOLDER_OPTIONS_WIDTH);
                     let mut subfolders = search.depth > 1;
@@ -383,7 +383,6 @@ impl App {
                         .changed()
                     {
                         search.depth = if subfolders { 4 } else { 1 };
-                        out.rescan = true;
                         out.commit = Some("search subfolders".to_owned());
                     }
                     if subfolders {
@@ -416,11 +415,9 @@ impl App {
                             .on_hover_text("How many folder levels to search");
                         labelled_combo(&depth, "Search depth", &selected);
                         if ignored_changed {
-                            out.rescan = true;
                             out.commit = Some("search ignored items".to_owned());
                         }
                         if before != search.depth {
-                            out.rescan = true;
                             out.commit = Some("search depth".to_owned());
                         }
                     }
@@ -487,55 +484,43 @@ impl App {
                         ui.weak("Nothing matched in this folder.");
                         if ui.button("Search subfolders").clicked() {
                             search.depth = 4;
-                            out.rescan = true;
                             out.commit = Some("search subfolders".to_owned());
                         }
                         if has_favorites
                             && !favorites_scope
                             && ui.button("Search favorites").clicked()
                         {
-                            TabAction::SearchInFavorites(true).schedule_tab(tab_id);
+                            TabAction::SearchInFavorites(true).schedule_tab(ui.ctx(), tab_id);
                         }
                     });
                 }
             });
 
-        // Typing into or clearing the box of a deep search changes what has
-        // to be scanned, since an empty query only lists the folder itself.
-        let now_searching = search.has_query();
-        if search.depth > 1 && now_searching != was_searching {
-            out.rescan = true;
+        if out.to_results && !tab.rows.order.is_empty() {
+            tab.core_events.push(dirfleet_core::app::Event::MoveCursor {
+                tab: tab.id.number(),
+                row: 0,
+                command: false,
+                shift: false,
+            });
         }
-        // Adding or removing `in:` folders changes what is scanned.
-        out.rescan |= out
-            .commit
-            .as_deref()
-            .is_some_and(|label| label.contains(" in:"));
-        if out.to_results && !tab.visible_entries.is_empty() {
-            tab.selection.select_only(0);
-        }
+        // What the widgets changed goes to the core, which records it.
+        let edited = tab.search.clone();
+        let tab_number = tab_id.number();
         if out.close {
-            tab.toggle_search();
-            out.commit = Some("close search".to_owned());
-        }
-        if out.rescan {
-            tab.update_visible_entries();
-            TabAction::RequestFilesRefresh.schedule_tab(tab_id);
-        } else if out.typed || out.preview || out.commit.is_some() {
-            TabAction::FilterChanged.schedule_tab(tab_id);
+            self.tabs
+                .send_to_core(dirfleet_core::app::Event::CloseSearch { tab: tab_number });
+        } else if out.escape {
+            self.tabs
+                .send_to_core(dirfleet_core::app::Event::SearchEscape { tab: tab_number });
+        } else if edited != out.before {
+            self.tabs
+                .edit_search(tab_id, edited.as_ref(), out.commit.is_some());
         }
         if out.stop {
             // The core walks the search: it keeps what it found so far.
             self.tabs
-                .send_to_core(dirfleet_core::app::Event::StopSearch {
-                    tab: tab_id.number(),
-                });
-        }
-        if out.typed {
-            self.search_typed(tab_id);
-        }
-        if let Some(label) = out.commit {
-            self.commit_search(tab_id, &label);
+                .send_to_core(dirfleet_core::app::Event::StopSearch { tab: tab_number });
         }
         match out.saved_action {
             Some(SavedAction::Save) => self.open_save_dialog(ctx),
@@ -564,8 +549,7 @@ impl App {
                     let Some(tab) = self.tabs.get_current_tab() else {
                         return;
                     };
-                    let folder = tab.current_path.single_path();
-                    let count = tab.visible_entries.len();
+                    let count = tab.rows.order.len();
                     let total = tab.total_entry_count();
                     ui.weak(if count == total {
                         format!("{count} items")
@@ -577,8 +561,8 @@ impl App {
                         let bytes: u64 = tab
                             .selection
                             .rows()
-                            .filter_map(|row| tab.visible_entries.get(row))
-                            .map(|&index| tab.listing.meta(index as usize).size)
+                            .filter_map(|row| tab.rows.order.get(row))
+                            .map(|&index| tab.rows.listing.meta(index as usize).size)
                             .sum();
                         let text = if bytes > 0 {
                             format!(
@@ -601,11 +585,8 @@ impl App {
                         ui.weak(tab.load.progress().unwrap_or("Loading…"));
                     }
                     self.file_ops_status(ui);
-                    if let Some(panel) = crate::plugins::ui::jobs_status(ui, &mut self.plugins) {
-                        self.plugins.show_panel(&panel);
-                        self.display_modal = Some(super::commands::ModalWindow::PluginResults);
-                    }
-                    self.drive_status(ui, folder.as_deref());
+                    self.plugin_jobs_ui(ui);
+                    self.drive_status(ui);
                 });
             });
     }
@@ -620,7 +601,7 @@ pub(super) fn breadcrumb_menu_entry(ui: &mut Ui, part: &TopDisplayPathPart) {
         .clicked()
     {
         if let Some(action) = ActionToPerform::path_from_str(&part.path, false) {
-            action.schedule();
+            action.schedule(ui.ctx());
         }
         ui.close();
     }
@@ -650,7 +631,7 @@ pub fn group_options(ui: &mut Ui, tab: &TabData) {
             tab: tab.id.number(),
             group,
         }))
-        .schedule();
+        .schedule(ui.ctx());
     }
 }
 
@@ -663,15 +644,9 @@ pub fn group_submenu(ui: &mut Ui, tab: &TabData) {
 
 /// The Sort submenu used in context menus; saves the change for the folder.
 pub fn sort_submenu(ui: &mut Ui, tab: &TabData) {
-    let mut view = ui
-        .data_get_path_or_persisted::<DirectoryViewSettings>(&tab.current_path)
-        .data;
-    let old = (view.sorting, view.invert_sort);
+    let mut view = tab.view_settings();
     ui.menu_button("Sort by", |ui| sort_options(ui, &mut view));
-    if old != (view.sorting, view.invert_sort) {
-        ui.data_set_path(&tab.current_path, view);
-        ActionToPerform::ViewSettingsChanged(DataSource::Local).schedule();
-    }
+    change_folder_view(ui.ctx(), tab, view.applied_to(tab.folder_view));
 }
 
 /// The narrowest the path field gets before controls beside it give way,
@@ -694,10 +669,7 @@ fn toolbar_button(ui: &mut Ui, icon: Icon, command: Command, active: bool) -> eg
 /// Sort, then List and Grid as one segment. The bar lays them out right to
 /// left, so they are added in that order.
 fn view_group(ui: &mut Ui, tab: &TabData) {
-    let mut view = ui
-        .data_get_path_or_persisted::<DirectoryViewSettings>(&tab.current_path)
-        .data;
-    let old = (view.display_type, view.sorting, view.invert_sort);
+    let mut view = tab.view_settings();
     ui::icon_menu_button(ui, Icon::ArrowUpDown, "Sort files", |ui| {
         ui.strong("Sort by");
         sort_options(ui, &mut view);
@@ -717,26 +689,17 @@ fn view_group(ui: &mut Ui, tab: &TabData) {
             view.display_type = DisplayType::List;
         }
     });
-    if old != (view.display_type, view.sorting, view.invert_sort) {
-        ui.data_set_path(&tab.current_path, view);
-        ActionToPerform::ViewSettingsChanged(DataSource::Local).schedule();
-    }
+    change_folder_view(ui.ctx(), tab, view.applied_to(tab.folder_view));
 }
 
 /// The view choices as menu items, for when the bar has no room for them.
 fn view_menu_items(ui: &mut Ui, tab: &TabData) {
-    let mut view = ui
-        .data_get_path_or_persisted::<DirectoryViewSettings>(&tab.current_path)
-        .data;
-    let old = (view.display_type, view.sorting, view.invert_sort);
+    let mut view = tab.view_settings();
     ui.selectable_value(&mut view.display_type, DisplayType::List, "List view");
     ui.selectable_value(&mut view.display_type, DisplayType::Icons, "Grid view");
     ui.menu_button("Sort by", |ui| sort_options(ui, &mut view));
     group_submenu(ui, tab);
-    if old != (view.display_type, view.sorting, view.invert_sort) {
-        ui.data_set_path(&tab.current_path, view);
-        ActionToPerform::ViewSettingsChanged(DataSource::Local).schedule();
-    }
+    change_folder_view(ui.ctx(), tab, view.applied_to(tab.folder_view));
 }
 
 /// What the More menu shows besides its fixed entries.
@@ -774,18 +737,23 @@ fn more_menu(ui: &mut Ui, tab: &TabData, more: MoreMenu<'_>) {
         keymap::menu_toggle(ui, Command::ToggleSidebar, sidebar);
         keymap::menu_toggle(ui, Command::ToggleInspector, inspector);
         ui.separator();
-        let mut hidden = ui
-            .data_get_path_or_persisted::<DirectoryShowHidden>(&tab.current_path)
-            .data;
-        if ui.checkbox(&mut hidden.0, "Show hidden files").changed() {
-            ui.data_set_path(&tab.current_path, hidden);
-            TabAction::RequestFilesRefresh.schedule_tab(tab.id);
-            ActionToPerform::ViewSettingsChanged(DataSource::Local).schedule();
+        let mut hidden = tab.folder_view.show_hidden;
+        if ui.checkbox(&mut hidden, "Show hidden files").changed() {
+            change_folder_view(
+                ui.ctx(),
+                tab,
+                dirfleet_core::app::FolderView {
+                    show_hidden: hidden,
+                    ..tab.folder_view
+                },
+            );
+            TabAction::RequestFilesRefresh.schedule_tab(ui.ctx(), tab.id);
         }
-        if let Some(path) = tab.current_path.single_path()
-            && ui.button("Open in terminal").clicked()
-        {
-            ActionToPerform::OpenInTerminal(path).schedule();
+        if tab.current_path.single_path().is_some() && ui.button("Open in terminal").clicked() {
+            ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::OpenInTerminal {
+                tab: tab.id.number(),
+            }))
+            .schedule(ui.ctx());
             ui.close();
         }
         keymap::menu_button(ui, Command::Refresh);
@@ -794,7 +762,7 @@ fn more_menu(ui: &mut Ui, tab: &TabData, more: MoreMenu<'_>) {
             ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::OpenFolder {
                 tab: tab.id.number(),
             }))
-            .schedule();
+            .schedule(ui.ctx());
             ui.close();
         }
         keymap::menu_button(ui, Command::NewFolder);
@@ -850,7 +818,7 @@ fn toolbar_search_field(ui: &mut Ui, tab: &mut TabData, out: &mut SearchBarOutpu
             },
         );
         if input.text.is_some_and(|text| text.gained_focus()) {
-            ActionToPerform::RunCommand(Command::FocusSearch).schedule();
+            ActionToPerform::RunCommand(Command::FocusSearch).schedule(ui.ctx());
         }
         return;
     }
@@ -868,7 +836,7 @@ fn search_suggestions(
     if !chip_input::is_editing(ctx, field_id) {
         return (Vec::new(), Vec::new());
     }
-    let favorites = ctx.data_get_persisted::<Locations>().unwrap_or_default();
+    let favorites = Locations::favorites(ctx);
     (
         common_extensions(tab),
         chip_input::folder_choices(
@@ -903,8 +871,6 @@ fn search_input(
             folders,
         },
     );
-    out.typed |= input.text_changed;
-    out.preview |= input.preview;
     if let Some(label) = input.chips_changed {
         out.commit = Some(label);
     }
@@ -923,19 +889,13 @@ fn search_input(
         response.request_focus();
         ctx.data_mut(|data| data.insert_temp(flag, true));
     }
+    // Esc clears the text, then the pills, then closes: the core does it.
     if response.lost_focus()
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
-        if !search.value.is_empty() {
-            search.value.clear();
-            out.typed = true;
+        out.escape = true;
+        if !search.value.is_empty() || !search.chips.is_empty() {
             response.request_focus();
-        } else if !search.chips.is_empty() {
-            search.chips.clear();
-            out.commit = Some("clear search".to_owned());
-            response.request_focus();
-        } else {
-            out.close = true;
         }
     }
     if response.has_focus()
@@ -1000,15 +960,14 @@ fn labelled_combo(response: &egui::Response, label: &str, selected: &str) {
 #[derive(Default)]
 #[allow(clippy::struct_excessive_bools)]
 struct SearchBarOutput {
-    /// The typed text changed; recorded for undo after a pause.
-    typed: bool,
-    /// A pill is being edited: filter again, record when the editor closes.
-    preview: bool,
-    /// A change to record for undo now, with its label.
+    /// The tab's search before the widgets drew: what they changed goes to
+    /// the core.
+    before: Option<Search>,
+    /// A change to record for undo now (the core words it).
     commit: Option<String>,
-    /// The folders or depth to scan changed.
-    rescan: bool,
     close: bool,
+    /// Esc in the input: the core clears the text, the pills, or closes.
+    escape: bool,
     stop: bool,
     to_results: bool,
     saved_action: Option<SavedAction>,
@@ -1045,9 +1004,9 @@ fn search_help(ui: &mut Ui) {
 fn common_extensions(tab: &TabData) -> Vec<String> {
     let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     // A sample is plenty for suggestions and keeps huge listings cheap.
-    for index in 0..tab.listing.len().min(5000) {
-        if tab.listing.is_file(index)
-            && let Some((_, ext)) = tab.listing.name(index).rsplit_once('.')
+    for index in 0..tab.rows.listing.len().min(5000) {
+        if tab.rows.listing.is_file(index)
+            && let Some((_, ext)) = tab.rows.listing.name(index).rsplit_once('.')
             && !ext.is_empty()
             && ext.len() <= 8
         {

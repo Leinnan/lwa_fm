@@ -1,9 +1,10 @@
 use super::{
     App,
-    settings::SidebarSection,
+    settings::{SIDEBAR_SECTIONS, SidebarSection, section_label},
     ui::{Palette, PanelLayout},
 };
-use crate::{helper::DataHolder, locations::Locations};
+use crate::locations::Locations;
+use dirfleet_core::app::Event;
 use egui::Ui;
 use std::path::{Path, PathBuf};
 
@@ -28,12 +29,11 @@ impl App {
             .get_current_tab()
             .and_then(|tab| tab.search.as_ref())
             .and_then(|search| search.saved_from);
-        let favorites = ui.data_get_persisted::<Locations>().unwrap_or_default();
-        let saved = super::saved_searches::load_saved(ui.ctx());
-        let recent = self.recent_folders(active.as_deref());
+        let favorites = Locations::favorites(ui.ctx());
+        let saved = super::saved_searches::saved_list(&self.tabs);
+        let recent = self.shown_recent(active.as_deref());
         // Only sections with something in them are shown.
         let shown: Vec<SidebarSection> = self
-            .settings
             .sidebar_order()
             .into_iter()
             .filter(|section| match section {
@@ -41,15 +41,16 @@ impl App {
                 SidebarSection::SavedSearches => !saved.searches.is_empty(),
                 SidebarSection::Recent => !recent.is_empty(),
                 SidebarSection::Locations => {
-                    !self.user_locations.locations.is_empty() || self.settings.show_trash
+                    !self.user_locations.locations.is_empty() || self.settings.core.show_trash
                 }
-                SidebarSection::Drives => self.drives.visible().next().is_some(),
+                SidebarSection::Drives => self.has_drives(),
+                SidebarSection::Tags => false,
             })
             .collect();
         let mut change = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (index, &section) in shown.iter().enumerate() {
-                let collapsed = self.settings.is_section_collapsed(section);
+                let collapsed = self.is_section_collapsed(section);
                 if let Some(next) =
                     Self::sidebar_section_header(ui, section, collapsed, index, &shown)
                 {
@@ -69,7 +70,7 @@ impl App {
                     SidebarSection::Locations => {
                         self.user_locations
                             .draw_source_list(ui, false, active.as_deref());
-                        if self.settings.show_trash {
+                        if self.settings.core.show_trash {
                             let in_trash = self
                                 .tabs
                                 .get_current_tab()
@@ -80,6 +81,8 @@ impl App {
                     SidebarSection::Drives => {
                         self.drives_sidebar(ui, active.as_deref(), &favorites);
                     }
+                    // Drawn after the others, by `tags_sidebar`.
+                    SidebarSection::Tags => {}
                 }
             }
             self.servers_sidebar(ui);
@@ -87,22 +90,18 @@ impl App {
         });
         match change {
             Some(SectionChange::Toggle(section)) => {
-                let collapsed = self.settings.is_section_collapsed(section);
-                self.settings.set_section_collapsed(section, !collapsed);
+                let collapsed = !self.is_section_collapsed(section);
+                self.tabs
+                    .send_to_core(Event::SetSectionCollapsed { section, collapsed });
             }
-            Some(SectionChange::Move(section, target)) => {
-                if let Some(to) = self
-                    .settings
-                    .sidebar_order()
-                    .iter()
-                    .position(|s| *s == target)
-                {
-                    self.settings.move_sidebar_section(section, to);
-                }
+            Some(SectionChange::Move(section, to)) => {
+                self.tabs
+                    .send_to_core(Event::MoveSidebarSection { section, to });
             }
             Some(SectionChange::CollapseAll(collapsed)) => {
-                for section in SidebarSection::ALL {
-                    self.settings.set_section_collapsed(section, collapsed);
+                for section in SIDEBAR_SECTIONS {
+                    self.tabs
+                        .send_to_core(Event::SetSectionCollapsed { section, collapsed });
                 }
             }
             None => {}
@@ -119,7 +118,7 @@ impl App {
         shown: &[SidebarSection],
     ) -> Option<SectionChange> {
         let mut change = None;
-        let response = super::ui::section_header(ui, section.label(), collapsed);
+        let response = super::ui::section_header(ui, section_label(section), collapsed);
         if response.clicked() {
             change = Some(SectionChange::Toggle(section));
         }
@@ -171,14 +170,14 @@ impl App {
         let ctx = &root.ctx().clone();
         let layout = PanelLayout::new(
             ctx.content_rect().width(),
-            self.settings.sidebar_visible,
+            self.settings.panels.sidebar_shown,
             self.settings.inspector_visible,
         );
         if !layout.sidebar {
             return;
         }
         let panel = egui::Panel::left("leftPanel")
-            .default_size(self.settings.sidebar_width.clamp(160.0, 280.0))
+            .default_size(self.settings.panels.sidebar_width.clamp(160.0, 280.0))
             .size_range(160.0..=280.0)
             .resizable(true)
             .frame(
@@ -191,20 +190,35 @@ impl App {
                     .inner_margin(8),
             )
             .show(root, |ui| self.locations_ui(ui));
-        self.settings.sidebar_width = panel.response.rect.width().clamp(160.0, 280.0);
+        self.settings.panels.sidebar_width = panel.response.rect.width().clamp(160.0, 280.0);
+    }
+
+    /// egui's sidebar sections, top to bottom, as the core orders them.
+    pub(crate) fn sidebar_order(&self) -> Vec<SidebarSection> {
+        self.tabs
+            .core_view()
+            .sidebar_order
+            .iter()
+            .copied()
+            .filter(|section| SIDEBAR_SECTIONS.contains(section))
+            .collect()
+    }
+
+    pub(crate) fn is_section_collapsed(&self, section: SidebarSection) -> bool {
+        self.tabs.core_view().collapsed_sections.contains(&section)
     }
 
     /// The last few folders opened, other than the active one; empty when
     /// the "Recent" section is turned off.
-    fn recent_folders(&self, active: Option<&Path>) -> Vec<PathBuf> {
-        if !self.settings.show_recent_folders {
+    pub(crate) fn shown_recent(&self, active: Option<&Path>) -> Vec<PathBuf> {
+        if !self.settings.core.show_recent {
             return Vec::new();
         }
-        self.recent_folders
-            .iter()
+        self.tabs
+            .recent()
+            .into_iter()
             .filter(|folder| Some(folder.as_path()) != active)
             .take(5)
-            .cloned()
             .collect()
     }
 
@@ -229,7 +243,7 @@ impl App {
                 && let Some(action) =
                     super::ActionToPerform::path_from_str(folder.to_string_lossy(), new_tab)
             {
-                action.schedule();
+                action.schedule(ui.ctx());
             }
             crate::app::file_ops::folder_drop_target(ui, &response, folder);
             response.context_menu(|ui| {

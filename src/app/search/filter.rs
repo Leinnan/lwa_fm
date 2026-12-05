@@ -15,13 +15,22 @@ mod tests {
             .map(|name| DirEntry::test_new(&format!("/opened_filter/{name}")))
             .collect();
         let listing = Listing::from_entries(&entries);
-        crate::app::open_history::record(std::path::Path::new("/opened_filter/seen.txt"));
+        crate::app::open_history::record(
+            &egui::Context::default(),
+            std::path::Path::new("/opened_filter/seen.txt"),
+        );
         let search = Search {
             chips: query::parse("opened:today").chips,
             ..Default::default()
         };
-        let order: Vec<u32> = (0..2).collect();
-        let shown = crate::app::dir_handling::filter_visible(&listing, &order, true, Some(&search));
+        let view = dirfleet_core::app::ListView {
+            sort: crate::app::Sort::Name,
+            invert: false,
+            show_hidden: true,
+            filter: Some(std::sync::Arc::new(search)),
+        };
+        let history = crate::app::open_history::history();
+        let shown = dirfleet_effects::display_order_with(&listing, &view, &*history);
         assert_eq!(shown, vec![0]);
     }
 }

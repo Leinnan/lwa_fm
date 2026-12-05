@@ -1,6 +1,6 @@
 use super::{
     App,
-    assets::{Preview, PreviewIntent},
+    assets::Preview,
     commands::{ActionToPerform, TabAction},
     ui::{self, Palette},
 };
@@ -14,7 +14,6 @@ pub struct InspectorView {
     pub tab_id: TabId,
     pub paths: Vec<PathBuf>,
     pub entry: Option<DirEntry>,
-    pub folder: Option<PathBuf>,
 }
 impl App {
     pub(crate) fn inspector_view(&mut self, _ctx: &Context) -> Option<InspectorView> {
@@ -26,7 +25,6 @@ impl App {
             .collect();
         Some(InspectorView {
             tab_id: tab.id,
-            folder: tab.current_path.single_path(),
             paths: entries.iter().map(DirEntry::get_path).collect(),
             entry: if entries.len() == 1 {
                 entries.into_iter().next()
@@ -69,16 +67,23 @@ impl App {
                     .filter(|item| item.path == entry.full_path_string());
                 ui.add_space(8.0);
                 let width = ui.available_width();
-                ui::card(ui).show(ui, |ui| {
-                    let target = Vec2::splat((width - 24.0).clamp(96.0, 300.0));
-                    let preview = self.assets.request_preview_at_size(
-                        ui.ctx(),
-                        &entry.entry_ref(),
-                        PreviewIntent::Focused,
-                        target,
-                    );
-                    render_preview(ui, &mut self.assets, &entry, preview, target);
-                });
+                let retry = ui::card(ui)
+                    .show(ui, |ui| {
+                        let target = Vec2::splat((width - 24.0).clamp(96.0, 300.0));
+                        let preview = self.assets.request_preview_at_size(
+                            ui.ctx(),
+                            &entry.entry_ref(),
+                            target,
+                        );
+                        render_preview(ui, &mut self.assets, &entry, preview, target)
+                    })
+                    .inner;
+                if retry {
+                    self.tabs
+                        .send_to_core(dirfleet_core::app::Event::RetryPreview {
+                            path: entry.full_path_string(),
+                        });
+                }
                 ui::section(ui, "Information");
                 ui::card(ui).show(ui, |ui| {
                     ui.add(egui::Label::new(egui::RichText::new(&entry.file_name).strong()).wrap());
@@ -126,16 +131,17 @@ impl App {
                 ui.horizontal(|ui| {
                     if ui.button("Open").clicked() {
                         if entry.is_file() {
-                            ActionToPerform::open_file(
-                                entry.full_path_string(),
-                                view.folder.as_deref(),
-                            )
-                            .schedule();
+                            ActionToPerform::CoreEvent(Box::new(
+                                dirfleet_core::app::Event::OpenSelection {
+                                    tab: view.tab_id.number(),
+                                },
+                            ))
+                            .schedule(ui.ctx());
                         } else {
                             TabAction::ChangePaths(crate::app::dock::existing_dir(
                                 entry.get_path(),
                             ))
-                            .schedule_tab(view.tab_id);
+                            .schedule_tab(ui.ctx(), view.tab_id);
                         }
                     }
                     if ui.button("Copy as path").clicked() {
@@ -191,13 +197,17 @@ impl App {
         }
     }
 }
+
+/// Draws the inspector's preview card; returns whether Try Again was clicked
+/// on a preview the core could not make.
 pub(super) fn render_preview(
     ui: &mut Ui,
     assets: &mut super::assets::AssetManager,
     entry: &DirEntry,
     preview: Preview,
     target: Vec2,
-) {
+) -> bool {
+    let mut retry = false;
     match preview {
         Preview::Ready(texture) => {
             ui.add(
@@ -210,20 +220,10 @@ pub(super) fn render_preview(
             ui.spinner();
             ui.weak("Loading preview…");
         }
-        Preview::Unavailable {
-            reason,
-            retry_after,
-        } => {
+        Preview::Unavailable { reason } => {
             ui.weak("Preview unavailable");
             ui.small(reason);
-            if let Some(delay) = retry_after {
-                ui.small(format!("Retrying in {} seconds", delay.as_secs().max(1)));
-            }
-        }
-        Preview::Paused => {
-            if let Some(texture) = assets.request_entry_texture(&entry.entry_ref()) {
-                ui.add(egui::Image::new(&texture).fit_to_exact_size(Vec2::splat(64.0)));
-            }
+            retry = ui.button("Try Again").clicked();
         }
         Preview::Fallback => {
             if let Some(texture) = assets.request_entry_texture(&entry.entry_ref()) {
@@ -236,6 +236,7 @@ pub(super) fn render_preview(
             });
         }
     }
+    retry
 }
 
 /// A file's checksums as the core has them: each worked out on request,
@@ -369,7 +370,7 @@ type FolderSize = std::sync::Arc<std::sync::Mutex<Option<u64>>>;
 /// reads about twice its real size.
 fn folder_disk_size(path: &std::path::Path) -> u64 {
     let cancel = std::sync::atomic::AtomicBool::new(false);
-    crate::plugins::usage::measure(path, &crate::plugins::usage::Options::default(), &cancel)
+    dirfleet_effects::usage::measure(path, &dirfleet_effects::usage::Options::default(), &cancel)
         .ok()
         .flatten()
         .map_or(0, |usage| usage.bytes)
@@ -428,17 +429,17 @@ impl App {
         let mut bytes = 0_u64;
         let mut kinds = std::collections::BTreeMap::<&'static str, usize>::new();
         for row in tab.selection.rows() {
-            let Some(&index) = tab.visible_entries.get(row) else {
+            let Some(&index) = tab.rows.order.get(row) else {
                 continue;
             };
-            let meta = tab.listing.meta(index as usize);
+            let meta = tab.rows.listing.meta(index as usize);
             let is_dir = meta.entry_type == EntryType::Directory;
             if is_dir {
                 folders += 1;
             } else if meta.entry_type == EntryType::File {
                 bytes += meta.size;
             }
-            let kind = kind_of(tab.listing.name(index as usize), is_dir)
+            let kind = kind_of(tab.rows.listing.name(index as usize), is_dir)
                 .map_or("Other", crate::app::search::FileKind::label);
             *kinds.entry(kind).or_default() += 1;
         }
@@ -471,7 +472,7 @@ impl App {
                     .on_hover_text(keymap::tooltip(ui.ctx(), command))
                     .clicked()
                 {
-                    crate::app::commands::ActionToPerform::RunCommand(command).schedule();
+                    crate::app::commands::ActionToPerform::RunCommand(command).schedule(ui.ctx());
                 }
             }
         });
@@ -524,10 +525,8 @@ mod tests {
 
     #[test]
     fn the_inspector_shows_the_core_s_checksums_of_the_selected_file() {
-        use crate::app::commands::COMMANDS_QUEUE;
         use dirfleet_core::app::{Algorithm, Event};
         let _guard = egui_mev_test::snapshot_lock();
-        while COMMANDS_QUEUE.pop().is_some() {}
         let folder =
             std::env::temp_dir().join(format!("dirfleet_egui_checksums_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
@@ -566,18 +565,15 @@ mod tests {
         run(&mut app, "listed", &|app| {
             app.tabs
                 .get_current_tab()
-                .is_some_and(|tab| tab.visible_entries.len() == 2)
+                .is_some_and(|tab| tab.rows.order.len() == 2)
         });
         let row_of = |app: &mut App, name: &str| {
             let tab = app.tabs.get_current_tab().expect("tab");
             (0..2).find(|&row| tab.entry_at(row).is_some_and(|e| e.file_name == name))
         };
         let txt = row_of(&mut app, "a.txt");
-        app.tabs
-            .get_current_tab()
-            .expect("tab")
-            .selection
-            .set_rows(txt);
+        let id = app.tabs.get_current_index().expect("tab");
+        app.tabs.select_rows(id, txt);
         run(&mut app, "described", &|app| item(app).is_some());
         assert!(item(&app).expect("item").checksums.is_some());
 
@@ -604,11 +600,8 @@ mod tests {
 
         // A picture's size, as the core read it.
         let png = row_of(&mut app, "dot.png");
-        app.tabs
-            .get_current_tab()
-            .expect("tab")
-            .selection
-            .set_rows(png);
+        let id = app.tabs.get_current_index().expect("tab");
+        app.tabs.select_rows(id, png);
         let png_path = folder.join("dot.png").to_string_lossy().into_owned();
         run(&mut app, "measured", &|app| {
             let id = app.tabs.get_current_index();
@@ -616,7 +609,6 @@ mod tests {
                 .is_some_and(|item| item.path == png_path && item.dimensions == "3 × 2")
         });
         let _ = std::fs::remove_dir_all(&folder);
-        while COMMANDS_QUEUE.pop().is_some() {}
     }
 
     #[test]

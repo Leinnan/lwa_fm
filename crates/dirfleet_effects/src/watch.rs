@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -90,30 +90,53 @@ where
             // Created here, not on the caller's thread: starting a watcher
             // waits for the OS (FSEvents' run loop thread on macOS).
             let (on_change, changes) = unbounded::<notify::Result<notify::Event>>();
-            let path = Path::new(&request.operation.path).to_path_buf();
+            let Watch {
+                path,
+                more,
+                recursive,
+                ..
+            } = request.operation.clone();
+            let paths: Vec<PathBuf> = std::iter::once(path)
+                .chain(more)
+                .map(PathBuf::from)
+                .collect();
+            let mode = if recursive {
+                RecursiveMode::Recursive
+            } else {
+                RecursiveMode::NonRecursive
+            };
             let on_change = move |event| {
                 let _ = on_change.send(event);
             };
-            let watcher = notify::recommended_watcher(on_change).and_then(|mut watcher| {
-                watcher.watch(&path, RecursiveMode::NonRecursive)?;
-                Ok(watcher)
-            });
-            let mut watcher = match watcher {
+            let mut watcher = match notify::recommended_watcher(on_change) {
                 Ok(watcher) => watcher,
-                // A folder that can't be read says so through its listing.
-                Err(_) if !path.is_dir() => return,
                 Err(error) => {
                     resolve(&mut request, WatchEvent::Failed(error.to_string()));
                     return;
                 }
             };
+            // Folders that can't be watched are left out; one that can't be
+            // read says so through its listing.
+            let mut folders = Vec::new();
+            let mut failure = None;
+            for path in &paths {
+                match watcher.watch(path, mode) {
+                    Ok(()) => folders.push(path.clone()),
+                    Err(_) if !path.is_dir() => {}
+                    Err(error) => failure = Some(error.to_string()),
+                }
+            }
+            if folders.is_empty() {
+                if let Some(error) = failure {
+                    resolve(&mut request, WatchEvent::Failed(error));
+                }
+                return;
+            }
             if !resolve(&mut request, WatchEvent::Ready) {
                 return;
             }
             let is_stopped = || matches!(stopped.try_recv(), Err(TryRecvError::Disconnected));
-            // Events name the folder as the system does (`/private/var` for
-            // `/var`); the kept listing goes by the name the core uses.
-            let mut burst = Burst::new(normalize_path(&path));
+            let mut burst = Burst::new(&folders, recursive);
             loop {
                 // Asleep until a change comes or the watch is stopped.
                 select! {
@@ -131,21 +154,42 @@ where
                 {
                     burst.note(event);
                 }
-                burst.settle(&listings, &path);
+                burst.settle(&listings);
                 if is_stopped() || !resolve(&mut request, WatchEvent::Changed) {
                     break;
                 }
             }
-            let _ = watcher.unwatch(&path);
+            for path in &folders {
+                let _ = watcher.unwatch(path);
+            }
         })
         .ok()?;
     Some(stop)
 }
 
+/// A watched folder by both its names.
+struct Root {
+    /// As events name it (`/private/var` for `/var`).
+    seen_as: PathBuf,
+    /// As the core names it, which its kept listing goes by.
+    named: PathBuf,
+}
+
+impl Root {
+    /// `path`, as events name it, by the core's name, when it is below
+    /// this folder.
+    fn rename(&self, path: &Path) -> Option<PathBuf> {
+        path.strip_prefix(&self.seen_as)
+            .ok()
+            .map(|rest| self.named.join(rest))
+    }
+}
+
 /// What a watcher saw since it last reported.
 struct Burst {
-    /// The watched folder, as events name it.
-    folder: std::path::PathBuf,
+    roots: Vec<Root>,
+    /// Subfolders are watched too.
+    recursive: bool,
     changes: FileSystemChanges,
     /// The halves of renames, which may arrive in different bursts.
     renames: RenamePairing,
@@ -154,9 +198,16 @@ struct Burst {
 }
 
 impl Burst {
-    fn new(folder: std::path::PathBuf) -> Self {
+    fn new(folders: &[PathBuf], recursive: bool) -> Self {
         Self {
-            folder,
+            roots: folders
+                .iter()
+                .map(|folder| Root {
+                    seen_as: normalize_path(folder),
+                    named: folder.clone(),
+                })
+                .collect(),
+            recursive,
             changes: FileSystemChanges::default(),
             renames: RenamePairing::default(),
             unclear: false,
@@ -169,35 +220,91 @@ impl Burst {
             Ok(event) if event.kind == EventKind::Other => self.unclear = true,
             Ok(event) => self.changes.extend(changes_of(event, &mut self.renames)),
             Err(error) => {
-                log::warn!("watching {}: {error}", self.folder.display());
+                log::warn!("watching {}: {error}", self.roots[0].named.display());
                 self.unclear = true;
             }
         }
     }
 
-    /// Brings the kept listing of `dir` (the watched folder, as the core
-    /// names it) up to date with the burst: patched with changes to its own
-    /// entries, forgotten when anything else happened.
-    fn settle(&mut self, listings: &Listings, dir: &Path) {
+    /// `path` by both its names: as events name it, and as the core does.
+    fn both_names(&self, path: &Path) -> impl Iterator<Item = PathBuf> {
+        let renamed = self.roots.iter().find_map(|root| root.rename(path));
+        std::iter::once(path.to_path_buf()).chain(renamed)
+    }
+
+    /// Brings what is kept of the watched folders up to date with the
+    /// burst: what the media service keeps of the changed files is read
+    /// again, and a folder's kept listing is patched with changes to its
+    /// own entries, or forgotten when anything else happened.
+    fn settle(&mut self, listings: &Listings) {
         let mut changes = std::mem::take(&mut self.changes);
         collapse_large_parent_bursts(&mut changes, SURGICAL_LIMIT);
-        let in_folder = |change: &FileChange| {
+        let unclear = std::mem::take(&mut self.unclear);
+        self.forget_media(&changes, unclear);
+        if let [root] = self.roots.as_slice()
+            && !self.recursive
+        {
+            let in_folder = |change: &FileChange| {
+                let (FileChange::Metadata(path)
+                | FileChange::Created(path)
+                | FileChange::Removed(path)) = change;
+                path.parent() == Some(root.seen_as.as_path())
+            };
+            let clear = !unclear
+                && changes.structural_dirs.is_empty()
+                && changes.file_changes.iter().all(in_folder);
+            if !clear {
+                listings.invalidate(&root.named);
+                return;
+            }
+            // Each changed entry's state is read here, once.
+            let read = read_changes(changes);
+            if !read.changes.is_empty() {
+                listings.apply(&root.named, &read.changes);
+            }
+            return;
+        }
+        // A search's folders: every folder something changed in is read
+        // again when it is next shown.
+        let mut folders: BTreeSet<PathBuf> = changes.structural_dirs;
+        folders.extend(changes.file_changes.iter().filter_map(|change| {
             let (FileChange::Metadata(path)
             | FileChange::Created(path)
             | FileChange::Removed(path)) = change;
-            path.parent() == Some(self.folder.as_path())
-        };
-        let clear = !std::mem::take(&mut self.unclear)
-            && changes.structural_dirs.is_empty()
-            && changes.file_changes.iter().all(in_folder);
-        if !clear {
-            listings.invalidate(dir);
+            path.parent().map(Path::to_path_buf)
+        }));
+        if unclear {
+            folders.extend(self.roots.iter().map(|root| root.seen_as.clone()));
+        }
+        for folder in folders.iter().flat_map(|folder| self.both_names(folder)) {
+            listings.invalidate(&folder);
+        }
+    }
+
+    /// The media service reads the changed files again; when what changed
+    /// is unknown, everything below the watched folders.
+    fn forget_media(&self, changes: &FileSystemChanges, unclear: bool) {
+        if unclear {
+            let roots: Vec<PathBuf> = self
+                .roots
+                .iter()
+                .flat_map(|root| [root.seen_as.clone(), root.named.clone()])
+                .collect();
+            crate::media::video::invalidate_sources(&roots, true);
             return;
         }
-        // Each changed entry's state is read here, once.
-        let read = read_changes(changes);
-        if !read.changes.is_empty() {
-            listings.apply(dir, &read.changes);
+        let files: Vec<PathBuf> = changes
+            .file_changes
+            .iter()
+            .flat_map(|change| {
+                let (FileChange::Metadata(path)
+                | FileChange::Created(path)
+                | FileChange::Removed(path)) = change;
+                self.both_names(path)
+            })
+            .collect();
+        if !files.is_empty() {
+            crate::media::video::invalidate_sources(&files, false);
         }
     }
 }

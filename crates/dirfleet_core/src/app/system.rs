@@ -345,6 +345,10 @@ impl DirFleet {
             } => Self::system(SystemOp::OpenWith { app, paths }),
             Event::RevealPath { path } => Self::system(SystemOp::Reveal(vec![path])),
             Event::OpenInFileManager { path } => Self::system(SystemOp::OpenFolder(path)),
+            Event::OpenTerminalAt { path } => Self::system(SystemOp::Terminal {
+                folder: path,
+                app: model.settings.terminal.clone(),
+            }),
             Event::CopyPath { path } => Self::system(SystemOp::CopyText(path)),
             Event::OpenPrivacySettings => Self::system(SystemOp::OpenPrivacySettings),
             Event::ForgetOpened { tab } => {

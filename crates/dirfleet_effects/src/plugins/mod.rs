@@ -4,8 +4,8 @@
 //! its Lua state (`runtime`), jobs on threads of their own (`jobs`), the
 //! sandbox and the `dirfleet` API. Lua never runs on the caller's thread.
 //!
-//! What plugin threads report goes to the sink installed with [`set_sink`]:
-//! the egui app's command queue, or the shared core's stream.
+//! What plugin threads report goes to the [`PluginEnv`] they were started
+//! with: the egui app's command queue, or the shared core's stream.
 
 pub mod activation;
 pub mod api;
@@ -19,7 +19,7 @@ pub mod sandbox;
 pub use handler::PluginHandler;
 
 use std::path::PathBuf;
-use std::sync::{PoisonError, RwLock};
+use std::sync::Arc;
 
 pub use activation::{ActivationExt, activated};
 pub use dirfleet_core::plugins::{
@@ -35,42 +35,56 @@ pub struct PluginDirs {
     pub data: Option<PathBuf>,
 }
 
-static DIRS: RwLock<PluginDirs> = RwLock::new(PluginDirs {
-    plugins: None,
-    data: None,
-});
+type Bus = dyn Fn(PluginMsg) + Send + Sync;
 
-/// Sets the plugin folders, before plugins load; replaces earlier ones.
-pub fn configure(dirs: PluginDirs) {
-    *DIRS.write().unwrap_or_else(PoisonError::into_inner) = dirs;
+/// What plugins run for: where their messages go and their files are.
+///
+/// Each host (the core's handler, egui's host, a test) has its own, so two
+/// in one process never take each other's messages.
+#[derive(Clone)]
+pub struct PluginEnv {
+    bus: Arc<Bus>,
+    pub dirs: PluginDirs,
 }
 
-pub(crate) fn dirs() -> PluginDirs {
-    DIRS.read().unwrap_or_else(PoisonError::into_inner).clone()
-}
-
-type Sink = dyn Fn(PluginMsg) + Send + Sync;
-static SINK: RwLock<Option<Box<Sink>>> = RwLock::new(None);
-
-/// Where plugin threads' messages go from now on; replaces the previous sink.
-pub fn set_sink(sink: impl Fn(PluginMsg) + Send + Sync + 'static) {
-    *SINK.write().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(sink));
-}
-
-/// Hands a message to the sink; dropped while there is none.
-pub fn send(message: PluginMsg) {
-    #[cfg(any(test, feature = "test-support"))]
-    if DISCARD_MESSAGES.get() {
-        return;
+impl PluginEnv {
+    pub fn new(dirs: PluginDirs, bus: impl Fn(PluginMsg) + Send + Sync + 'static) -> Self {
+        Self {
+            bus: Arc::new(bus),
+            dirs,
+        }
     }
-    if let Some(sink) = SINK.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
-        sink(message);
+
+    /// No folders, and messages are dropped: for checks and tests that call
+    /// Lua directly.
+    pub fn detached() -> Self {
+        Self::new(PluginDirs::default(), |_| {})
+    }
+
+    /// Hands a message to the host.
+    pub fn send(&self, message: PluginMsg) {
+        (self.bus)(message);
+    }
+
+    /// Where users put plugins: one folder per plugin.
+    /// `DIRFLEET_PLUGINS_DIR` overrides it.
+    pub fn plugins_dir(&self) -> Option<PathBuf> {
+        std::env::var_os("DIRFLEET_PLUGINS_DIR")
+            .map(PathBuf::from)
+            .or_else(|| self.dirs.plugins.clone())
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
-thread_local! {
-    /// Set on a test's thread when it calls Lua directly, with no app to take
-    /// the messages: a sink is shared, so another test would get them.
-    pub static DISCARD_MESSAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+impl Default for PluginEnv {
+    fn default() -> Self {
+        Self::detached()
+    }
+}
+
+impl std::fmt::Debug for PluginEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginEnv")
+            .field("dirs", &self.dirs)
+            .finish_non_exhaustive()
+    }
 }

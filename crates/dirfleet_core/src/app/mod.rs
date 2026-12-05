@@ -19,6 +19,7 @@ pub mod format;
 mod inspector;
 mod keymap;
 pub mod layout;
+mod legacy;
 mod media_info;
 mod navigation;
 pub mod ops;
@@ -47,7 +48,7 @@ mod undo;
 mod view_model;
 mod workspace;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -95,12 +96,14 @@ pub use files::{
 };
 pub use finder::{
     ChipView, Clock, Delay, FilterChoice, FilterGroup, MatchLine, SearchHelpRow, SearchScope,
-    SearchView, SearchWalk, SharedSearch, StopWalk, TextRange, WIDER_DEPTH, WalkUpdate,
+    SearchView, SearchWalk, SharedChips, SharedSearch, StopWalk, TextRange, WIDER_DEPTH,
+    WalkUpdate,
 };
 pub use inspector::{InspectorView, ItemInfo, KindCount, SelectionSummary, SizeInfo};
 pub use keymap::{KeyView, KeymapView, ShortcutConflictView};
 pub use layout::{FlatLayout, FlatPane, FlatSplit, NodeRef, Side};
 use layout::{Node, Pane};
+pub use legacy::{Imported, LegacySection, LegacyState, PanelLayout};
 pub use media_info::{MediaInfo, ProbeMedia};
 pub use ops::{
     FolderView, ListDir, ListDirOutput, ListView, LoadState, LoadedState, OpenWindow, OrderListing,
@@ -119,9 +122,9 @@ pub use picker::{
 pub use plugin_forms::{
     FormFieldKind, FormFieldView, FormOptionView, FormPathMode, FormPathView, PluginFormView,
 };
-pub use plugin_jobs::PluginJobView;
+pub use plugin_jobs::{FinishedPluginJobView, PluginJobView};
 pub use plugin_results::{
-    PluginResultsView, ResultsColumnView, ResultsMenuItemView, ResultsRowView,
+    KeptResultsView, PluginResultsView, ResultsColumnView, ResultsMenuItemView, ResultsRowView,
 };
 pub use plugin_views::{BarSegmentView, PluginBarView, PluginSectionRow, PluginSectionView};
 pub use plugins::{
@@ -137,7 +140,7 @@ pub use results::{
     DuplicateSets, DuplicatesUpdate, FindDuplicates, Keep, ResultsView, SETS_HEADED, ScanProgress,
     StillThere, StopDuplicates,
 };
-pub use saved::{SavedBadge, SavedSearchView};
+pub use saved::{SavedBadge, SavedSearchView, SharedSavedSearch};
 pub use selection::RowRange;
 pub use settings::{Appearance, IconSize, IconSizeChoice, QueueMode, Settings};
 pub use sidebar::{
@@ -152,11 +155,11 @@ pub use tags::{
     ListTagged, TagColor, TagDef, TagDraftView, TagOp, TagPlaceView, TagView, Tagged, TaggedListing,
 };
 pub use thumbnails::{
-    ForgetThumbnails, MediaNotice, MediaNotices, PreviewState, Thumbnail, ThumbnailKey,
-    ThumbnailOutcome,
+    ForgetThumbnails, LIST_EDGE, MediaNotice, MediaNotices, PREVIEW_EDGE, PreviewState, Thumbnail,
+    ThumbnailKey, ThumbnailOutcome, grid_edge_for,
 };
 pub use toasts::{ToastKind, ToastView};
-pub use trash::{ListTrash, TrashDone, TrashInfo, TrashOp};
+pub use trash::{ListTrash, TRASH_VIEW, TrashDone, TrashInfo, TrashOp};
 pub use view_model::{
     ColumnChoice, ColumnView, GroupChoice, GroupView, NavView, PaneView, RowView, SharedListing,
     SortChoice, TabTitle, TabViewModel, ViewModel, WindowView,
@@ -204,8 +207,8 @@ pub struct Model {
     /// Bumped on every navigation in any tab; results of older ones are dropped.
     generation: u64,
     persistence: Persistence,
-    /// Each folder's own view, by path.
-    folder_views: BTreeMap<String, FolderView>,
+    /// Each folder's own view, by path; shared with Rust shells' views.
+    folder_views: Arc<BTreeMap<String, FolderView>>,
     /// The view of folders without their own.
     default_view: FolderView,
     columns: ListColumns,
@@ -243,6 +246,12 @@ pub struct Model {
     keymap: keymap::Keymap,
     /// The tags, and which item has which.
     tags: tags::Tags,
+    /// The egui app's side panels.
+    panels: PanelLayout,
+    /// The parts of the egui app's old state already brought in.
+    imported: Imported,
+    /// Old state that came before the saved state was loaded.
+    pending_legacy: Option<LegacyState>,
 }
 
 impl Model {
@@ -261,9 +270,6 @@ impl Model {
 struct Persistence {
     loaded: bool,
     quitting: bool,
-    /// The shell keeps its windows itself (the egui app): what is loaded
-    /// opens none.
-    shell_windows: bool,
     /// The state last sent to be saved.
     saved: Option<PersistedState>,
 }
@@ -295,6 +301,9 @@ struct Tab {
     returning_to: Option<Place>,
     /// A row the shell should scroll to, and a count that changes each time.
     scroll_to: Option<u32>,
+    /// `scroll_to` is the row to put at the top (Back, Forward), not one to
+    /// bring into view.
+    scroll_top: bool,
     scroll_count: u32,
     listing: Arc<Listing>,
     /// `(times opened, last opened)` per entry of `listing`, when known.
@@ -314,12 +323,21 @@ struct Tab {
     visible_rows: u32,
     /// The folder's watch: its id and the handle stopping its stream.
     watch: Option<(u64, AbortHandle)>,
+    /// The watch of the folders a search walks, while they are other than
+    /// the tab's folder alone: its id, its stopping handle and what it
+    /// watches.
+    search_watch: Option<(u64, AbortHandle, finder::WatchedFolders)>,
+    /// A search walk's folders changed while it ran: walk again once it
+    /// has ended.
+    rewalk: bool,
     /// The search, while the tab's search is open.
     search: Option<Search>,
     /// `search` while it has a query, shared with the listings made for it.
     filter: Option<Arc<Search>>,
     /// The search as last recorded in history.
     committed: Option<Search>,
+    /// The options of the search that closed last, for the next one.
+    closed_search: Option<Search>,
     /// Counts keystrokes; a pause in typing records only the latest.
     typed: u64,
     /// What the listing was read from.
@@ -399,6 +417,7 @@ impl Tab {
         self.renaming = None;
         self.reading = false;
         self.refresh_when_listed = false;
+        self.rewalk = false;
     }
 
     fn title(&self) -> String {
@@ -444,8 +463,20 @@ impl Tab {
 
     /// Stops watching the folder, telling the handler too (crux #622).
     fn stop_watching(&mut self) -> Command<Effect, Event> {
+        let search = self.stop_watching_search();
         match self.watch.take() {
             Some((id, handle)) => {
+                handle.abort();
+                search.and(Command::notify_shell(Unwatch { id }).into())
+            }
+            None => search,
+        }
+    }
+
+    /// Stops watching the folders of the tab's search.
+    fn stop_watching_search(&mut self) -> Command<Effect, Event> {
+        match self.search_watch.take() {
+            Some((id, handle, _)) => {
                 handle.abort();
                 Command::notify_shell(Unwatch { id }).into()
             }
@@ -502,6 +533,8 @@ impl DirFleet {
         let watch = Command::stream_from_shell(Watch {
             id: generation,
             path,
+            more: Vec::new(),
+            recursive: false,
         })
         .then_send(move |event| Event::Watched {
             tab: number,
@@ -634,7 +667,7 @@ impl DirFleet {
             LoadedState::Found(state) => state,
             LoadedState::Missing | LoadedState::Failed(_) => PersistedState::default(),
         };
-        model.folder_views = state.folder_views;
+        model.folder_views = Arc::new(state.folder_views);
         model.default_view = state.default_view;
         model.columns = state.columns;
         model.sidebar.favorites = state.favorites;
@@ -649,30 +682,59 @@ impl DirFleet {
         model.keymap.load(state.keymap);
         model.tags.load(state.tags);
         model.plugins.set_command_shortcuts(model.keymap.taken());
-        if model.persistence.shell_windows {
-            // The windows are the shell's; the ones saved here are not
-            // opened again. What is loaded needs no save.
-            model.persistence.saved = Some(Self::persisted(model));
-            return render();
+        model.panels = state.panels;
+        model.imported = state.imported;
+        let before = model.imported.len();
+        let imported_windows = model
+            .pending_legacy
+            .take()
+            .and_then(|legacy| Self::import_legacy(model, legacy));
+        let imported_now = model.imported.len() != before;
+        if !model.windows.is_empty() {
+            // The shell opened windows of its own before the state was
+            // loaded (tests do, and egui when the state is slow to come):
+            // the saved ones are not opened as well.
+            // What is loaded needs no save, unless old state came into it.
+            if !imported_now {
+                model.persistence.saved = Some(Self::persisted(model));
+            }
+            // Its tabs may be open already: they show the loaded views.
+            let keys: BTreeSet<String> = model.tabs.values().filter_map(Tab::view_key).collect();
+            let shown: Vec<_> = keys
+                .iter()
+                .map(|key| Self::follow_folder_view(model, key))
+                .collect();
+            return render().and(Command::all(shown));
         }
         if let Some(path) = open {
             return Self::new_window(model, Some(path));
         }
-        let saved: Vec<_> = state
-            .windows
+        let saved: Vec<_> = imported_windows
+            .unwrap_or(state.windows)
             .into_iter()
             .filter(|window| !window.tabs.is_empty())
             .collect();
         if saved.is_empty() {
             return Self::new_window(model, Some(home));
         }
-        // What is on disk already; restoring it needs no save.
-        model.persistence.saved = Some(PersistedState {
-            windows: saved.clone(),
-            ..Self::persisted(model)
-        });
+        if !imported_now {
+            // What is on disk already; restoring it needs no save.
+            model.persistence.saved = Some(PersistedState {
+                windows: saved.clone(),
+                ..Self::persisted(model)
+            });
+        }
+        Self::open_saved_windows(model, saved)
+    }
+
+    /// Opens windows as they were saved, each with its frame.
+    fn open_saved_windows(
+        model: &mut Model,
+        saved: Vec<PersistedWindow>,
+    ) -> Command<Effect, Event> {
         let windows: Vec<_> = saved
             .into_iter()
+            .filter(|window| !window.tabs.is_empty())
             .map(|window| {
                 let paths = window.tabs.into_iter().map(Some).collect();
                 let opened = Self::open_window(
@@ -733,7 +795,7 @@ impl DirFleet {
         PersistedState {
             version: STATE_VERSION,
             windows,
-            folder_views: model.folder_views.clone(),
+            folder_views: (*model.folder_views).clone(),
             default_view: model.default_view,
             columns: model.columns.clone(),
             favorites: model.sidebar.favorites.clone(),
@@ -747,6 +809,8 @@ impl DirFleet {
             plugins: model.plugins.settings.clone(),
             keymap: model.keymap.saved(),
             tags: Some(model.tags.saved()),
+            panels: model.panels,
+            imported: model.imported.clone(),
         }
     }
 
@@ -886,6 +950,17 @@ impl DirFleet {
         generation: u64,
         event: &WatchEvent,
     ) -> Command<Effect, Event> {
+        if let Some(state) = tab_id(tab)
+            .and_then(|id| model.tabs.get_mut(&id))
+            .filter(|state| {
+                state
+                    .search_watch
+                    .as_ref()
+                    .is_some_and(|(id, ..)| *id == generation)
+            })
+        {
+            return Self::search_watched(state, tab, event);
+        }
         // Watches outlive re-reads for a search, so they go by their own id.
         let Some(state) = tab_id(tab)
             .and_then(|id| model.tabs.get_mut(&id))
@@ -970,13 +1045,20 @@ impl DirFleet {
         };
         let mut view = model.view_for(&path);
         change(&mut view);
-        model.folder_views.insert(path.clone(), view);
+        Arc::make_mut(&mut model.folder_views).insert(path.clone(), view);
+        Self::follow_folder_view(model, &path)
+    }
+
+    /// Shows the folder `path`'s view in every tab keyed by it, ordering
+    /// their listings again where that changes the order.
+    fn follow_folder_view(model: &mut Model, path: &str) -> Command<Effect, Event> {
+        let view = model.view_for(path);
         let Model {
             tabs, generation, ..
         } = model;
         let reorders: Vec<_> = tabs
             .iter_mut()
-            .filter(|(_, state)| state.view_key().as_deref() == Some(path.as_str()))
+            .filter(|(_, state)| state.view_key().as_deref() == Some(path))
             .filter_map(|(id, state)| {
                 // Groups are made of a sorted order: it is asked for again.
                 let relist =
@@ -1016,6 +1098,7 @@ impl DirFleet {
     fn panel_event(model: &mut Model, event: Event) -> Command<Effect, Event> {
         match event {
             Event::DismissToast { id } => Self::dismiss_toast(model, id),
+            Event::ShowToast { kind, text } => Self::toast(model, kind, text),
             Event::SetPaletteText { text } => {
                 model.palette = Some(text);
                 render()
@@ -1219,6 +1302,10 @@ impl DirFleet {
             Event::ToggleColumn { column } if Column::OPTIONAL.contains(&column) => {
                 model.columns.toggle(column);
             }
+            // The default width is no width of its own: it follows the default.
+            Event::SetColumnWidth { column, width } if width == column.default_width() as u32 => {
+                model.columns.reset_width(column);
+            }
             Event::SetColumnWidth { column, width } => {
                 model.columns.set_width(column, width as f32);
             }
@@ -1357,6 +1444,10 @@ impl DirFleet {
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "a line or two for each field of the view"
+    )]
     fn tab_view(id: TabId, tab: &Tab, model: &Model) -> TabViewModel {
         let (crumbs_above, mut crumbs) = tab.crumb_views(&model.home);
         // A server's top is called what its connection is.
@@ -1405,6 +1496,7 @@ impl DirFleet {
                 up: can_go_up,
             },
             scroll_to: tab.scroll_to,
+            scroll_top: tab.scroll_top,
             scroll_count: tab.scroll_count,
             loading: tab.loading || tab.walk.is_some(),
             error: tab.error.clone(),
@@ -1415,6 +1507,7 @@ impl DirFleet {
             in_trash: tab.trash,
             batch_rename: tab.batch.as_ref().map(batch::BatchRename::view),
             folder_plugin_actions: model.plugins.folder_actions_of(tab),
+            palette_plugin_actions: model.plugins.palette_actions(tab),
             plugin_bar: Self::plugin_bar_view(model, tab),
             plugin_sections: Self::plugin_sections_view(model, id.number(), tab),
             plugin_actions: model.plugins.item_actions_of(tab),
@@ -1459,6 +1552,7 @@ impl DirFleet {
                 order: Arc::from(tab.order.as_slice()),
             },
             scope: tab.scope.clone().unwrap_or_default(),
+            query: SharedSearch(tab.search.clone()),
             bash_script: tab.selected_bash_script(),
         }
     }
@@ -1502,28 +1596,7 @@ impl DirFleet {
         .and(Command::stream_from_shell(Clock).then_send(|now| Event::ClockTicked { now }))
     }
 
-    /// As [`Self::started`] for a shell that keeps its own windows and
-    /// plugins (the egui app): the saved settings, keymap, tags, folder
-    /// views and sidebar are loaded, and no window is opened. Media notices
-    /// and plugins are left to the shell.
-    fn started_with_shell_windows(model: &mut Model, home: String) -> Command<Effect, Event> {
-        model.home.clone_from(&home);
-        model.persistence.shell_windows = true;
-        Command::request_from_shell(LoadState {
-            version: STATE_VERSION,
-        })
-        .then_send(move |loaded| Event::StateLoaded {
-            open: None,
-            home,
-            loaded,
-        })
-        .and(Self::start_sidebar())
-        .and(Self::load_thumbnail_choices())
-        .and(Command::stream_from_shell(Clock).then_send(|now| Event::ClockTicked { now }))
-    }
-
-    /// Takes the loaded state, then starts what runs on it. A shell with
-    /// its own plugins and access banner wants the tags only.
+    /// Takes the loaded state, then starts what runs on it.
     fn state_then_start(
         model: &mut Model,
         open: Option<String>,
@@ -1531,19 +1604,37 @@ impl DirFleet {
         loaded: LoadedState,
     ) -> Command<Effect, Event> {
         let command = Self::state_loaded(model, open, home, loaded);
-        if model.persistence.shell_windows {
-            command.and(Self::sync_tags(model))
-        } else {
-            command.and(Self::after_state(model))
+        command.and(Self::after_state(model))
+    }
+
+    /// The shell scrolled or resized a tab's rows.
+    fn viewport_changed(
+        model: &mut Model,
+        tab: u32,
+        first_row: u32,
+        rows: u32,
+    ) -> Command<Effect, Event> {
+        let Some(state) = tab_id(tab).and_then(|id| model.tabs.get_mut(&id)) else {
+            return Command::done();
+        };
+        if (first_row, rows) == (state.first_row, state.visible_rows) {
+            return Command::done();
         }
+        let total = u32::try_from(state.order.len()).unwrap_or(u32::MAX);
+        let before = row_window(state.first_row, state.visible_rows, total);
+        state.first_row = first_row;
+        state.visible_rows = rows;
+        // Within the rows already sent: nothing new to show. The
+        // thumbnails post-pass still sees the new viewport.
+        if row_window(first_row, rows, total) == before {
+            return Command::done();
+        }
+        render()
     }
 
     fn handle(event: Event, model: &mut Model) -> Command<Effect, Event> {
         match event {
             Event::Started { open, home } => Self::started(model, open, home),
-            Event::StartedWithShellWindows { home } => {
-                Self::started_with_shell_windows(model, home)
-            }
             Event::StateLoaded { open, home, loaded } => {
                 Self::state_then_start(model, open, home, loaded)
             }
@@ -1551,9 +1642,8 @@ impl DirFleet {
                 model.now = now;
                 render()
             }
-            Event::Quitting => {
-                model.persistence.quitting = true;
-                Command::done()
+            Event::Quitting | Event::ImportLegacyState(_) | Event::SetPanels(_) => {
+                Self::kept_state_event(model, event)
             }
             Event::NewWindow { path } => Self::new_window(model, path),
             Event::WindowClosed { window } => {
@@ -1595,24 +1685,7 @@ impl DirFleet {
                 tab,
                 first_row,
                 rows,
-            } => {
-                let Some(state) = tab_id(tab).and_then(|id| model.tabs.get_mut(&id)) else {
-                    return Command::done();
-                };
-                if (first_row, rows) == (state.first_row, state.visible_rows) {
-                    return Command::done();
-                }
-                let total = u32::try_from(state.order.len()).unwrap_or(u32::MAX);
-                let before = row_window(state.first_row, state.visible_rows, total);
-                state.first_row = first_row;
-                state.visible_rows = rows;
-                // Within the rows already sent: nothing new to show. The
-                // thumbnails post-pass still sees the new viewport.
-                if row_window(first_row, rows, total) == before {
-                    return Command::done();
-                }
-                render()
-            }
+            } => Self::viewport_changed(model, tab, first_row, rows),
             Event::Listed {
                 tab,
                 generation,
@@ -1779,10 +1852,24 @@ impl DirFleet {
                 items: palette::palette_items(model, text),
             }),
             saved_searches: saved::views(&model.saved.searches),
+            saved_list: model
+                .saved
+                .searches
+                .iter()
+                .cloned()
+                .map(SharedSavedSearch)
+                .collect(),
             icon_sizes: settings::icon_size_choices(),
             folder_defaults: model.default_view,
             operations: model.files.operations(),
             shared_operations: model.files.shared(),
+            panels: model.panels,
+            favorites: model.sidebar.favorites.clone(),
+            recent: model.sidebar.recent.clone(),
+            sidebar_order: model.sidebar.order(),
+            folder_views: Arc::clone(&model.folder_views),
+            list_columns: model.columns.clone(),
+            collapsed_sections: model.sidebar.collapsed.clone(),
             activity: model.files.activity(model.now),
             eject_confirm: Self::eject_confirm(model),
             search_help: finder::search_help(),
@@ -1792,6 +1879,8 @@ impl DirFleet {
             plugins: model.plugins.view(),
             plugin_form: model.plugins.form_view(),
             plugin_jobs: model.plugins.job_views(),
+            plugin_finished_jobs: model.plugins.finished.iter().cloned().collect(),
+            plugin_kept_results: Self::kept_results_view(model),
             plugin_shortcuts: model.plugins.bindings().0,
             keymap: model.keymap.view(),
             tags: model.tags.views(),

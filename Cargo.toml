@@ -75,7 +75,6 @@ puffin = {optional = true, git = "https://github.com/EmbarkStudios/puffin.git", 
 puffin_http = {optional = true, git = "https://github.com/EmbarkStudios/puffin.git", rev = "7e08a533f9debfb7d051547263d2ab84c666314f" }
 puffin_egui = { optional = true, path = "vendor/puffin_egui" }
 # Only collation is used; the `icu` umbrella crate pulls in every component and its data.
-notify = "6.1"
 smallvec = "1.15"
 fuzzy-matcher = "0.3"
 # NFC folding, so names stored decomposed (HFS+, SMB) match typed text.
@@ -135,8 +134,6 @@ rfd = "0.18"
 egui_mev_app = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7", features = ["chrome", "wgpu"] }
 egui_mev_commands = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7" }
 egui_mev_core = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7" }
-egui_mev_data = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7" }
-egui_mev_tasks = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7" }
 egui_mev_theme = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7", features = ["lucide", "native", "serde"] }
 egui_mev_widgets = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7" }
 

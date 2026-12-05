@@ -46,6 +46,8 @@ pub struct PluginsFound {
     pub broken: Vec<(String, String)>,
     /// Where `FFmpeg` is, when a plugin may use it and it is installed.
     pub ffmpeg: Option<String>,
+    /// The folder the user's plugins are read from, when there is one.
+    pub folder: Option<String>,
 }
 
 // Code isn't compared: a new load is always news.
@@ -203,6 +205,8 @@ pub(super) struct Plugins {
     list: Vec<Plugin>,
     broken: Vec<(String, String)>,
     ffmpeg: Option<String>,
+    /// The folder the user's plugins are read from.
+    folder: Option<String>,
     pub(super) settings: SettingsMap,
     next_generation: u64,
     /// The tab the last action ran in: what plugins' requests act on.
@@ -213,12 +217,18 @@ pub(super) struct Plugins {
     /// Running and waiting jobs, oldest first, and the last job's number.
     pub(super) jobs: Vec<super::plugin_jobs::Job>,
     pub(super) next_job: u64,
+    /// The last jobs that ended, newest first.
+    pub(super) finished: VecDeque<super::plugin_jobs::FinishedPluginJobView>,
     /// Results dialogs, and the one shown.
     pub(super) panels: Vec<super::plugin_results::Panel>,
     pub(super) shown_panel: Option<String>,
     /// Jobs a result row's menu started, and jobs measuring a row again.
     pub(super) row_jobs: Vec<(u64, super::plugin_results::RowOrigin)>,
     pub(super) measure_jobs: Vec<(u64, super::plugin_results::RowOrigin)>,
+    /// File operations plugins asked for, still running, and the rows to
+    /// measure again once they have all ended.
+    pub(super) file_ops: Vec<u64>,
+    pub(super) measure_after_ops: Vec<super::plugin_results::RowOrigin>,
     /// Which plugins' activations hold in a folder; `None` while it is
     /// checked.
     activation: HashMap<String, Option<Vec<String>>>,
@@ -268,6 +278,11 @@ pub struct BrokenPluginView {
 pub struct PluginsView {
     pub plugins: Vec<PluginView>,
     pub broken: Vec<BrokenPluginView>,
+    /// The folder the user's plugins are read from, for Rust shells to
+    /// offer opening. Never serialized.
+    #[serde(skip)]
+    #[facet(skip)]
+    pub folder: Option<String>,
 }
 
 /// A plugin action the item menu offers for the selection.
@@ -409,6 +424,7 @@ impl Plugins {
                     message: message.clone(),
                 })
                 .collect(),
+            folder: self.folder.clone(),
         }
     }
 
@@ -891,46 +907,83 @@ impl DirFleet {
         Command::request_from_shell(LoadPlugins).then_send(|found| Event::PluginsLoaded { found })
     }
 
+    /// The plugins found replace those known; running ones are stopped.
+    fn plugins_loaded(model: &mut Model, found: PluginsFound) -> Command<Effect, Event> {
+        let plugins = &mut model.plugins;
+        let stops: Vec<_> = plugins
+            .list
+            .drain(..)
+            .filter(|plugin| matches!(plugin.status, Status::Loading | Status::Running))
+            .map(|plugin| {
+                control(PluginControl::Stop {
+                    id: plugin.id().to_owned(),
+                })
+            })
+            .collect();
+        plugins.list = found
+            .plugins
+            .into_iter()
+            .map(|code| Plugin {
+                code,
+                status: Status::Off,
+                generation: 0,
+                errors: VecDeque::new(),
+                last_toast: None,
+            })
+            .collect();
+        plugins
+            .list
+            .sort_by(|a, b| a.code.manifest.name.cmp(&b.code.manifest.name));
+        plugins.broken = found.broken;
+        plugins.ffmpeg = found.ffmpeg;
+        plugins.folder = found.folder;
+        plugins.activation.clear();
+        plugins.views.clear();
+        Command::all(stops).and(plugins.sync()).and(render())
+    }
+
+    /// A shortcut the same as the manifest's is not kept as the user's own.
+    fn set_plugin_shortcut(
+        model: &mut Model,
+        plugin: String,
+        action: String,
+        text: String,
+    ) -> Command<Effect, Event> {
+        let default = model
+            .plugins
+            .list
+            .iter()
+            .find(|state| state.id() == plugin)
+            .and_then(|state| state.code.action(&action))
+            .and_then(|def| def.shortcut.clone())
+            .unwrap_or_default();
+        let shortcuts = &mut model.plugins.settings.entry(plugin).or_default().shortcuts;
+        if text == default {
+            shortcuts.remove(&action);
+        } else {
+            shortcuts.insert(action, text);
+        }
+        render()
+    }
+
     /// The events of plugins and Settings ▸ Plugins.
     pub(super) fn plugin_event(model: &mut Model, event: Event) -> Command<Effect, Event> {
         match event {
-            Event::PluginsLoaded { found } => {
-                let plugins = &mut model.plugins;
-                let stops: Vec<_> = plugins
-                    .list
-                    .drain(..)
-                    .filter(|plugin| matches!(plugin.status, Status::Loading | Status::Running))
-                    .map(|plugin| {
-                        control(PluginControl::Stop {
-                            id: plugin.id().to_owned(),
-                        })
-                    })
-                    .collect();
-                plugins.list = found
-                    .plugins
-                    .into_iter()
-                    .map(|code| Plugin {
-                        code,
-                        status: Status::Off,
-                        generation: 0,
-                        errors: VecDeque::new(),
-                        last_toast: None,
-                    })
-                    .collect();
-                plugins
-                    .list
-                    .sort_by(|a, b| a.code.manifest.name.cmp(&b.code.manifest.name));
-                plugins.broken = found.broken;
-                plugins.ffmpeg = found.ffmpeg;
-                plugins.activation.clear();
-                plugins.views.clear();
-                Command::all(stops).and(plugins.sync()).and(render())
-            }
+            Event::PluginsLoaded { found } => Self::plugins_loaded(model, found),
             Event::ReloadPlugins => Self::load_plugins(),
+            // Off for a moment, so `sync` starts it again as it starts any.
+            Event::RetryPlugin { id } => {
+                if let Some(plugin) = model.plugins.get_mut(&id)
+                    && matches!(plugin.status, Status::Failed(_))
+                {
+                    plugin.status = Status::Off;
+                }
+                model.plugins.sync().and(render())
+            }
             // As egui: an edited plugin is read again and restarts.
             Event::PluginFolderChanged { folder } => {
                 let text = format!("Plugin reloaded: {folder}");
-                Self::toast(model, ToastKind::Info, text).and(Self::load_plugins())
+                Self::plugin_toast(model, ToastKind::Info, text).and(Self::load_plugins())
             }
             Event::SetPluginEnabled { id, enabled } => {
                 model.plugins.settings.entry(id).or_default().enabled = Some(enabled);
@@ -940,23 +993,7 @@ impl DirFleet {
                 plugin,
                 action,
                 text,
-            } => {
-                let default = model
-                    .plugins
-                    .list
-                    .iter()
-                    .find(|state| state.id() == plugin)
-                    .and_then(|state| state.code.action(&action))
-                    .and_then(|def| def.shortcut.clone())
-                    .unwrap_or_default();
-                let shortcuts = &mut model.plugins.settings.entry(plugin).or_default().shortcuts;
-                if text == default {
-                    shortcuts.remove(&action);
-                } else {
-                    shortcuts.insert(action, text);
-                }
-                render()
-            }
+            } => Self::set_plugin_shortcut(model, plugin, action, text),
             Event::ApprovePlugin { id } => {
                 let Some(plugin) = model.plugins.list.iter().find(|plugin| plugin.id() == id)
                 else {
@@ -980,7 +1017,8 @@ impl DirFleet {
             | Event::FilterPluginResults { .. }
             | Event::OpenPluginResultsRow { .. }
             | Event::RefreshPluginResultsRow { .. }
-            | Event::PluginResultsRowAction { .. } => Self::results_event(model, event),
+            | Event::PluginResultsRowAction { .. }
+            | Event::DiscardPluginResults { .. } => Self::results_event(model, event),
             Event::PluginNoticed { notice } => Self::plugin_message(model, notice.0),
             Event::SelectionSettled { count } => Self::selection_settled(model, count),
             Event::PluginsActivated { dir, plugins } => {
@@ -1026,7 +1064,7 @@ impl DirFleet {
                 "\u{201c}{}\u{201d} doesn't apply to the selection",
                 action.title
             );
-            return Self::toast(model, ToastKind::Info, text);
+            return Self::plugin_toast(model, ToastKind::Info, text);
         }
         model.plugins.last_tab = Some(tab);
         let context = CallContext {
@@ -1093,7 +1131,7 @@ impl DirFleet {
             return render();
         }
         plugin.last_toast = Some(now);
-        Self::toast(model, ToastKind::Error, text)
+        Self::plugin_toast(model, ToastKind::Error, text)
     }
 
     fn plugin_message(model: &mut Model, message: PluginMsg) -> Command<Effect, Event> {
@@ -1185,6 +1223,26 @@ impl DirFleet {
         }
     }
 
+    /// Opens `path` in a new tab beside `tab`, in its window; in a window
+    /// of its own when that tab is gone.
+    pub(super) fn open_in_new_tab(
+        model: &mut Model,
+        tab: Option<u32>,
+        path: String,
+    ) -> Command<Effect, Event> {
+        let window = tab
+            .and_then(tab_id)
+            .and_then(|id| model.window_of(id))
+            .map(|index| model.windows[index].id.number());
+        match window {
+            Some(window) => Command::event(Event::NewTab {
+                window,
+                path: Some(path),
+            }),
+            None => Self::new_window(model, Some(path)),
+        }
+    }
+
     /// Does what a plugin asked, in the tab its action ran in.
     fn plugin_request(model: &mut Model, request: AppRequest) -> Command<Effect, Event> {
         let tab = model
@@ -1200,7 +1258,7 @@ impl DirFleet {
                     NotifyLevel::Warning => ToastKind::Warning,
                     NotifyLevel::Error => ToastKind::Error,
                 };
-                Self::toast(model, kind, text)
+                Self::plugin_toast(model, kind, text)
             }
             AppRequest::Clipboard(copied) => Self::system(SystemOp::CopyText(copied)),
             AppRequest::SystemOpen(path) => Self::system(SystemOp::Open(vec![text(path)])),
@@ -1208,7 +1266,7 @@ impl DirFleet {
                 folder: text(folder),
                 app: model.settings.terminal.clone(),
             }),
-            AppRequest::OpenInNewTab(path) => Self::new_window(model, Some(text(path))),
+            AppRequest::OpenInNewTab(path) => Self::open_in_new_tab(model, tab, text(path)),
             AppRequest::Open(path) => match tab {
                 Some(tab) => Command::event(Event::Navigate {
                     tab,
@@ -1228,7 +1286,13 @@ impl DirFleet {
                 tab.map_or_else(Command::done, |tab| Command::event(Event::Refresh { tab }))
             }
             AppRequest::FileOp(op) => {
-                Self::run(model, op, Origin::User, tab.and_then(tab_id), false)
+                let command = Self::run(model, op, Origin::User, tab.and_then(tab_id), false);
+                if let Some(id) = model.files.last_started()
+                    && !model.plugins.file_ops.contains(&id)
+                {
+                    model.plugins.file_ops.push(id);
+                }
+                command
             }
             AppRequest::ShowTable { plugin, job, spec } => {
                 Self::results_table(model, &plugin, job, spec)

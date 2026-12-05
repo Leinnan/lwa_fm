@@ -1427,6 +1427,20 @@ fn columns_are_saved_and_come_back() {
     );
 }
 
+/// A column dragged back to its default width follows the default again.
+#[test]
+fn a_column_set_to_its_default_width_has_none_of_its_own() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let _ = start(&app, &mut model, None, LoadedState::Missing);
+    let column = Column::Size;
+    let _ = app.update(Event::SetColumnWidth { column, width: 150 }, &mut model);
+    assert_eq!(app.view(&model).list_columns.widths, [(column, 150.0)]);
+    let width = column.default_width() as u32;
+    let _ = app.update(Event::SetColumnWidth { column, width }, &mut model);
+    assert_eq!(app.view(&model).list_columns.widths, []);
+}
+
 #[test]
 fn an_empty_view_says_how_many_items_are_hidden() {
     let app = DirFleet;
@@ -2731,6 +2745,104 @@ fn a_pause_in_typing_records_the_search_and_back_returns_to_the_folder() {
         |e| matches!(e, Effect::ListDir(r) if r.operation.view.filter.as_ref().is_some_and(|f| f.value == "ab"))
     ));
     assert_eq!(shown(&app, &model).search.expect("back").text, "ab");
+}
+
+#[test]
+fn a_search_s_folders_are_watched_and_walked_again_when_they_change() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    open(&app, &mut model, tab, "/x", &[entry("a", false)]);
+    let _ = app.update(Event::SetSearchDepth { tab, depth: 3 }, &mut model);
+    let split = |cmd: &mut Command<Effect, Event>| {
+        let mut watches = Vec::new();
+        let mut unwatched = Vec::new();
+        let mut walks = Vec::new();
+        for effect in cmd.effects() {
+            match effect {
+                Effect::Watch(request) => watches.push(request.operation),
+                Effect::Unwatch(request) => unwatched.push(request.operation.id),
+                Effect::SearchWalk(request) => walks.push(request),
+                _ => {}
+            }
+        }
+        (watches, unwatched, walks)
+    };
+
+    // One folder searched deep: watched with its subfolders.
+    let mut cmd = search_text(&app, &mut model, tab, "note");
+    let (watches, _, mut walks) = split(&mut cmd);
+    let [deep] = watches.as_slice() else {
+        panic!("one watch for the search: {watches:?}");
+    };
+    assert_eq!(
+        (deep.path.as_str(), deep.more.len(), deep.recursive),
+        ("/x", 0, true)
+    );
+    let deep_id = deep.id;
+    let changed = |id| Event::Watched {
+        tab,
+        generation: id,
+        event: WatchEvent::Changed,
+    };
+
+    // A change during the walk waits for it to end.
+    let mut during = app.update(changed(deep_id), &mut model);
+    assert_eq!(during.events().next(), None, "the walk under way goes on");
+    let mut walk = walks.pop().expect("a walk");
+    let view = walk.operation.view.clone();
+    walk.resolve(WalkUpdate {
+        output: listing(&[DirEntry::test_new("/x/deep/notes.txt")], view),
+        done: true,
+        root: "/x".into(),
+        matched: Arc::default(),
+        scanned: 0,
+    })
+    .expect("done");
+    let event = cmd.events().next().expect("the results");
+    let mut ended = app.update(event, &mut model);
+    assert!(
+        ended.events().any(|event| event == Event::Refresh { tab }),
+        "walked again once it ended"
+    );
+    // Once it has ended, a change walks again at once.
+    let mut after = app.update(changed(deep_id), &mut model);
+    assert_eq!(after.events().next(), Some(Event::Refresh { tab }));
+
+    // Walking again for a new query keeps the watch.
+    let mut cmd = search_text(&app, &mut model, tab, "notes");
+    let (watches, unwatched, _) = split(&mut cmd);
+    assert!(watches.is_empty() && unwatched.is_empty(), "the same watch");
+
+    // Several folders: each watched, only right inside it.
+    let mut cmd = app.update(
+        Event::SetScope {
+            tab,
+            folders: vec!["/p".into(), "/q".into()],
+        },
+        &mut model,
+    );
+    let (watches, unwatched, _) = split(&mut cmd);
+    assert_eq!(unwatched, vec![deep_id]);
+    let [several] = watches.as_slice() else {
+        panic!("one watch for the scope: {watches:?}");
+    };
+    assert_eq!(
+        (
+            several.path.as_str(),
+            several.more.clone(),
+            several.recursive
+        ),
+        ("/p", vec!["/q".to_owned()], false)
+    );
+    let several_id = several.id;
+    assert_ne!(several_id, model.generation, "apart from folder watches");
+
+    // The search closed: the folder's own watch is enough.
+    let mut cmd = app.update(Event::CloseSearch { tab }, &mut model);
+    let (watches, unwatched, _) = split(&mut cmd);
+    assert_eq!(watches, Vec::new());
+    assert_eq!(unwatched, vec![several_id]);
 }
 
 #[test]
@@ -5252,6 +5364,89 @@ fn copying_asks_how_clashing_names_go_and_copies_into_the_same_folder_duplicate(
     assert_eq!(app.view(&model).conflict, None);
 }
 
+/// A Rust shell's own drop or paste of files: checked for clashing names
+/// and asked about as a paste is, a copy into its own folder made beside
+/// the originals, and the toast of how it went left to the core.
+#[test]
+fn a_rust_shell_s_transfer_asks_about_clashes_and_the_core_says_how_it_went() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    model.settings.queue_mode = QueueMode::Unlimited;
+    let tab = window(&app, &mut model);
+    open(&app, &mut model, tab, "/x", &[entry("a", false)]);
+    let mut cmd = app.update(
+        Event::TransferItems {
+            tab,
+            paths: vec![PathBuf::from("/x/a")],
+            folder: PathBuf::from("/x"),
+            copy: true,
+        },
+        &mut model,
+    );
+    assert!(matches!(
+        &file_ops(&mut cmd)[0].operation.op,
+        crate::fileops::FileOp::Duplicate(_)
+    ));
+
+    let mut cmd = app.update(
+        Event::TransferItems {
+            tab,
+            paths: vec![PathBuf::from("/w/a")],
+            folder: PathBuf::from("/x"),
+            copy: false,
+        },
+        &mut model,
+    );
+    let mut check = cmd
+        .effects()
+        .find_map(|effect| match effect {
+            Effect::FindConflicts(request) => Some(request),
+            _ => None,
+        })
+        .expect("names are checked");
+    check
+        .resolve(Conflicts(vec!["a".into()]))
+        .expect("resolves");
+    let event = cmd.events().next().expect("the clashes come back");
+    let _ = app.update(event, &mut model);
+    assert_eq!(
+        app.view(&model).conflict.map(|conflict| conflict.copy),
+        Some(false),
+        "a move"
+    );
+    let mut cmd = app.update(
+        Event::ResolveConflict {
+            choice: ConflictChoice::KeepBoth,
+        },
+        &mut model,
+    );
+    let mut run = file_ops(&mut cmd).pop().expect("the move runs");
+    assert!(matches!(
+        run.operation.op,
+        crate::fileops::FileOp::Move { .. }
+    ));
+    assert_eq!(
+        app.view(&model).shared_operations.running.len(),
+        2,
+        "the copy and the move, with the items each works on"
+    );
+    let id = run.operation.id;
+    run.resolve(FileOpUpdate(crate::fileops::FileOpEvent::Finished(
+        crate::fileops::Outcome {
+            id,
+            ..outcome(0, crate::fileops::Origin::User)
+        },
+    )))
+    .expect("resolves");
+    let event = cmd.events().next().expect("the outcome comes back");
+    let _ = app.update(event, &mut model);
+    let toasts = app.view(&model).toasts;
+    assert!(
+        toasts.last().is_some_and(|toast| toast.core_only),
+        "Rust shells show how it went: {toasts:?}"
+    );
+}
+
 #[test]
 fn copies_asked_for_while_names_are_checked_wait_their_turn() {
     let app = DirFleet;
@@ -5702,6 +5897,53 @@ fn finished_operations_and_drives_coming_and_going_show_toasts_that_expire() {
             format!("{usb_name} connected"),
             format!("{usb_name} was disconnected")
         ]
+    );
+}
+
+#[test]
+fn tabs_on_a_drive_that_goes_away_go_home() {
+    let app = DirFleet;
+    let mut model = Model {
+        home: "/home".into(),
+        ..Default::default()
+    };
+    let tab = window(&app, &mut model);
+    let usb = crate::drives::test_drive("/Volumes/USB", "USB", crate::drives::DriveKind::Removable);
+    let usb_name = usb.display_name();
+    let disk = crate::drives::test_drive("/", "Macintosh HD", crate::drives::DriveKind::Fixed);
+    let _ = app.update(
+        Event::DrivesChanged {
+            drives: DriveList(vec![disk.clone(), usb]),
+        },
+        &mut model,
+    );
+    open(&app, &mut model, tab, "/Volumes/USB/photos", &[]);
+
+    let mut cmd = app.update(
+        Event::DrivesChanged {
+            drives: DriveList(vec![disk]),
+        },
+        &mut model,
+    );
+    assert!(
+        cmd.events().any(|event| event
+            == Event::Navigate {
+                tab,
+                path: "/home".into()
+            }),
+        "the tab goes home"
+    );
+    let texts: Vec<_> = app
+        .view(&model)
+        .toasts
+        .into_iter()
+        .map(|toast| toast.text)
+        .collect();
+    assert_eq!(
+        texts,
+        [format!(
+            "{usb_name} was disconnected. Tabs on it moved to your home folder."
+        )]
     );
 }
 
@@ -6590,6 +6832,32 @@ fn shown_images_and_videos_get_thumbnails_once() {
     // Nothing more is asked for while nothing changes.
     let again = Asked::new(app.update(Event::Refresh { tab }, &mut model));
     assert!(again.requests.is_empty());
+}
+
+#[test]
+fn the_shell_is_asked_for_thumbnails_and_hears_the_media_service() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let mut started = app.update(
+        Event::Started {
+            open: None,
+            home: "/home".into(),
+        },
+        &mut model,
+    );
+    assert!(
+        started
+            .effects()
+            .any(|effect| matches!(effect, Effect::MediaNotices(_))),
+        "the shell hears FFmpeg being fetched from the core"
+    );
+    let tab = window(&app, &mut model);
+    let asked = open_media(&app, &mut model, tab, "/x", &[media("photo.jpg", 1)]);
+    assert_eq!(
+        asked.paths(),
+        [("/x/photo.jpg".to_owned(), thumbnails::LIST_EDGE)],
+        "egui draws the core's thumbnails"
+    );
 }
 
 #[test]
@@ -8519,6 +8787,7 @@ fn plugins_start_when_enabled_and_approved_and_ask_again_when_they_want_more() {
         ],
         broken: vec![("/plugins/bad".into(), "plugin.toml:3: unknown field".into())],
         ffmpeg: None,
+        folder: None,
     };
     let mut cmd = app.update(Event::PluginsLoaded { found }, &mut model);
     assert_eq!(
@@ -8583,6 +8852,7 @@ fn plugins_start_when_enabled_and_approved_and_ask_again_when_they_want_more() {
             ],
             broken: Vec::new(),
             ffmpeg: None,
+            folder: None,
         };
         app.update(Event::PluginsLoaded { found }, model)
     };
@@ -8619,6 +8889,7 @@ fn running_plugins_offer_their_actions_for_the_selection_and_run_them_on_their_w
         plugins: vec![plugin_code(BUNDLED_PLUGIN, crate::plugins::Source::Bundled)],
         broken: Vec::new(),
         ffmpeg: None,
+        folder: None,
     };
     let _ = app.update(Event::PluginsLoaded { found }, &mut model);
 
@@ -8687,6 +8958,7 @@ fn plugin_messages_become_toasts_navigation_and_file_operations() {
         plugins: vec![plugin_code(BUNDLED_PLUGIN, crate::plugins::Source::Bundled)],
         broken: Vec::new(),
         ffmpeg: None,
+        folder: None,
     };
     let _ = app.update(Event::PluginsLoaded { found }, &mut model);
     let _ = plugin_says(
@@ -8827,6 +9099,7 @@ fn convert_running(app: &DirFleet, model: &mut Model) -> u32 {
         plugins: vec![plugin_code(CONVERT_PLUGIN, crate::plugins::Source::Bundled)],
         broken: Vec::new(),
         ffmpeg: None,
+        folder: None,
     };
     let _ = app.update(Event::PluginsLoaded { found }, model);
     let _ = plugin_says(
@@ -9267,6 +9540,7 @@ fn folder_actions_show_where_their_activation_holds_and_act_on_the_folder() {
         ],
         broken: Vec::new(),
         ffmpeg: None,
+        folder: None,
     };
     let _ = app.update(Event::PluginsLoaded { found }, &mut model);
     let loaded = |plugin: &str, generation| PluginMsg::Loaded {
@@ -9432,6 +9706,7 @@ fn scan_dialog(app: &DirFleet, model: &mut Model) -> u32 {
         plugins: vec![plugin_code(SCAN_PLUGIN, crate::plugins::Source::Bundled)],
         broken: Vec::new(),
         ffmpeg: None,
+        folder: None,
     };
     let _ = app.update(Event::PluginsLoaded { found }, model);
     let _ = plugin_says(
@@ -9691,6 +9966,94 @@ fn a_results_restart_ignores_a_refresh_from_the_previous_run() {
     assert_eq!(results(&app, &model).rows[0].status, "");
 }
 
+/// Bundled plugins name a row's action by its full id, which may be
+/// another plugin's.
+#[test]
+fn a_row_s_action_may_be_named_by_its_full_id() {
+    use crate::plugins::{AppRequest, PluginMsg};
+    let app = DirFleet;
+    let mut model = Model::default();
+    let _ = scan_with_table(&app, &mut model);
+    let mut spec = scan_table_spec();
+    spec.rows[1].menu[0].action = "io.example.scan.remove".into();
+    let _ = plugin_says(
+        &app,
+        &mut model,
+        PluginMsg::App(AppRequest::ShowTable {
+            plugin: "io.example.scan".into(),
+            job: Some(1),
+            spec,
+        }),
+    );
+    let _ = job_ends(&app, &mut model, 1, Vec::new());
+    let mut cmd = app.update(
+        Event::PluginResultsRowAction {
+            path: "/data/big".into(),
+            action: "io.example.scan.remove".into(),
+        },
+        &mut model,
+    );
+    assert_eq!(
+        started_jobs(&mut cmd),
+        [(2, "remove".to_owned(), Some(PathBuf::from("/data/big")))]
+    );
+    let status = results(&app, &model)
+        .rows
+        .into_iter()
+        .find(|row| row.path == "/data/big")
+        .map(|row| row.status);
+    assert_eq!(status, Some("Removing…".into()));
+}
+
+/// A row's action that moves its folder to the Trash through the app is
+/// measured again only once the Trash has it.
+#[test]
+fn a_row_is_measured_again_after_the_file_operations_its_action_asked_for() {
+    use crate::plugins::{AppRequest, PluginMsg};
+    let app = DirFleet;
+    let mut model = Model::default();
+    let _ = scan_with_table(&app, &mut model);
+    let _ = job_ends(&app, &mut model, 1, Vec::new());
+    let mut cmd = app.update(
+        Event::PluginResultsRowAction {
+            path: "/data/big".into(),
+            action: "remove".into(),
+        },
+        &mut model,
+    );
+    assert_eq!(started_jobs(&mut cmd).len(), 1);
+    let mut asked = plugin_says(
+        &app,
+        &mut model,
+        PluginMsg::App(AppRequest::FileOp(crate::fileops::FileOp::Trash(vec![
+            "/data/big".into(),
+        ]))),
+    );
+    let run = asked
+        .effects()
+        .find_map(|effect| match effect {
+            Effect::RunFileOp(run) => Some(run),
+            _ => None,
+        })
+        .expect("the Trash is asked");
+    let mut cmd = job_ends(&app, &mut model, 2, Vec::new());
+    assert!(started_jobs(&mut cmd).is_empty(), "the Trash first");
+    let status = |model: &Model| {
+        results(&app, model)
+            .rows
+            .into_iter()
+            .find(|row| row.path == "/data/big")
+            .map(|row| row.status)
+    };
+    assert_eq!(status(&model), Some("Removing…".into()));
+    let mut cmd = finish_op(&app, &mut model, &mut asked, run, &["/data"]);
+    assert_eq!(
+        started_jobs(&mut cmd),
+        [(3, "measure".to_owned(), Some(PathBuf::from("/data/big")))]
+    );
+    assert_eq!(status(&model), Some("Measuring…".into()));
+}
+
 #[test]
 fn a_result_row_runs_its_action_is_measured_again_and_opens() {
     use crate::plugins::{AppRequest, PluginMsg, RowUpdate};
@@ -9764,11 +10127,66 @@ fn a_result_row_runs_its_action_is_measured_again_and_opens() {
         },
         &mut model,
     );
+    let window = app.view(&model).windows[0].id;
     assert!(
-        cmd.effects()
-            .any(|effect| matches!(effect, Effect::OpenWindow(_)))
+        cmd.events().any(|event| event
+            == Event::NewTab {
+                window,
+                path: Some("/data/small".into())
+            }),
+        "beside the tab the scan ran in"
     );
     assert!(app.view(&model).plugin_results.is_none());
+}
+
+#[test]
+fn ended_results_are_kept_until_discarded_and_ended_jobs_are_listed() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let _ = scan_with_table(&app, &mut model);
+    assert!(
+        app.view(&model).plugin_kept_results.is_empty(),
+        "shown, and still running"
+    );
+    let _ = app.update(Event::HidePluginResults, &mut model);
+    assert!(
+        app.view(&model).plugin_kept_results.is_empty(),
+        "a running scan shows in the jobs"
+    );
+    let _ = job_ends(&app, &mut model, 1, vec!["/data/odd: unreadable".into()]);
+    let view = app.view(&model);
+    assert_eq!(
+        view.plugin_kept_results
+            .iter()
+            .map(|kept| kept.key.as_str())
+            .collect::<Vec<_>>(),
+        ["io.example.scan.scan"]
+    );
+    let ended = &view.plugin_finished_jobs[0];
+    assert!(!ended.ok);
+    assert_eq!(ended.failures, ["/data/odd: unreadable"]);
+    assert_eq!(
+        Some(&ended.summary),
+        view.toasts.last().map(|toast| &toast.text)
+    );
+
+    let _ = app.update(
+        Event::DiscardPluginResults {
+            key: "io.example.scan.scan".into(),
+        },
+        &mut model,
+    );
+    assert!(
+        app.view(&model).plugin_kept_results.is_empty(),
+        "the results are gone"
+    );
+    let _ = app.update(
+        Event::ShowPluginResults {
+            key: "io.example.scan.scan".into(),
+        },
+        &mut model,
+    );
+    assert!(app.view(&model).plugin_results.is_none(), "gone for good");
 }
 
 const BAR_PLUGIN: &str = r#"
@@ -9833,6 +10251,7 @@ fn status_running(app: &DirFleet, model: &mut Model) -> (u32, Command<Effect, Ev
         plugins: vec![plugin_code(BAR_PLUGIN, crate::plugins::Source::Bundled)],
         broken: Vec::new(),
         ffmpeg: None,
+        folder: None,
     };
     let _ = app.update(Event::PluginsLoaded { found }, model);
     let cmd = plugin_says(
@@ -10114,6 +10533,13 @@ fn the_palette_offers_plugin_actions_that_apply() {
             PaletteTarget::PluginAction("io.example.status.sync".into())
         ))
     );
+    // Rust shells, with a palette of their own, get the same for each tab.
+    assert!(
+        shown(&app, &model)
+            .palette_plugin_actions
+            .iter()
+            .any(|action| action.id == "io.example.status.sync")
+    );
 }
 
 const SHORTCUT_PLUGIN: &str = r#"
@@ -10150,6 +10576,7 @@ fn keys_running(app: &DirFleet, model: &mut Model) -> u32 {
         )],
         broken: Vec::new(),
         ffmpeg: None,
+        folder: None,
     };
     let _ = app.update(Event::PluginsLoaded { found }, model);
     let _ = plugin_says(
@@ -10325,6 +10752,7 @@ fn plugins_that_use_ffmpeg_say_whether_it_is_there() {
         ],
         broken: Vec::new(),
         ffmpeg: ffmpeg.map(str::to_owned),
+        folder: None,
     };
     let _ = app.update(Event::PluginsLoaded { found: found(None) }, &mut model);
     let lines = |model: &Model| -> Vec<(String, String)> {
@@ -13961,66 +14389,452 @@ fn a_rust_shell_starts_batch_rename_of_the_items_it_names() {
     assert_eq!(view.problems, 1, "x2.txt is taken in its folder");
 }
 
-#[test]
-fn a_rust_shells_whole_search_filters_and_walks_without_recording_undo() {
-    let app = DirFleet;
-    let mut model = Model::default();
-    let tab = window(&app, &mut model);
-    open(
-        &app,
-        &mut model,
-        tab,
-        "/x",
-        &[entry("report.pdf", false), entry("notes.txt", false)],
+/// The app's start: its state is read after `events`, and `loaded`
+/// comes back. Returns what the loaded state brought.
+fn start_with(
+    app: &DirFleet,
+    model: &mut Model,
+    open: Option<&str>,
+    events: Vec<Event>,
+    loaded: LoadedState,
+) -> Vec<Effect> {
+    let mut cmd = app.update(
+        Event::Started {
+            open: open.map(Into::into),
+            home: "/home".into(),
+        },
+        model,
     );
-    let set = |model: &mut Model, search: Option<Search>| {
-        app.update(
-            Event::SetSearch {
-                tab,
-                search: SharedSearch(search),
-            },
-            model,
-        )
-    };
-    let mut cmd = set(
-        &mut model,
-        Some(Search {
-            value: "notes".into(),
-            ..Search::default()
-        }),
-    );
-    let requests = reorders(&mut cmd);
-    assert_eq!(requests.len(), 1, "filtered without reading again");
-    assert!(walks(&mut cmd).is_empty());
-    let filter = requests[0].operation.view.filter.clone();
-    assert!(filter.is_some(), "the order is made for the search");
-    assert_eq!(shown(&app, &model).search.expect("open").text, "notes");
-    assert_eq!(app.view(&model).undo, None, "egui keeps its own history");
+    let mut load = cmd
+        .effects()
+        .find_map(|effect| match effect {
+            Effect::LoadState(request) => Some(request),
+            _ => None,
+        })
+        .expect("the state is read");
+    for event in events {
+        let _ = app.update(event, model);
+    }
+    load.resolve(loaded).expect("resolves");
+    let event = cmd.events().next().expect("the state comes back");
+    app.update(event, model).effects().collect()
+}
 
-    let mut cmd = set(
-        &mut model,
-        Some(Search {
-            value: "notes".into(),
-            depth: 3,
-            ..Search::default()
-        }),
-    );
-    assert_eq!(
-        walks(&mut cmd).len(),
-        1,
-        "a search through subfolders walks"
-    );
-    let _ = set(&mut model, None);
-    assert!(shown(&app, &model).search.is_none());
+fn window_paths(app: &DirFleet, model: &Model) -> Vec<Vec<String>> {
+    app.view(model)
+        .windows
+        .iter()
+        .map(|window| {
+            window
+                .tabs
+                .iter()
+                .filter_map(|title| {
+                    let tab = tab_id(title.id).and_then(|id| model.tabs.get(&id))?;
+                    tab.path.clone()
+                })
+                .collect()
+        })
+        .collect()
 }
 
 #[test]
-fn a_shell_with_its_own_windows_loads_the_state_but_opens_none() {
+fn the_start_opens_the_saved_windows_and_loads_the_plugins() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let saved = PersistedState {
+        windows: vec![PersistedWindow {
+            tabs: vec!["/saved".into()],
+            ..PersistedWindow::default()
+        }],
+        keymap: [("Back".to_owned(), "Ctrl+B".to_owned())].into(),
+        ..PersistedState::default()
+    };
+    let effects = start_with(
+        &app,
+        &mut model,
+        None,
+        vec![],
+        LoadedState::Found(saved.clone()),
+    );
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::LoadPlugins(_))),
+        "plugins load once their settings are known"
+    );
+    assert_eq!(window_paths(&app, &model), [["/saved"]]);
+    let view = app.view(&model);
+    let back = view
+        .commands
+        .iter()
+        .find(|command| command.id == CommandId::Back)
+        .expect("Back");
+    assert!(back.customized, "the saved keymap is loaded");
+
+    // A folder the app was opened with replaces the saved windows.
+    let mut model = Model::default();
+    let _ = start_with(
+        &app,
+        &mut model,
+        Some("/there"),
+        vec![],
+        LoadedState::Found(saved),
+    );
+    assert_eq!(window_paths(&app, &model), [["/there"]]);
+}
+
+#[test]
+fn the_start_listens_to_the_plugins_before_the_state_loads() {
     let app = DirFleet;
     let mut model = Model::default();
     let mut cmd = app.update(
-        Event::StartedWithShellWindows {
+        Event::Started {
+            open: None,
             home: "/home".into(),
+        },
+        &mut model,
+    );
+    let effects: Vec<Effect> = cmd.effects().collect();
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::PluginMessages(_))),
+        "plugin threads are listened to"
+    );
+    let mut load = effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::LoadState(request) => Some(request),
+            _ => None,
+        })
+        .expect("the state is read");
+    load.resolve(LoadedState::Missing).expect("resolves");
+    let event = cmd.events().next().expect("the state comes back");
+    assert!(
+        app.update(event, &mut model)
+            .effects()
+            .any(|effect| matches!(effect, Effect::LoadPlugins(_))),
+        "plugins load once their settings are known"
+    );
+}
+
+#[test]
+fn a_failed_plugin_can_be_started_again() {
+    use crate::plugins::PluginMsg;
+    let app = DirFleet;
+    let mut model = Model::default();
+    let found = PluginsFound {
+        plugins: vec![plugin_code(BUNDLED_PLUGIN, crate::plugins::Source::Bundled)],
+        broken: Vec::new(),
+        ffmpeg: None,
+        folder: Some("/config/plugins".into()),
+    };
+    let _ = app.update(Event::PluginsLoaded { found }, &mut model);
+    assert_eq!(
+        app.view(&model).plugins.folder.as_deref(),
+        Some("/config/plugins")
+    );
+    let _ = plugin_says(
+        &app,
+        &mut model,
+        PluginMsg::Loaded {
+            plugin: "io.example.names".into(),
+            generation: 1,
+            result: Err("main.lua:3: oops".into()),
+        },
+    );
+    assert_ne!(app.view(&model).plugins.plugins[0].status, "Running");
+    let mut cmd = app.update(
+        Event::RetryPlugin {
+            id: "io.example.names".into(),
+        },
+        &mut model,
+    );
+    assert_eq!(
+        plugin_controls(&mut cmd),
+        [PluginControl::Start {
+            id: "io.example.names".into(),
+            generation: 2
+        }]
+    );
+    assert_eq!(app.view(&model).plugins.plugins[0].status, "Starting…");
+    let mut cmd = app.update(
+        Event::RetryPlugin {
+            id: "io.example.names".into(),
+        },
+        &mut model,
+    );
+    assert!(plugin_controls(&mut cmd).is_empty(), "only a failed one");
+}
+
+#[test]
+fn a_shell_s_windows_opened_before_the_state_loads_are_the_only_ones() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let saved = PersistedState {
+        windows: vec![PersistedWindow {
+            tabs: vec!["/saved".into()],
+            ..PersistedWindow::default()
+        }],
+        ..PersistedState::default()
+    };
+    let adopt = Event::AdoptWindow {
+        tabs: vec![AdoptedTab {
+            tab: 1,
+            path: Some("/own".into()),
+        }],
+        active: 0,
+    };
+    let _ = start_with(
+        &app,
+        &mut model,
+        None,
+        vec![adopt],
+        LoadedState::Found(saved),
+    );
+    assert_eq!(window_paths(&app, &model), [["/own"]]);
+}
+
+fn saved_from(effects: &[Effect]) -> Option<PersistedState> {
+    effects.iter().find_map(|effect| match effect {
+        Effect::SaveState(request) => Some(request.operation.state.clone()),
+        _ => None,
+    })
+}
+
+fn legacy(favorite: &str, windows: Option<Vec<&str>>) -> Event {
+    Event::ImportLegacyState(Box::new(LegacyState {
+        favorites: Some(vec![Bookmark {
+            name: "Old".into(),
+            path: favorite.into(),
+        }]),
+        panels: Some(PanelLayout {
+            sidebar_shown: false,
+            sidebar_width: 150.0,
+            inspector_width: 300.0,
+        }),
+        windows: windows.map(|tabs| {
+            vec![PersistedWindow {
+                tabs: tabs.into_iter().map(Into::into).collect(),
+                ..PersistedWindow::default()
+            }]
+        }),
+        ..LegacyState::default()
+    }))
+}
+
+#[test]
+fn old_state_that_comes_before_the_saved_one_is_brought_in_once_and_saved() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let _ = app.update(legacy("/old", Some(vec!["/egui"])), &mut model);
+    let effects = start(&app, &mut model, None, state(vec![(vec!["/saved"], 0)]));
+    let view = app.view(&model);
+    assert_eq!(view.windows.len(), 1);
+    assert_eq!(
+        view.windows[0].active.path, "/egui",
+        "egui's windows replace the copies in the state"
+    );
+    assert!(!view.panels.sidebar_shown);
+    let saved = saved_from(&effects).expect("what was brought in is saved");
+    assert_eq!(saved.favorites[0].path, "/old");
+    assert_eq!(saved.windows[0].tabs, ["/egui"]);
+    assert_eq!(saved.panels.sidebar_width, 150.0);
+    assert_eq!(
+        saved.imported,
+        [
+            LegacySection::Favorites,
+            LegacySection::Panels,
+            LegacySection::Windows
+        ]
+        .into()
+    );
+
+    // The next start reads the saved state and brings in nothing again.
+    let mut next = Model::default();
+    let _ = app.update(legacy("/older", Some(vec!["/other"])), &mut next);
+    let effects = start(&app, &mut next, None, LoadedState::Found(saved));
+    assert_eq!(app.view(&next).windows[0].active.path, "/egui");
+    assert_eq!(next.sidebar.favorites[0].path, "/old");
+    assert_eq!(saved_from(&effects), None, "nothing changed");
+}
+
+#[test]
+fn old_state_that_comes_after_the_saved_one_adds_no_windows_to_open_ones() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let _ = start(&app, &mut model, None, state(vec![(vec!["/saved"], 0)]));
+    let effects: Vec<_> = app
+        .update(legacy("/old", Some(vec!["/egui"])), &mut model)
+        .effects()
+        .collect();
+    assert_eq!(app.view(&model).windows.len(), 1);
+    let saved = saved_from(&effects).expect("saved");
+    assert_eq!(saved.favorites[0].path, "/old");
+    assert_eq!(saved.windows[0].tabs, ["/saved"]);
+    assert!(
+        !saved.imported.contains(&LegacySection::Windows),
+        "the windows stay importable"
+    );
+}
+
+#[test]
+fn the_egui_app_s_old_windows_open_once_unless_it_opened_its_own() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let effects = start_with(
+        &app,
+        &mut model,
+        None,
+        vec![legacy("/old", Some(vec!["/egui"]))],
+        LoadedState::Missing,
+    );
+    assert_eq!(window_paths(&app, &model), [["/egui"]]);
+    let saved = saved_from(&effects).expect("what was brought in is saved");
+    assert!(saved.imported.contains(&LegacySection::Windows));
+
+    // With a window of its own, the old windows stay to be taken later.
+    let mut model = Model::default();
+    let adopt = Event::AdoptWindow {
+        tabs: vec![AdoptedTab {
+            tab: 1,
+            path: Some("/own".into()),
+        }],
+        active: 0,
+    };
+    let effects = start_with(
+        &app,
+        &mut model,
+        None,
+        vec![adopt, legacy("/old", Some(vec!["/egui"]))],
+        LoadedState::Missing,
+    );
+    assert_eq!(window_paths(&app, &model), [["/own"]]);
+    let saved = saved_from(&effects).expect("what was brought in is saved");
+    assert_eq!(saved.favorites[0].path, "/old");
+    assert_eq!(
+        saved.imported,
+        [LegacySection::Favorites, LegacySection::Panels].into()
+    );
+}
+
+#[test]
+fn panels_are_kept_and_shown() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let _ = start(&app, &mut model, None, LoadedState::Missing);
+    let panels = PanelLayout {
+        sidebar_shown: true,
+        sidebar_width: 240.0,
+        inspector_width: 280.0,
+    };
+    let effects: Vec<_> = app
+        .update(Event::SetPanels(panels), &mut model)
+        .effects()
+        .collect();
+    assert_eq!(app.view(&model).panels, panels);
+    assert_eq!(saved_from(&effects).map(|s| s.panels), Some(panels));
+    assert!(
+        app.update(Event::SetPanels(panels), &mut model)
+            .effects()
+            .next()
+            .is_none(),
+        "the same panels change nothing"
+    );
+}
+
+#[test]
+fn an_old_folder_view_is_taken_while_the_folder_has_none() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let _ = start(&app, &mut model, None, state(vec![(vec!["/a"], 0)]));
+    let import = |display| {
+        Event::ImportLegacyState(Box::new(LegacyState {
+            folder_views: Some(
+                [(
+                    "/a".to_owned(),
+                    FolderView {
+                        display,
+                        show_hidden: true,
+                        ..FolderView::default()
+                    },
+                )]
+                .into(),
+            ),
+            ..LegacyState::default()
+        }))
+    };
+    let effects: Vec<_> = app
+        .update(import(DisplayType::Icons), &mut model)
+        .effects()
+        .collect();
+    let view = shown(&app, &model).view;
+    assert_eq!(view.display, DisplayType::Icons, "the open tab shows it");
+    assert!(view.show_hidden);
+    assert_eq!(
+        saved_from(&effects).map(|s| s.folder_views["/a"].display),
+        Some(DisplayType::Icons)
+    );
+    assert!(app.view(&model).folder_views.contains_key("/a"));
+    let _ = app.update(import(DisplayType::List), &mut model);
+    assert_eq!(
+        shown(&app, &model).view.display,
+        DisplayType::Icons,
+        "the folder's own view stays"
+    );
+}
+
+#[test]
+fn new_folder_defaults_show_in_open_tabs_of_folders_without_their_own() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let _ = start(&app, &mut model, None, LoadedState::Missing);
+    let tab = shown(&app, &model).id;
+    let _ = app.update(
+        Event::SetFolderDefaults {
+            view: FolderView {
+                display: DisplayType::Icons,
+                ..FolderView::default()
+            },
+        },
+        &mut model,
+    );
+    assert_eq!(shown(&app, &model).view.display, DisplayType::Icons);
+    let _ = app.update(
+        Event::SetDisplay {
+            tab,
+            display: DisplayType::List,
+        },
+        &mut model,
+    );
+    let _ = app.update(
+        Event::SetFolderDefaults {
+            view: FolderView {
+                show_hidden: true,
+                ..FolderView::default()
+            },
+        },
+        &mut model,
+    );
+    let view = shown(&app, &model).view;
+    assert!(!view.show_hidden, "the folder keeps its own view");
+    assert_eq!(view.display, DisplayType::List);
+}
+
+#[test]
+fn a_shell_s_tabs_open_before_the_state_loads_show_its_folder_views() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let mut cmd = app.update(
+        Event::Started {
+            open: None,
+            home: "/home".into(),
+        },
+        &mut model,
+    );
+    let _ = app.update(
+        Event::NewWindow {
+            path: Some("/a".into()),
         },
         &mut model,
     );
@@ -14032,29 +14846,243 @@ fn a_shell_with_its_own_windows_loads_the_state_but_opens_none() {
         })
         .expect("the state is read");
     let saved = PersistedState {
-        windows: vec![PersistedWindow {
-            tabs: vec!["/saved".into()],
-            ..PersistedWindow::default()
-        }],
-        keymap: [("Back".to_owned(), "Ctrl+B".to_owned())].into(),
+        folder_views: [(
+            "/a".to_owned(),
+            FolderView {
+                display: DisplayType::Icons,
+                ..FolderView::default()
+            },
+        )]
+        .into(),
         ..PersistedState::default()
     };
     load.resolve(LoadedState::Found(saved)).expect("resolves");
     let event = cmd.events().next().expect("the state comes back");
-    let mut cmd = app.update(event, &mut model);
-    let effects: Vec<Effect> = cmd.effects().collect();
-    assert!(
-        !effects
-            .iter()
-            .any(|effect| matches!(effect, Effect::OpenWindow(_) | Effect::LoadPlugins(_))),
-        "no window and no plugins: the shell has its own"
+    let _ = app.update(event, &mut model);
+    assert_eq!(shown(&app, &model).view.display, DisplayType::Icons);
+}
+
+#[test]
+fn an_opened_search_keeps_the_options_of_the_last_one() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    open(&app, &mut model, tab, "/x", &[entry("a", false)]);
+    let _ = app.update(Event::OpenSearch { tab }, &mut model);
+    assert_eq!(search_of(&app, &model), Some((String::new(), Vec::new())));
+    assert_eq!(app.view(&model).undo, None, "opening alone is no step");
+    let _ = app.update(Event::SetSearchCase { tab, on: true }, &mut model);
+    let _ = app.update(Event::SetSearchDepth { tab, depth: 3 }, &mut model);
+    type_and_pause(&app, &mut model, tab, "rep");
+    let _ = app.update(Event::CloseSearch { tab }, &mut model);
+    assert_eq!(search_of(&app, &model), None);
+
+    let _ = app.update(Event::OpenSearch { tab }, &mut model);
+    let search = shown(&app, &model).search.expect("open");
+    assert_eq!(search.text, "", "the text is not kept");
+    assert!(search.case_sensitive);
+    assert_eq!(search.depth, 3);
+    assert_eq!(
+        shown(&app, &model)
+            .query
+            .0
+            .map(|search| search.case_sensitive),
+        Some(true),
+        "Rust shells see the whole search"
     );
-    let view = app.view(&model);
-    assert_eq!(view.windows.len(), 0, "no window opened");
-    let back = view
-        .commands
-        .iter()
-        .find(|command| command.id == CommandId::Back)
-        .expect("Back");
-    assert!(back.customized, "the saved keymap is loaded");
+}
+
+#[test]
+fn a_chip_editor_s_query_is_recorded_when_asked_and_its_typing_after_a_pause() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    open(
+        &app,
+        &mut model,
+        tab,
+        "/x",
+        &[entry("report.pdf", false), entry("a.txt", false)],
+    );
+    let chips = |text: &str| SharedChips(crate::search::query::parse(text).chips);
+    let mut cmd = app.update(
+        Event::EditSearchQuery {
+            tab,
+            text: "rep".into(),
+            chips: SharedChips::default(),
+            record: false,
+        },
+        &mut model,
+    );
+    assert_eq!(app.view(&model).undo, None, "typing waits for a pause");
+    let mut delay = cmd
+        .effects()
+        .find_map(|effect| match effect {
+            Effect::Delay(request) => Some(request),
+            _ => None,
+        })
+        .expect("typing waits for a pause");
+    delay.resolve(()).expect("resolves");
+    let paused = cmd
+        .events()
+        .find(|event| matches!(event, Event::SearchPaused { .. }))
+        .expect("a pause is waited for");
+    let _ = app.update(paused, &mut model);
+    assert_eq!(
+        app.view(&model).undo.as_deref(),
+        Some("type \u{201c}rep\u{201d}")
+    );
+
+    // A chip being edited filters at once and is no step.
+    let _ = app.update(
+        Event::EditSearchQuery {
+            tab,
+            text: String::new(),
+            chips: chips("rep ext:pd"),
+            record: false,
+        },
+        &mut model,
+    );
+    assert_eq!(
+        app.view(&model).undo.as_deref(),
+        Some("type \u{201c}rep\u{201d}")
+    );
+    let _ = app.update(
+        Event::EditSearchQuery {
+            tab,
+            text: String::new(),
+            chips: chips("rep ext:pdf"),
+            record: true,
+        },
+        &mut model,
+    );
+    assert_eq!(
+        search_of(&app, &model),
+        Some((String::new(), vec!["rep".to_owned(), "ext:pdf".to_owned()]))
+    );
+    let _ = app.update(Event::Undo, &mut model);
+    assert_eq!(search_of(&app, &model), Some(("rep".into(), Vec::new())));
+}
+
+#[test]
+fn an_edited_saved_search_replaces_its_old_self_or_is_added_and_runs() {
+    use crate::search::saved::{SavedScope, SavedSearch};
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    open(&app, &mut model, tab, "/x", &[entry("report.pdf", false)]);
+    type_and_pause(&app, &mut model, tab, "rep");
+    let saved = |id: u64, name: &str, query: &str, scope: SavedScope| {
+        let mut query = crate::search::Search {
+            value: query.to_owned(),
+            ..Default::default()
+        };
+        query.saved_from = Some(99);
+        SharedSavedSearch(SavedSearch {
+            id,
+            name: name.to_owned(),
+            query,
+            scope,
+        })
+    };
+    let _ = app.update(
+        Event::PutSavedSearch {
+            saved: saved(1, " Reports ", "rep", SavedScope::CurrentFolder),
+            attach: Some(tab),
+            run: None,
+        },
+        &mut model,
+    );
+    let list = app.view(&model).saved_list;
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].0.name, "Reports");
+    assert_eq!(list[0].0.query.value, "", "the text becomes chips");
+    assert_eq!(list[0].0.query.saved_from, None);
+    assert_eq!(
+        shown(&app, &model).saved.map(|badge| badge.id),
+        Some(1),
+        "the open search is now that saved search"
+    );
+    assert_eq!(
+        app.view(&model).undo.as_deref(),
+        Some("save search \u{201c}Reports\u{201d}")
+    );
+
+    let folders = SavedScope::Folders(vec!["/y".into(), "/z".into()]);
+    let mut cmd = app.update(
+        Event::PutSavedSearch {
+            saved: saved(1, "PDFs", "ext:pdf", folders.clone()),
+            attach: None,
+            run: Some(tab),
+        },
+        &mut model,
+    );
+    let list = app.view(&model).saved_list;
+    assert_eq!((list.len(), list[0].0.scope.clone()), (1, folders));
+    assert_eq!(
+        shown(&app, &model).scope,
+        ["/y", "/z"],
+        "it runs in its folders"
+    );
+    assert!(
+        cmd.effects()
+            .any(|effect| matches!(effect, Effect::SearchWalk(_))),
+        "its folders are read"
+    );
+    let _ = app.update(Event::Undo, &mut model);
+    let _ = app.update(Event::Undo, &mut model);
+    assert_eq!(
+        app.view(&model).saved_list[0].0.name,
+        "Reports",
+        "the edit is undone"
+    );
+}
+
+#[test]
+fn going_up_selects_the_folder_you_came_from_and_back_puts_your_row_on_top() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    let inside: Vec<DirEntry> = (0..20).map(|n| entry(&format!("f{n:02}"), false)).collect();
+    open(&app, &mut model, tab, "/a/sub", &inside);
+    let _ = app.update(
+        Event::ViewportChanged {
+            tab,
+            first_row: 7,
+            rows: 5,
+        },
+        &mut model,
+    );
+    let _ = app.update(Event::SetSelection { tab, rows: vec![9] }, &mut model);
+
+    open(
+        &app,
+        &mut model,
+        tab,
+        "/a",
+        &[entry("other", true), entry("sub", true), entry("x", false)],
+    );
+    assert_eq!(rows_selected(&app, &model), ["sub"]);
+    let view = shown(&app, &model);
+    assert_eq!((view.scroll_to, view.scroll_top), (Some(1), false));
+
+    let mut cmd = app.update(Event::Back { tab }, &mut model);
+    let mut list = cmd
+        .effects()
+        .find_map(|effect| match effect {
+            Effect::ListDir(request) => Some(request),
+            _ => None,
+        })
+        .expect("the folder is read again");
+    let view = list.operation.view.clone();
+    list.resolve(listing(&inside, view)).expect("resolves");
+    let event = cmd.events().next().expect("the listing comes back");
+    let _ = app.update(event, &mut model);
+    assert_eq!(rows_selected(&app, &model), ["f09"]);
+    let view = shown(&app, &model);
+    assert_eq!(
+        (view.scroll_to, view.scroll_top),
+        (Some(7), true),
+        "the first row you saw is at the top again"
+    );
 }

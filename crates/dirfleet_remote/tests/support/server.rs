@@ -361,7 +361,11 @@ impl russh_sftp::server::Handler for Sftp {
 
 /// Starts a server for `root` on a free port of this machine and returns
 /// the port.
-pub fn serve(runtime: &tokio::runtime::Runtime, root: &Path, key: Option<ssh_key::PublicKey>) -> u16 {
+pub fn serve(
+    runtime: &tokio::runtime::Runtime,
+    root: &Path,
+    key: Option<ssh_key::PublicKey>,
+) -> u16 {
     let port = std::net::TcpListener::bind(("127.0.0.1", 0))
         .and_then(|listener| listener.local_addr())
         .expect("a free port")
@@ -390,4 +394,3 @@ pub fn serve(runtime: &tokio::runtime::Runtime, root: &Path, key: Option<ssh_key
     }
     port
 }
-

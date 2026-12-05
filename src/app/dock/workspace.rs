@@ -12,14 +12,14 @@
 //! every folder it opens, and follows it when the core moves a tab itself
 //! (step 3 of `docs/crux-migration/workspace.md`).
 
-use super::columns::{Column, ListColumns};
+use super::columns::Column;
 use super::mirror::{dock_from_flat, flat_from_dock, focused_tab};
 use super::{MyTabViewer, TabData, TabId, TabRequests, TabStore};
-use crate::app::assets::AssetManager;
+use crate::app::assets::{AssetManager, CoreMedia, CoreMediaMap};
 use crate::app::core_link::CoreLink;
 use dirfleet_core::CurrentPath;
 use dirfleet_core::app::{
-    AdoptedTab, Effect, Event, FlatLayout, SharedListing, TabTarget, TabViewModel, ViewModel,
+    Effect, Event, FlatLayout, SharedListing, TabTarget, TabViewModel, ViewModel,
 };
 use egui::Ui;
 use egui_dock::{DockArea, DockState, Style};
@@ -80,20 +80,6 @@ impl Window {
     fn tab_count(&self) -> usize {
         self.dock_state.iter_all_tabs().count()
     }
-
-    /// Adds a tab to the mirror only, as a drag from elsewhere would.
-    #[cfg(test)]
-    fn push(&mut self, id: TabId) {
-        self.dock_state.push_to_focused_leaf(id);
-    }
-}
-
-/// A window as saved between runs: its panes, with the folder each tab showed.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub struct SavedWindow {
-    layout: DockState<PathBuf>,
-    /// Where it was on screen; the main window's place is kept by eframe.
-    open_at: Option<egui::Rect>,
 }
 
 /// Where a tab dragged out of a window was let go, in screen points.
@@ -141,8 +127,9 @@ fn followable(tab: &dirfleet_core::app::TabViewModel) -> Option<CurrentPath> {
     }
 }
 
-fn adopted(tab: &TabData) -> AdoptedTab {
-    AdoptedTab {
+#[cfg(test)]
+fn adopted(tab: &TabData) -> dirfleet_core::app::AdoptedTab {
+    dirfleet_core::app::AdoptedTab {
         tab: tab.id.number(),
         path: tab
             .current_path
@@ -151,22 +138,16 @@ fn adopted(tab: &TabData) -> AdoptedTab {
     }
 }
 
-/// Where each of `entries` (indices into a listing of `len` entries) is in
-/// `order`, in order; entries `order` leaves out are left out.
-fn positions(order: &[u32], entries: &[u32], len: usize) -> Vec<u32> {
-    let mut wanted = vec![false; len];
-    for &entry in entries {
-        if let Some(slot) = wanted.get_mut(entry as usize) {
-            *slot = true;
-        }
-    }
-    order
-        .iter()
-        .zip(0u32..)
-        .filter(|&(&entry, _)| wanted.get(entry as usize).copied().unwrap_or(false))
-        .map(|(_, position)| position)
-        .collect()
-}
+/// A shown tab's rows, selected ranges, cursor and scroll count, as the
+/// core has them.
+type ShownSelection = (
+    TabId,
+    SharedListing,
+    Vec<dirfleet_core::app::RowRange>,
+    Option<u32>,
+    // How many times the core asked to scroll, and the row to put at the top.
+    (u32, Option<u32>),
+);
 
 /// What the core's rows say of the entries a tab shows that egui doesn't
 /// work out itself: a content search's matching line, and media facts.
@@ -189,6 +170,10 @@ pub struct CoreCells {
     /// rows are egui's while egui shows the same.
     pub listing: Arc<crate::data::files::Listing>,
     pub order_len: usize,
+    /// The plugin actions the item menu offers for the selection, and the
+    /// folder's for the empty area's menu.
+    pub plugin_actions: Vec<dirfleet_core::app::PluginActionView>,
+    pub folder_plugin_actions: Vec<dirfleet_core::app::PluginActionView>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -232,25 +217,39 @@ pub struct Workspace {
     core_paths: std::collections::HashMap<TabId, CurrentPath>,
     /// Tabs the core moved somewhere egui has yet to follow.
     follows: Vec<(TabId, CurrentPath)>,
+    /// The folders tests' tabs open once an app takes them.
+    #[cfg(test)]
+    test_opens: Vec<(TabId, CurrentPath)>,
     /// The listing the core last showed in each shown tab, and the folder.
     core_listings: std::collections::HashMap<TabId, (CurrentPath, SharedListing)>,
     /// Listings the core read or re-ordered that egui has yet to take.
     listings: Vec<(TabId, CoreListing)>,
-    /// Each tab's selection as egui and as the core had it when they last
-    /// agreed, as sorted indices into the listing they share. They differ
-    /// where egui's search hides some of the core's selection.
-    selections: std::collections::HashMap<TabId, (Vec<u32>, Vec<u32>)>,
+    /// Each shown tab's cursor and scroll count as last mirrored, so the
+    /// view scrolls when either changes.
+    cursors: std::collections::HashMap<TabId, (Option<u32>, u32)>,
     /// The core's requests for a folder, waiting for the system's panel.
     folder_picks: Vec<crux_core::Request<dirfleet_core::app::PickFolder>>,
+    /// The core asked the app to quit.
+    quit: bool,
     /// What the core opened with other programs, which tests launch not.
     #[cfg(test)]
     pub opened: Vec<String>,
+    /// What the core put on the clipboard, which tests leave alone.
+    #[cfg(test)]
+    pub copied: Vec<String>,
+    /// Folders the core opened in a terminal, with the terminal's name.
+    #[cfg(test)]
+    pub terminals: Vec<(String, String)>,
+    /// Folders the core opened in the system's file manager.
+    #[cfg(test)]
+    pub shown_folders: Vec<String>,
     /// What the core's rows add to each shown tab's entries.
     pub core_cells: std::collections::HashMap<TabId, CoreCells>,
+    /// What the core made of the media files its shown tabs and inspectors
+    /// show, handed to the assets each frame.
+    core_media: CoreMediaMap,
     /// The rows last said to be in view of each tab, `(first, count)`.
     viewports: std::collections::HashMap<TabId, (u32, u32)>,
-    /// The search last given to the core for each tab.
-    core_searches: std::collections::HashMap<TabId, Option<crate::app::Search>>,
     current: WindowId,
     /// Closed tabs whose watchers and loads still need releasing.
     retired: Vec<TabData>,
@@ -258,45 +257,63 @@ pub struct Workspace {
     pub focused: bool,
     /// Items cut to the clipboard; drawn dimmed until pasted or replaced.
     pub cut: Arc<std::collections::HashSet<PathBuf>>,
-    /// Folders of recently closed tabs, newest last, for "Reopen closed tab".
-    pub closed: Vec<PathBuf>,
     /// Mounted removable drives, offered as "Copy to" / "Move to" targets.
     pub removable_drives: Vec<PathBuf>,
 }
 
 impl Workspace {
+    /// A main window with one tab at `path`, kept by a core that keeps
+    /// nothing between runs.
     pub fn new(path: &Path) -> Self {
-        Self::from_tabs(vec![TabData::from_path(path)])
+        let mut workspace = Self::empty(CoreLink::default());
+        workspace.open_window_at(path);
+        workspace
     }
 
-    /// A main window with one pane holding these tabs; the first is active.
+    /// A main window with one pane holding these tabs, made by a test; the
+    /// first is active.
+    #[cfg(test)]
     pub fn from_tabs(tabs: Vec<TabData>) -> Self {
-        let mut workspace = Self::empty();
+        Self::with_core(CoreLink::default(), tabs)
+    }
+
+    /// As [`Self::from_tabs`], with `core` as the core.
+    #[cfg(test)]
+    pub fn with_core(core: CoreLink, tabs: Vec<TabData>) -> Self {
+        let mut workspace = Self::empty(core);
         workspace.adopt_window(tabs, 0);
         workspace
     }
 
-    fn empty() -> Self {
+    fn empty(core: CoreLink) -> Self {
         Self {
             tabs: TabStore::default(),
             windows: Vec::new(),
-            core: CoreLink::default(),
+            core,
             core_paths: std::collections::HashMap::new(),
             core_listings: std::collections::HashMap::new(),
             listings: Vec::new(),
-            selections: std::collections::HashMap::new(),
-            core_searches: std::collections::HashMap::new(),
+            cursors: std::collections::HashMap::new(),
             core_cells: std::collections::HashMap::new(),
+            core_media: CoreMediaMap::default(),
             folder_picks: Vec::new(),
+            quit: false,
             #[cfg(test)]
             opened: Vec::new(),
+            #[cfg(test)]
+            copied: Vec::new(),
+            #[cfg(test)]
+            terminals: Vec::new(),
+            #[cfg(test)]
+            shown_folders: Vec::new(),
             viewports: std::collections::HashMap::new(),
             follows: Vec::new(),
+            #[cfg(test)]
+            test_opens: Vec::new(),
             current: WindowId::MAIN,
             retired: Vec::new(),
             focused: false,
             cut: Arc::default(),
-            closed: Vec::new(),
             removable_drives: Vec::new(),
         }
     }
@@ -322,17 +339,34 @@ impl Workspace {
                     opened = NonZeroU32::new(request.operation.window).map(WindowId::new);
                 }
                 Effect::PickFolder(request) => self.folder_picks.push(request),
+                Effect::QuitApp(_) => self.quit = true,
                 #[cfg(test)]
-                Effect::System(request) => {
-                    if let dirfleet_core::app::SystemOp::Open(paths) = &request.operation {
+                Effect::System(request) => match &request.operation {
+                    dirfleet_core::app::SystemOp::Open(paths)
+                    | dirfleet_core::app::SystemOp::OpenFromTab { paths, .. } => {
                         self.opened.extend(paths.iter().cloned());
                     }
-                }
+                    dirfleet_core::app::SystemOp::Terminal { folder, app } => {
+                        self.terminals.push((folder.clone(), app.clone()));
+                    }
+                    dirfleet_core::app::SystemOp::OpenFolder(folder) => {
+                        self.shown_folders.push(folder.clone());
+                    }
+                    dirfleet_core::app::SystemOp::CopyText(text) => {
+                        self.copied.push(text.clone());
+                    }
+                    _ => {}
+                },
                 // The shell's other requests come with the features that make them.
                 _ => {}
             }
         }
         opened
+    }
+
+    /// Whether the core asked the app to quit since the last call.
+    pub const fn take_quit(&mut self) -> bool {
+        std::mem::replace(&mut self.quit, false)
     }
 
     /// Answers the core's requests for a folder with what `pick` chose (the
@@ -373,6 +407,32 @@ impl Workspace {
         self.core.view()
     }
 
+    /// How the core shows `path`: the folder's own view, or the defaults.
+    pub fn folder_view(&self, path: &CurrentPath) -> dirfleet_core::app::FolderView {
+        let view = self.core_view();
+        let key = match path {
+            CurrentPath::One(folder) => folder.to_string_lossy(),
+            CurrentPath::Trash => std::borrow::Cow::Borrowed(dirfleet_core::app::TRASH_VIEW),
+            CurrentPath::Multiple(_) | CurrentPath::None => return view.folder_defaults,
+        };
+        view.folder_views
+            .get(key.as_ref())
+            .copied()
+            .unwrap_or(view.folder_defaults)
+    }
+
+    /// Whether `path` has a view of its own in the core.
+    pub fn has_folder_view(&self, path: &std::path::Path) -> bool {
+        self.core_view()
+            .folder_views
+            .contains_key(path.to_string_lossy().as_ref())
+    }
+
+    /// The folders opened lately, newest first, as the core keeps them.
+    pub fn recent(&self) -> Vec<PathBuf> {
+        self.core_view().recent.iter().map(PathBuf::from).collect()
+    }
+
     /// Sends an event about a tab or window to the core.
     pub fn send_to_core(&mut self, event: Event) {
         self.send(event);
@@ -380,6 +440,12 @@ impl Workspace {
 
     /// Takes the tabs the core moved to another folder since the last call,
     /// for egui to show there too.
+    /// The folders tests' tabs open, for the app to go to.
+    #[cfg(test)]
+    pub fn take_test_opens(&mut self) -> Vec<(TabId, CurrentPath)> {
+        std::mem::take(&mut self.test_opens)
+    }
+
     pub fn take_follows(&mut self) -> Vec<(TabId, CurrentPath)> {
         std::mem::take(&mut self.follows)
     }
@@ -389,6 +455,18 @@ impl Workspace {
     pub fn navigated(&mut self, id: TabId, path: &CurrentPath) {
         if self.core_paths.get(&id) == Some(path) {
             return;
+        }
+        // A view an earlier build kept for the folder comes in first, so
+        // the folder opens with it.
+        if let CurrentPath::One(folder) = path
+            && !self.has_folder_view(folder)
+            && let Some(old) = crate::legacy_import::folder_view(
+                crate::legacy_import::saved(),
+                folder,
+                self.core_view().folder_defaults,
+            )
+        {
+            self.send(Event::ImportLegacyState(Box::new(old)));
         }
         let event = match path {
             CurrentPath::One(folder) => Event::Navigate {
@@ -495,58 +573,74 @@ impl Workspace {
         std::mem::take(&mut self.listings)
     }
 
-    /// Keeps each shown tab's selection the same in egui and the core while
-    /// both show the same listing: what egui changed since the last call is
-    /// sent (`SetSelection`), and otherwise what the core changed is taken.
-    pub fn sync_selections(&mut self) {
-        let shown: Vec<(TabId, SharedListing, Vec<dirfleet_core::app::RowRange>)> = self
+    /// Draws each shown tab's selection as the core has it, while egui
+    /// shows the core's rows.
+    pub fn follow_core_selections(&mut self) {
+        self.mirror_selections();
+    }
+
+    /// Takes the core's selection into the tabs that show its rows.
+    /// Puts each shown tab's search as the core has it into egui's copy,
+    /// which the search bar's widgets edit and send back.
+    fn mirror_searches(&mut self) {
+        let shown: Vec<(TabId, Option<crate::app::Search>)> = self
             .core
             .view()
             .windows
             .iter()
             .flat_map(|window| window.panes.iter().map(|pane| &pane.shown))
-            .filter_map(|tab| Some((tab_id(tab.id)?, tab.shared.clone(), tab.selection.clone())))
+            .filter_map(|tab| Some((tab_id(tab.id)?, tab.query.0.clone())))
             .collect();
-        for (id, shared, ranges) in shown {
+        for (id, search) in shown {
+            if let Some(tab) = self.tabs.get_mut(&id) {
+                tab.search = search;
+            }
+        }
+    }
+
+    fn mirror_selections(&mut self) {
+        let shown: Vec<ShownSelection> = self
+            .core
+            .view()
+            .windows
+            .iter()
+            .flat_map(|window| window.panes.iter().map(|pane| &pane.shown))
+            .filter_map(|tab| {
+                Some((
+                    tab_id(tab.id)?,
+                    tab.shared.clone(),
+                    tab.selection.clone(),
+                    tab.cursor,
+                    (tab.scroll_count, tab.scroll_to.filter(|_| tab.scroll_top)),
+                ))
+            })
+            .collect();
+        for (id, shared, ranges, cursor, (scrolls, top)) in shown {
             let Some(tab) = self.tabs.get_mut(&id) else {
                 continue;
             };
-            if !Arc::ptr_eq(&tab.listing, &shared.listing) || shared.listing.is_empty() {
+            if tab.rows != shared {
                 continue;
             }
-            let mut in_egui: Vec<u32> = tab
-                .selection
-                .rows()
-                .filter_map(|row| tab.visible_entries.get(row).copied())
-                .collect();
-            in_egui.sort_unstable();
-            let mut in_core: Vec<u32> = ranges
-                .iter()
-                .flat_map(|range| range.start..range.end)
-                .filter_map(|row| shared.order.get(row as usize).copied())
-                .collect();
-            in_core.sort_unstable();
-            let (egui_was, core_was) = self.selections.get(&id).cloned().unzip();
-            if egui_was.as_ref() != Some(&in_egui) {
-                let rows = positions(&shared.order, &in_egui, shared.listing.len());
-                self.selections.insert(id, (in_egui.clone(), in_egui));
-                if egui_was.is_some() || !rows.is_empty() {
-                    self.send(Event::SetSelection {
-                        tab: id.number(),
-                        rows,
-                    });
-                }
-            } else if core_was.as_ref() != Some(&in_core) {
-                let rows = positions(&tab.visible_entries, &in_core, shared.listing.len());
-                let mut shown: Vec<u32> = rows
+            let mut selection = egui_mev_core::selection::Selection::default();
+            selection.set_rows(
+                ranges
                     .iter()
-                    .filter_map(|&row| tab.visible_entries.get(row as usize).copied())
-                    .collect();
-                tab.selection
-                    .set_rows(rows.into_iter().map(|row| row as usize));
-                shown.sort_unstable();
-                self.selections.insert(id, (shown, in_core));
+                    .flat_map(|range| range.start as usize..range.end as usize),
+            );
+            if let Some(row) = cursor {
+                selection.set_cursor(row as usize);
             }
+            // The view scrolls to the cursor when it moved, or when the core
+            // says to (a name typed, items an operation made).
+            let moved = self.cursors.insert(id, (cursor, scrolls)) != Some((cursor, scrolls));
+            // Back and Forward put the row you saw first at the top again.
+            if moved && let Some(row) = top {
+                tab.view.restore_row = Some(row as usize);
+            }
+            selection.just_changed =
+                tab.selection.just_changed || (moved && cursor.is_some() && top.is_none());
+            tab.selection = selection;
         }
     }
 
@@ -575,6 +669,10 @@ impl Workspace {
         let size = at(Column::Size);
         let mut cells = std::collections::HashMap::new();
         let mut groupings = Vec::new();
+        let media = Self::core_media_of(view);
+        if media != *self.core_media {
+            self.core_media = Arc::new(media);
+        }
         for tab in view
             .windows
             .iter()
@@ -619,6 +717,8 @@ impl Workspace {
                     writable: tab.location.caps.writable,
                     listing: Arc::clone(&tab.shared.listing),
                     order_len: tab.shared.order.len(),
+                    plugin_actions: tab.plugin_actions.clone(),
+                    folder_plugin_actions: tab.folder_plugin_actions.clone(),
                 },
             );
             groupings.push((id, tab.view.group, tab.results.clone()));
@@ -635,41 +735,70 @@ impl Workspace {
         }
     }
 
-    /// Tells the core which rows of each shown tab are in view, and shows
-    /// the media columns there that egui shows, while egui shows something
-    /// only the core's rows fill: a content search's matches, dimensions or
-    /// durations. Otherwise nothing is said, so the core makes no
-    /// thumbnails egui makes too.
-    pub fn sync_core_rows(&mut self, columns: &ListColumns, folder_sizes: bool) {
-        for column in [Column::Dimensions, Column::Duration] {
-            let in_core = self
-                .core
-                .view()
-                .optional_columns
-                .iter()
-                .any(|choice| choice.column == column && choice.shown);
-            if in_core != columns.is_shown(column) {
-                self.send(Event::ToggleColumn { column });
+    /// What the core made of the media files in the shown tabs' rows and
+    /// in their inspectors, by path, each still with the edge it was made
+    /// at.
+    fn core_media_of(
+        view: &dirfleet_core::app::ViewModel,
+    ) -> foldhash::HashMap<PathBuf, CoreMedia> {
+        use dirfleet_core::DisplayType;
+        let grid_edge = dirfleet_core::app::grid_edge_for(view.settings.icon_size);
+        let mut media: foldhash::HashMap<PathBuf, CoreMedia> = foldhash::HashMap::default();
+        for tab in view
+            .windows
+            .iter()
+            .flat_map(|window| window.panes.iter().map(|pane| &pane.shown))
+        {
+            let edge = match tab.view.display {
+                DisplayType::List => dirfleet_core::app::LIST_EDGE,
+                DisplayType::Icons => grid_edge,
+            };
+            for row in &tab.rows {
+                if row.thumbnail.is_empty() && row.animation.is_empty() {
+                    continue;
+                }
+                let Some(&entry) = tab.shared.order.get(row.index as usize) else {
+                    continue;
+                };
+                let known = media
+                    .entry(tab.shared.listing.entry(entry as usize).get_path())
+                    .or_default();
+                CoreMedia::add(&mut known.stills, edge, &row.thumbnail);
+                CoreMedia::add(&mut known.animations, edge, &row.animation);
             }
-        }
-        // Tag dots come from the core's rows too, while anything is tagged.
-        let tagged = self.core.view().tags.iter().any(|tag| tag.count > 0);
-        // So do folder sizes, while the core adds them up.
-        let media = tagged
-            || (folder_sizes && columns.is_shown(Column::Size))
-            || columns.is_shown(Column::Dimensions)
-            || columns.is_shown(Column::Duration);
-        let mut wanted = Vec::new();
-        for (id, cells) in &self.core_cells {
-            if !(media || cells.show_match) {
+            let Some(item) = tab
+                .inspector
+                .as_ref()
+                .and_then(|inspector| inspector.item.as_ref())
+            else {
                 continue;
+            };
+            let known = media.entry(PathBuf::from(&item.path)).or_default();
+            if let dirfleet_core::app::PreviewState::Ready(file) = &item.preview {
+                CoreMedia::add(&mut known.stills, dirfleet_core::app::PREVIEW_EDGE, file);
             }
+            CoreMedia::add(
+                &mut known.animations,
+                dirfleet_core::app::PREVIEW_EDGE,
+                &item.animation,
+            );
+            known.preview = Some(item.preview.clone());
+        }
+        media
+    }
+
+    /// Tells the core which rows of each shown tab are in view: it makes
+    /// the thumbnails of those, and fills what only its rows have (a content
+    /// search's matches, dimensions, durations, folder sizes, tags).
+    pub fn sync_core_rows(&mut self) {
+        let mut wanted = Vec::new();
+        for id in self.core_cells.keys() {
             let (Some(tab), Some(shown)) = (self.tabs.get(id), self.shown_in_core(*id)) else {
                 continue;
             };
             // Rows match the core's only while egui filters nothing more out.
-            if !Arc::ptr_eq(&tab.listing, &shown.shared.listing)
-                || tab.visible_entries.len() != shown.shared.order.len()
+            if !Arc::ptr_eq(&tab.rows.listing, &shown.shared.listing)
+                || tab.rows.order.len() != shown.shared.order.len()
                 || tab.view.row_pitch <= 0.0
             {
                 continue;
@@ -697,59 +826,57 @@ impl Workspace {
         }
     }
 
-    /// Gives the core egui's search for tab `id`. Returns whether it changed,
-    /// so the core's new results follow.
-    pub fn set_core_search(&mut self, id: TabId, search: Option<crate::app::Search>) -> bool {
-        // An empty search shows the folder as no search does.
-        let search = search.filter(|search| search.has_query() || search.depth > 1);
-        if self.core_searches.get(&id).unwrap_or(&None) == &search {
-            return false;
-        }
-        self.core_searches.insert(id, search.clone());
-        self.send(Event::SetSearch {
-            tab: id.number(),
-            search: dirfleet_core::app::SharedSearch(search),
-        });
-        true
-    }
-
-    /// Has the core sort and filter tab `id` as egui's settings for its
-    /// folder say. Returns whether anything changed, so a new order follows.
-    pub fn set_core_view(
-        &mut self,
-        id: TabId,
-        settings: &crate::app::directory_view_settings::DirectoryViewSettings,
-        show_hidden: bool,
-    ) -> bool {
-        let Some(view) = self.shown_in_core(id).map(|tab| tab.view) else {
-            return false;
-        };
+    /// Sends the core the events that turn tab `id`'s search into `after`,
+    /// as egui's search widgets left it: options one by one, the text and
+    /// chips together, recorded at once when `record` (else typing is
+    /// recorded after a pause and chips being edited not at all).
+    pub fn edit_search(&mut self, id: TabId, after: Option<&crate::app::Search>, record: bool) {
         let tab = id.number();
-        let mut events = Vec::new();
-        if view.sort != settings.sorting {
-            // Sorting by another column keeps the direction.
-            events.push(Event::SortBy {
+        let current = |this: &Self| this.shown_in_core(id).and_then(|view| view.query.0.clone());
+        let Some(after) = after else {
+            if current(self).is_some() {
+                self.send(Event::CloseSearch { tab });
+            }
+            return;
+        };
+        if current(self).is_none() {
+            self.send(Event::OpenSearch { tab });
+        }
+        let Some(before) = current(self) else {
+            return;
+        };
+        if before.case_sensitive != after.case_sensitive {
+            self.send(Event::SetSearchCase {
                 tab,
-                sort: settings.sorting,
+                on: after.case_sensitive,
             });
         }
-        if view.invert != settings.invert_sort || view.sort != settings.sorting {
-            events.push(Event::SetReverse {
+        if before.depth != after.depth {
+            self.send(Event::SetSearchDepth {
                 tab,
-                reverse: settings.invert_sort,
+                depth: u32::try_from(after.depth).unwrap_or(u32::MAX),
             });
         }
-        if view.show_hidden != show_hidden {
-            events.push(Event::SetShowHidden {
+        if before.skip_ignored != after.skip_ignored {
+            self.send(Event::SetSearchIgnored {
                 tab,
-                show: show_hidden,
+                on: after.skip_ignored,
             });
         }
-        let changed = !events.is_empty();
-        for event in events {
-            self.send(event);
+        if before.match_mode != after.match_mode {
+            self.send(Event::SetSearchAny {
+                tab,
+                any: after.match_mode == crate::app::MatchMode::Any,
+            });
         }
-        changed
+        if before.value != after.value || before.chips != after.chips || record {
+            self.send(Event::EditSearchQuery {
+                tab,
+                text: after.value.clone(),
+                chips: dirfleet_core::app::SharedChips(after.chips.clone()),
+                record,
+            });
+        }
     }
 
     /// Makes each window's mirror match the core where the core changed,
@@ -757,16 +884,28 @@ impl Workspace {
     fn sync(&mut self) {
         self.note_core_paths();
         self.note_core_cells();
+        self.mirror_selections();
+        self.mirror_searches();
         let view = self.core.view();
         let mut old = std::mem::take(&mut self.windows);
         for window in &view.windows {
             let Some(id) = NonZeroU32::new(window.id).map(WindowId::new) else {
                 continue;
             };
-            let mut mirror = old
-                .iter()
-                .position(|w| w.id == id)
-                .map_or_else(|| Window::new(id), |index| old.remove(index));
+            let mut mirror = old.iter().position(|w| w.id == id).map_or_else(
+                || {
+                    // A window the core opened goes where it was.
+                    let mut new = Window::new(id);
+                    new.open_at = window.frame.filter(|_| id != WindowId::MAIN).map(|f| {
+                        egui::Rect::from_min_size(
+                            egui::pos2(f.x as f32, f.y as f32),
+                            egui::vec2(f.width as f32, f.height as f32),
+                        )
+                    });
+                    new
+                },
+                |index| old.remove(index),
+            );
             let synced = Some((window.layout.clone(), tab_id(window.active.id)));
             if mirror.synced != synced {
                 if let Some(dock) = dock_from_flat(&window.layout, tab_id(window.active.id)) {
@@ -797,10 +936,25 @@ impl Workspace {
             self.retire(id);
             self.core_paths.remove(&id);
             self.core_listings.remove(&id);
-            self.selections.remove(&id);
-            self.core_searches.remove(&id);
+            self.cursors.remove(&id);
             self.core_cells.remove(&id);
             self.viewports.remove(&id);
+        }
+        let views: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|(&id, tab)| (id, self.folder_view(&tab.current_path)))
+            .collect();
+        // A view the core changed itself (one loaded, imported or new
+        // defaults) shows at once.
+        for (id, view) in views {
+            if let Some(tab) = self.tabs.get_mut(&id)
+                && tab.folder_view != view
+            {
+                tab.folder_view = view;
+                tab.show_hidden = view.show_hidden;
+                tab.display_type = view.display;
+            }
         }
         self.set_current_window(self.current);
     }
@@ -837,10 +991,12 @@ impl Workspace {
         }
     }
 
-    /// Opens a window of tabs made here, focused on the one at `active`.
+    /// Opens a window of tabs a test made, focused on the one at `active`.
+    #[cfg(test)]
     fn adopt_window(&mut self, tabs: Vec<TabData>, active: usize) -> Option<WindowId> {
-        let adopted: Vec<AdoptedTab> = tabs.iter().map(adopted).collect();
-        for tab in tabs {
+        let adopted: Vec<dirfleet_core::app::AdoptedTab> = tabs.iter().map(adopted).collect();
+        for mut tab in tabs {
+            self.open_test_folder(&mut tab);
             self.tabs.insert(tab.id, tab);
         }
         self.send(Event::AdoptWindow {
@@ -849,8 +1005,11 @@ impl Workspace {
         })
     }
 
-    /// Adds a tab made here to the end of the current window's focused pane.
-    fn adopt_tab(&mut self, tab: TabData) -> TabId {
+    /// Adds a tab a test made to the end of the current window's focused
+    /// pane.
+    #[cfg(test)]
+    fn adopt_tab(&mut self, mut tab: TabData) -> TabId {
+        self.open_test_folder(&mut tab);
         let id = tab.id;
         let event = Event::AdoptTab {
             window: self.current.number(),
@@ -859,6 +1018,15 @@ impl Workspace {
         self.tabs.insert(id, tab);
         self.send(event);
         id
+    }
+
+    /// A test's tab opens its folder as the app's tabs do, once an app
+    /// takes it with [`Self::take_test_opens`].
+    #[cfg(test)]
+    fn open_test_folder(&mut self, tab: &mut TabData) {
+        if let Some(path) = tab.opens.take() {
+            self.test_opens.push((tab.id, CurrentPath::One(path)));
+        }
     }
 
     /// The core's focused tab of window `id`.
@@ -957,10 +1125,27 @@ impl Workspace {
         id
     }
 
-    /// Opens a window with one tab at `path`.
+    /// Opens a window with one tab at `path`. The core makes both, with
+    /// their ids; egui's tab follows the core's.
     pub fn open_window_at(&mut self, path: &Path) -> WindowId {
-        self.adopt_window(vec![TabData::from_path(path)], 0)
-            .unwrap_or(self.current)
+        let Some(window) = self.send(Event::NewWindow {
+            path: Some(path.to_string_lossy().into_owned()),
+        }) else {
+            return self.current;
+        };
+        if let Some(tab) = self.focused_in(window) {
+            self.show_new_tab(tab, path);
+        }
+        window
+    }
+
+    /// egui's copy of a tab the core just made at `path` follows it there.
+    /// Kept with this workspace, not the app's command queue: another core
+    /// (a test's, or `App::default`'s) gives the same ids to its own tabs.
+    fn show_new_tab(&mut self, tab: TabId, path: &Path) {
+        self.follows.retain(|(id, _)| *id != tab);
+        self.follows
+            .push((tab, CurrentPath::One(path.to_path_buf())));
     }
 
     /// Moves a tab to the focused pane of another window.
@@ -1010,78 +1195,78 @@ impl Workspace {
         true
     }
 
-    // ── Saving ──────────────────────────────────────────────────────────
+    // ── Starting and frames ─────────────────────────────────────────────
 
-    /// Every window's layout, with folders in place of tabs.
-    pub fn save(&self) -> Vec<SavedWindow> {
-        self.windows
-            .iter()
-            .map(|window| SavedWindow {
-                layout: window
-                    .dock_state
-                    .filter_map_tabs(|id| self.tabs.get(id)?.current_path.single_path()),
-                open_at: window
-                    .outer_rect
-                    .zip(window.content_rect)
-                    .map(|(outer, content)| egui::Rect::from_min_size(outer.min, content.size())),
-            })
-            .filter(|saved| saved.layout.iter_all_tabs().next().is_some())
-            .collect()
+    /// The windows `core` opens as it starts: the ones it kept, or one at
+    /// the folder it was started with. Waits for the first, briefly; a
+    /// core that keeps nothing (or takes too long) gets one at `start`.
+    pub fn started(core: CoreLink, start: &Path) -> Self {
+        let mut workspace = Self::empty(core);
+        let opened = workspace.core.keeps_state()
+            && workspace
+                .core
+                .wait_for(std::time::Duration::from_secs(5), |view| {
+                    !view.windows.is_empty()
+                });
+        workspace.take_shell_effects();
+        workspace.sync();
+        if !opened || workspace.windows.is_empty() {
+            workspace.open_window_at(start);
+        }
+        workspace
     }
 
-    /// The windows saved by [`Self::save`], minus folders that are gone.
-    /// The first window left becomes the main one. `None` when nothing is left.
-    pub fn restore(saved: Vec<SavedWindow>) -> Option<Self> {
-        let mut workspace = Self::empty();
-        for saved in saved {
-            let mut tabs = Vec::new();
-            let mut layout = saved.layout.filter_map_tabs(|path| {
-                let tab = path.is_dir().then(|| TabData::unloaded(path))?;
-                let id = tab.id;
-                tabs.push(tab);
-                Some(id)
+    /// Tells the core where window `id` is on screen, when that changed, to
+    /// put it back there next time; the main window's place is eframe's.
+    pub fn note_frame(&mut self, id: WindowId, outer: Option<egui::Rect>, content: egui::Rect) {
+        let Some(outer) = outer.filter(|_| id != WindowId::MAIN) else {
+            return;
+        };
+        let frame = dirfleet_core::app::WindowFrame {
+            x: outer.min.x.round() as i32,
+            y: outer.min.y.round() as i32,
+            width: content.width().round().max(0.0) as u32,
+            height: content.height().round().max(0.0) as u32,
+        };
+        let known = self
+            .core
+            .view()
+            .windows
+            .iter()
+            .find(|window| window.id == id.number())
+            .map(|window| window.frame);
+        if known.is_some_and(|known| known != Some(frame)) {
+            self.send(Event::WindowFramed {
+                window: id.number(),
+                frame,
             });
-            if tabs.is_empty() {
-                continue;
-            }
-            // Filtering keeps each pane's active index, which can now be past
-            // its tabs, both here and in `save`. Such a pane shows nothing,
-            // and when focused leaves the window without a current tab.
-            for (_, leaf) in layout.iter_leaves_mut() {
-                leaf.active.0 = leaf.active.0.min(leaf.len().saturating_sub(1));
-            }
-            let focus = focused_tab(&layout);
-            let Some(id) = workspace.adopt_window(tabs, 0) else {
-                continue;
-            };
-            if let Some(flat) = flat_from_dock(&layout) {
-                workspace.send(Event::SetLayout {
-                    window: id.number(),
-                    layout: flat,
-                });
-            }
-            if let Some(tab) = focus {
-                workspace.send(Event::ActivateTab { tab: tab.number() });
-            }
-            if let Some(window) = workspace.window_by_id_mut(id) {
-                window.open_at = saved.open_at.filter(|_| id != WindowId::MAIN);
-            }
         }
-        (!workspace.windows.is_empty()).then_some(workspace)
     }
 
     // ── Tabs ────────────────────────────────────────────────────────────
 
-    /// Re-maps each tab's selected rows after its rows were re-sorted,
-    /// filtered or reloaded, so the selection keeps pointing at the same files.
-    pub(crate) fn reconcile_selection(&mut self) {
-        for tab in self.tabs.values_mut() {
-            tab.reconcile_selection();
-        }
+    /// Has the core select `rows` of tab `id`, as a click would.
+    #[cfg(test)]
+    pub fn select_rows(&mut self, id: TabId, rows: impl IntoIterator<Item = usize>) {
+        let rows = rows
+            .into_iter()
+            .filter_map(|row| u32::try_from(row).ok())
+            .collect();
+        self.send(Event::SetSelection {
+            tab: id.number(),
+            rows,
+        });
     }
-    fn remember_selection(&mut self) {
-        for tab in self.tabs.values_mut() {
-            tab.remember_selection();
+
+    /// Sends the core what the files views collected while drawing.
+    pub(crate) fn send_collected_events(&mut self) {
+        let events: Vec<Event> = self
+            .tabs
+            .values_mut()
+            .flat_map(|tab| std::mem::take(&mut tab.core_events))
+            .collect();
+        for event in events {
+            self.send(event);
         }
     }
 
@@ -1138,21 +1323,29 @@ impl Workspace {
         std::mem::take(&mut self.retired)
     }
 
-    /// Drops a tab no layout shows any more and remembers its folder.
+    /// Drops a tab no layout shows any more. The core remembers its folder
+    /// for Reopen.
     fn retire(&mut self, id: TabId) {
         let Some(tab) = self.tabs.remove(&id) else {
             return;
         };
-        if let Some(folder) = tab.current_path.single_path() {
-            self.remember_closed(vec![folder]);
-        }
         self.retired.push(tab);
     }
 
-    /// Opens a tab at `path` in the current window and returns its id.
-    pub fn open_in_new_tab(&mut self, path: &Path) -> TabId {
+    /// Opens a tab at `path` at the end of the current window's focused
+    /// pane, and returns the id the core gave it.
+    pub fn open_in_new_tab(&mut self, path: &Path) -> Option<TabId> {
         self.pull();
-        self.adopt_tab(TabData::from_path(path))
+        let before = self.focused_in(self.current);
+        self.send(Event::NewTab {
+            window: self.current.number(),
+            path: Some(path.to_string_lossy().into_owned()),
+        });
+        let tab = self
+            .focused_in(self.current)
+            .filter(|&tab| Some(tab) != before)?;
+        self.show_new_tab(tab, path);
+        Some(tab)
     }
 
     /// Draws the current window's tabs.
@@ -1169,6 +1362,7 @@ impl Workspace {
             .view()
             .window(self.current.number())
             .is_some_and(|window| window.other_pane.is_some());
+        assets.set_core_media(&self.core_media);
         let index = self.window_index(self.current).unwrap_or(0);
         let window = &mut self.windows[index];
         let tabs_len = window.tab_count();
@@ -1186,8 +1380,10 @@ impl Workspace {
             tab_requests: TabRequests::default(),
             show_full_paths: false,
             core_cells: &self.core_cells,
+            list_columns: &self.core.view().list_columns,
             other_pane,
             tags: &self.core.view().tags,
+            track_opens: self.core.view().settings.track_open_history,
         };
         ui.spacing_mut().item_spacing = [0.0, 0.0].into();
         DockArea::new(&mut window.dock_state)
@@ -1200,6 +1396,10 @@ impl Workspace {
             .show_inside(ui, &mut my_tab_viewer);
         let requests = my_tab_viewer.tab_requests;
         self.apply_tab_requests(requests);
+        // A thumbnail egui couldn't read is made again.
+        for file in assets.take_unreadable() {
+            self.send(Event::ThumbnailUnreadable { file });
+        }
         let drop = ui.ctx().input(|i| {
             let origin = i.viewport().inner_rect?.min;
             Some(TearOff {
@@ -1211,8 +1411,8 @@ impl Workspace {
             ui.ctx()
                 .send_viewport_cmd_to(viewport(target), egui::ViewportCommand::Focus);
         }
+        self.send_collected_events();
         self.pull();
-        self.remember_selection();
     }
 
     /// `egui_dock` floats a tab dragged out of the dock in a window inside
@@ -1281,7 +1481,10 @@ impl Workspace {
                     tab: shown.number(),
                 });
             }
-            self.adopt_tab(TabData::from_path(&path));
+            self.open_in_new_tab(&path);
+        }
+        if let Some(id) = requests.duplicate {
+            self.duplicate_tab(id);
         }
         if let Some(id) = requests.to_new_window {
             self.new_window(vec![id], None);
@@ -1303,22 +1506,34 @@ impl Workspace {
         self.send(Event::CloseTab { tab: id.number() });
     }
 
-    fn remember_closed(&mut self, paths: Vec<PathBuf>) {
-        self.closed.extend(paths);
-        let excess = self.closed.len().saturating_sub(20);
-        self.closed.drain(..excess);
-    }
-
-    /// Opens the most recently closed tab again.
+    /// Reopens the window's last closed tab, as the core's command does.
+    #[cfg(test)]
     pub fn reopen_closed_tab(&mut self) {
-        if let Some(path) = self.closed.pop() {
-            self.open_in_new_tab(&path);
-        }
+        self.pull();
+        self.send(Event::ReopenClosedTab {
+            window: self.current.number(),
+        });
     }
 
-    /// The folder of every tab, in tab order, for restoring after a restart.
-    pub fn open_paths(&self) -> Vec<PathBuf> {
-        self.get_tabs_paths()
+    /// Sends the core what changed in tab `id`'s folder view; whether
+    /// anything did.
+    #[cfg(test)]
+    pub fn set_folder_view(&mut self, id: TabId, view: dirfleet_core::app::FolderView) -> bool {
+        let Some(old) = self.tabs.get(&id).map(|tab| tab.folder_view) else {
+            return false;
+        };
+        let events = folder_view_events(id, old, view);
+        let changed = !events.is_empty();
+        for event in events {
+            self.send(event);
+        }
+        changed
+    }
+
+    /// Opens a copy of tab `id` right after it.
+    pub fn duplicate_tab(&mut self, id: TabId) {
+        self.pull();
+        self.send(Event::DuplicateTab { tab: id.number() });
     }
 
     /// Closes the focused tab of the current window.
@@ -1370,6 +1585,48 @@ impl Workspace {
     }
 }
 
+/// The events that make the core show tab `id` as `new` where it shows `old`.
+pub fn folder_view_events(
+    id: TabId,
+    old: dirfleet_core::app::FolderView,
+    new: dirfleet_core::app::FolderView,
+) -> Vec<Event> {
+    let tab = id.number();
+    let mut events = Vec::new();
+    if new.sort != old.sort {
+        // Sorting by another column keeps the direction.
+        events.push(Event::SortBy {
+            tab,
+            sort: new.sort,
+        });
+    }
+    if new.invert != old.invert {
+        events.push(Event::SetReverse {
+            tab,
+            reverse: new.invert,
+        });
+    }
+    if new.display != old.display {
+        events.push(Event::SetDisplay {
+            tab,
+            display: new.display,
+        });
+    }
+    if new.show_hidden != old.show_hidden {
+        events.push(Event::SetShowHidden {
+            tab,
+            show: new.show_hidden,
+        });
+    }
+    if new.group != old.group {
+        events.push(Event::SetGroupBy {
+            tab,
+            group: new.group,
+        });
+    }
+    events
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1381,28 +1638,8 @@ mod tests {
         tab
     }
 
-    /// eframe's storage, in memory.
-    #[derive(Default)]
-    struct Memory(std::collections::HashMap<String, String>);
-    impl eframe::Storage for Memory {
-        fn get_string(&self, key: &str) -> Option<String> {
-            self.0.get(key).cloned()
-        }
-        fn set_string(&mut self, key: &str, value: String) {
-            self.0.insert(key.to_owned(), value);
-        }
-        fn remove_string(&mut self, key: &str) {
-            self.0.remove(key);
-        }
-        fn flush(&mut self) {}
-    }
-    /// Tests that touch the shared command queue run one at a time.
     fn lock() -> std::sync::MutexGuard<'static, ()> {
         egui_mev_test::snapshot_lock()
-    }
-
-    fn drain() {
-        while crate::app::commands::COMMANDS_QUEUE.pop().is_some() {}
     }
 
     #[test]
@@ -1412,7 +1649,6 @@ mod tests {
         let (a_id, b_id) = (a.id, b.id);
         let mut workspace = Workspace::from_tabs(vec![a, b]);
         let second = workspace.new_window(vec![b_id], None);
-        drain();
         assert_eq!(workspace.window_ids(), vec![WindowId::MAIN, second]);
         assert_eq!(workspace.window_of(b_id), Some(second));
 
@@ -1432,7 +1668,6 @@ mod tests {
         let ids = [a.id, b.id, c.id];
         let mut workspace = Workspace::from_tabs(vec![a, b, c]);
         let second = workspace.new_window(vec![ids[1], ids[2]], None);
-        drain();
         workspace.set_current_window(second);
         assert_eq!(workspace.get_current_index(), Some(ids[1]));
 
@@ -1440,7 +1675,10 @@ mod tests {
         assert_eq!(workspace.current_window(), WindowId::MAIN);
         assert_eq!(workspace.get_tab_ids(), vec![ids[0]]);
         assert_eq!(workspace.take_retired().len(), 2);
-        assert_eq!(workspace.closed.len(), 2);
+        // The core remembers both for Reopen.
+        workspace.reopen_closed_tab();
+        workspace.reopen_closed_tab();
+        assert_eq!(workspace.get_tab_ids().len(), 3);
     }
 
     #[test]
@@ -1450,7 +1688,6 @@ mod tests {
         let (a_id, b_id) = (a.id, b.id);
         let mut workspace = Workspace::from_tabs(vec![a, b]);
         let second = workspace.new_window(vec![b_id], None);
-        drain();
         workspace.close_tab(b_id);
         assert_eq!(workspace.window_ids(), vec![WindowId::MAIN]);
         // The main window keeps its last tab.
@@ -1466,7 +1703,6 @@ mod tests {
         let (a_id, b_id) = (a.id, b.id);
         let mut workspace = Workspace::from_tabs(vec![a, b]);
         workspace.new_window(vec![b_id], None);
-        drain();
         assert!(workspace.adopt_into_main());
         assert_eq!(workspace.window_ids(), vec![WindowId::MAIN]);
         assert_eq!(workspace.get_tab_ids(), vec![b_id]);
@@ -1475,47 +1711,101 @@ mod tests {
     }
 
     #[test]
-    fn windows_and_splits_survive_save_and_restore() {
+    fn tabs_cycle_and_are_picked_by_number_through_the_core() {
         let _guard = lock();
         let (a, b, c) = (tab("src"), tab("src/app"), tab("src/data"));
-        let c_id = c.id;
-        let mut workspace = Workspace::from_tabs(vec![a, b]);
-        workspace.split_right(c);
-        let gone = tab("src/no such folder");
-        let gone_id = gone.id;
-        workspace.tabs.insert(gone_id, gone);
-        workspace.window_mut().push(gone_id);
-        let second = workspace.new_window(vec![c_id], None);
-        workspace
-            .window_by_id_mut(second)
-            .expect("window")
-            .outer_rect = Some(egui::Rect::from_min_size(
-            egui::pos2(50.0, 60.0),
-            egui::vec2(800.0, 600.0),
-        ));
-        workspace
-            .window_by_id_mut(second)
-            .expect("window")
-            .content_rect = Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(780.0, 560.0),
-        ));
-        drain();
+        let ids = [a.id, b.id, c.id];
+        let mut workspace = Workspace::from_tabs(vec![a, b, c]);
+        workspace.select_tab(1);
+        assert_eq!(workspace.get_current_index(), Some(ids[0]));
+        workspace.cycle_active_tab(true);
+        assert_eq!(workspace.get_current_index(), Some(ids[1]));
+        workspace.cycle_active_tab(false);
+        workspace.cycle_active_tab(false);
+        assert_eq!(workspace.get_current_index(), Some(ids[2]), "it wraps");
+        workspace.select_tab(9);
+        assert_eq!(workspace.get_current_index(), Some(ids[2]), "9 is the last");
+        let focused = workspace
+            .core_view()
+            .window(WindowId::MAIN.number())
+            .map(|window| window.active.id);
+        assert_eq!(focused, Some(ids[2].number()), "the core focuses it too");
+    }
 
-        // Through eframe's own storage format, as on shutdown and startup.
-        let mut storage = Memory::default();
-        eframe::set_value(&mut storage, "windows", &workspace.save());
-        let saved: Vec<SavedWindow> = eframe::get_value(&storage, "windows").expect("load");
-        let mut restored = Workspace::restore(saved).expect("restored");
-        drain();
-        assert_eq!(restored.window_ids().len(), 2);
+    #[test]
+    fn tabs_are_duplicated_and_reopened_by_the_core() {
+        let _guard = lock();
+        let (a, b) = (tab("src"), tab("src/app"));
+        let (a_id, b_id) = (a.id, b.id);
+        let mut workspace = Workspace::from_tabs(vec![a, b]);
+        workspace.duplicate_tab(a_id);
+        let ids = workspace.get_tab_ids();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(ids[0], a_id);
+        assert_eq!(ids[2], b_id, "the copy goes right after its tab");
+        let copy = ids[1];
         assert_eq!(
-            restored.get_tab_ids().len(),
-            3,
-            "the missing folder is dropped"
+            workspace.core_path(copy),
+            Some(&CurrentPath::One("src".into()))
         );
-        let main_panes = restored.windows[0].dock_state.iter_leaves().count();
-        assert_eq!(main_panes, 1, "the split emptied when its tab moved out");
+
+        workspace.close_tab(b_id);
+        assert_eq!(workspace.get_tab_ids(), vec![a_id, copy]);
+        workspace.reopen_closed_tab();
+        let ids = workspace.get_tab_ids();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(
+            workspace.core_path(ids[2]),
+            Some(&CurrentPath::One("src/app".into()))
+        );
+    }
+
+    /// What the core keeps of the windows (their tabs, a second window and
+    /// where it was) opens them again in the next run.
+    #[test]
+    fn windows_come_back_from_the_core_where_they_were() {
+        let _guard = lock();
+        let here = std::env::current_dir().expect("cwd");
+        let folder = std::env::temp_dir().join(format!("dirfleet_windows_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).expect("creates");
+        let file = folder.join("state.json");
+
+        let mut first = Workspace::started(CoreLink::new(Some(file.clone())), &here);
+        assert_eq!(first.window_ids().len(), 1, "a window at home");
+        first.adopt_tab(tab(&here.join("src/app").to_string_lossy()));
+        first.split_right(tab(&here.join("src/plugins").to_string_lossy()));
+        let data = first.adopt_tab(tab(&here.join("src/data").to_string_lossy()));
+        let second = first.new_window(vec![data], None);
+        first.note_frame(
+            second,
+            Some(egui::Rect::from_min_size(
+                egui::pos2(50.0, 60.0),
+                egui::vec2(800.0, 600.0),
+            )),
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(780.0, 560.0)),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !std::fs::read_to_string(&file).is_ok_and(|text| text.contains("\"width\": 780")) {
+            assert!(std::time::Instant::now() < deadline, "never saved");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(first);
+
+        let mut restored = Workspace::started(CoreLink::new(Some(file.clone())), &here);
+        assert_eq!(restored.window_ids().len(), 2);
+        assert_eq!(restored.get_tab_ids().len(), 4);
+        let main = restored.window_ids()[0];
+        let panes = |workspace: &mut Workspace, id| {
+            let window = workspace.window_by_id_mut(id).expect("window");
+            window
+                .dock_state
+                .main_surface()
+                .iter()
+                .filter(|node| node.is_leaf())
+                .count()
+        };
+        assert_eq!(panes(&mut restored, main), 2, "the split is kept");
         let other = restored.window_ids()[1];
         assert_eq!(
             restored.window_by_id_mut(other).expect("window").open_at,
@@ -1524,29 +1814,17 @@ mod tests {
                 egui::vec2(780.0, 560.0)
             ))
         );
-        assert!(Workspace::restore(Vec::new()).is_none());
-    }
+        assert!(restored.get_current_tab().is_some(), "a current tab");
+        drop(restored);
 
-    /// Saving leaves out tabs without a single folder, and restoring those
-    /// whose folder is gone. The pane's active tab must still exist: without
-    /// it there is no current tab, and the window stays blank on every start.
-    #[test]
-    fn a_restored_pane_keeps_an_active_tab_when_tabs_are_dropped() {
-        let _guard = lock();
-        let (a, mut trash, c) = (tab("src"), tab("src/app"), tab("src/data"));
-        trash.current_path = CurrentPath::Trash;
-        let c_id = c.id;
-        let mut workspace = Workspace::from_tabs(vec![a, trash, c]);
-        workspace.get_current_index();
-        workspace.select_tab(3);
-        assert_eq!(workspace.get_current_index(), Some(c_id));
-        drain();
-
-        let mut restored = Workspace::restore(workspace.save()).expect("restored");
-        drain();
-        assert_eq!(restored.get_tab_ids().len(), 2);
-        let current = restored.get_current_tab().expect("a current tab");
-        assert_eq!(current.current_path, CurrentPath::One("src/data".into()));
+        // A folder given at launch opens alone; the saved windows stay shut.
+        let src = here.join("src");
+        let core = CoreLink::starting(Some(file), None, Some(src.clone()));
+        let mut given = Workspace::started(core, &here);
+        assert_eq!(given.window_ids().len(), 1);
+        let id = given.get_current_index().expect("a tab");
+        assert_eq!(given.core_path(id), Some(&CurrentPath::One(src)));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
@@ -1570,7 +1848,6 @@ mod tests {
         // The core going up by itself is followed.
         workspace.send_to_core(Event::Up { tab: id.number() });
         assert_eq!(workspace.take_follows(), vec![(id, CurrentPath::One(here))]);
-        drain();
     }
 
     /// Frames until the core has finished a listing of `id`.
@@ -1602,18 +1879,8 @@ mod tests {
             .collect()
     }
 
-    /// The order egui's own reader gave the same listing.
-    fn egui_order(
-        shared: &SharedListing,
-        settings: &crate::app::directory_view_settings::DirectoryViewSettings,
-        show_hidden: bool,
-    ) -> Vec<u32> {
-        let order = crate::app::dir_handling::sort_order(&shared.listing, settings);
-        crate::app::dir_handling::filter_visible(&shared.listing, &order, show_hidden, None)
-    }
-
     #[test]
-    fn the_core_lists_a_shown_tab_and_sorts_it_as_egui_says() {
+    fn the_core_lists_a_shown_tab_and_sorts_it_as_its_folder_view_says() {
         let _guard = lock();
         let folder =
             std::env::temp_dir().join(format!("dirfleet_core_lists_{}", std::process::id()));
@@ -1626,27 +1893,29 @@ mod tests {
         let id = workspace.get_current_index().expect("a tab");
         let shared = listed(&mut workspace, id);
         assert_eq!(names(&shared), ["sub", "a.txt", "b.txt"]);
-        let defaults = crate::app::directory_view_settings::DirectoryViewSettings::default();
-        assert_eq!(*shared.order, *egui_order(&shared, &defaults, false));
 
         let reversed = crate::app::directory_view_settings::DirectoryViewSettings {
             invert_sort: true,
             ..Default::default()
         };
-        assert!(workspace.set_core_view(id, &reversed, true));
-        let shared = listed(&mut workspace, id);
-        assert_eq!(names(&shared).len(), 4, "hidden items show");
+        let view = dirfleet_core::app::FolderView {
+            show_hidden: true,
+            ..reversed.applied_to(dirfleet_core::app::FolderView::default())
+        };
+        assert!(workspace.set_folder_view(id, view));
         assert_eq!(
-            *shared.order,
-            *egui_order(&shared, &reversed, true),
-            "the core sorts as egui's reader did"
+            workspace.get_tab_by_id(id).map(|tab| tab.folder_view),
+            Some(view),
+            "the tab has the core's view"
         );
-        assert!(
-            !workspace.set_core_view(id, &reversed, true),
-            "nothing to change"
+        let shared = listed(&mut workspace, id);
+        assert_eq!(
+            names(&shared),
+            ["sub", ".hidden", "b.txt", "a.txt"],
+            "hidden items show, folders first, the dot ignored"
         );
+        assert!(!workspace.set_folder_view(id, view), "nothing to change");
         let _ = std::fs::remove_dir_all(&folder);
-        drain();
     }
 
     #[test]
@@ -1712,21 +1981,21 @@ mod tests {
         assert_eq!(workspace.core_path(id), Some(&folder));
 
         // A search that takes in another folder (`in:`).
-        assert!(workspace.set_core_search(
+        workspace.edit_search(
             id,
-            Some(Search {
+            Some(&Search {
                 value: "txt".into(),
                 chips: vec![Chip::In(other)],
                 ..Search::default()
-            })
-        ));
+            }),
+            true,
+        );
         shows(&mut workspace, &["here.txt", "other.txt"]);
         let _ = std::fs::remove_dir_all(&root);
-        drain();
     }
 
     #[test]
-    fn selections_go_both_ways_between_egui_and_the_core() {
+    fn egui_draws_the_core_s_selection_and_sends_it_its_gestures() {
         let _guard = lock();
         let folder =
             std::env::temp_dir().join(format!("dirfleet_core_selects_{}", std::process::id()));
@@ -1738,44 +2007,48 @@ mod tests {
         let mut workspace = Workspace::from_tabs(vec![tab(&folder.to_string_lossy())]);
         let id = workspace.get_current_index().expect("a tab");
         let shared = listed(&mut workspace, id);
-        // As the app shows it, with a search leaving out "a.txt".
-        let visible: Vec<u32> = shared.order.iter().copied().skip(1).collect();
         let data = workspace.get_tab_by_id(id).expect("tab");
-        data.set_listing(Arc::clone(&shared.listing), shared.order.to_vec(), visible);
-        workspace.sync_selections();
+        data.set_rows(shared);
+        let rows = |workspace: &mut Workspace| -> (Vec<usize>, Option<usize>) {
+            let tab = workspace.get_tab_by_id(id).expect("tab");
+            (tab.selection.rows().collect(), tab.selection.cursor())
+        };
 
-        // egui selects "c.txt", second of what it shows, third in the core.
-        workspace
-            .get_tab_by_id(id)
-            .expect("tab")
-            .selection
-            .set_rows([1]);
-        workspace.sync_selections();
+        // A click on "c.txt" is the core's, and egui draws its answer.
+        let data = workspace.get_tab_by_id(id).expect("tab");
+        data.core_events.push(Event::Click {
+            tab: id.number(),
+            row: 2,
+            command: false,
+            shift: false,
+        });
+        workspace.send_collected_events();
         let core = workspace.shown_in_core(id).expect("shown");
-        assert_eq!(core.selected_count, 1);
         assert_eq!(
             core.selection,
             [dirfleet_core::app::RowRange { start: 2, end: 3 }]
         );
-
-        // The core selects everything; egui takes what it shows of that.
-        workspace.send_to_core(Event::SelectAll { tab: id.number() });
-        workspace.sync_selections();
-        let rows: Vec<usize> = workspace
-            .get_tab_by_id(id)
-            .expect("tab")
-            .selection
-            .rows()
-            .collect();
-        assert_eq!(rows, [0, 1]);
-        workspace.sync_selections();
-        assert_eq!(
-            workspace.shown_in_core(id).expect("shown").selected_count,
-            3,
-            "taking the core's selection sends nothing back"
+        assert_eq!(rows(&mut workspace), (vec![2], Some(2)));
+        assert!(
+            workspace
+                .get_tab_by_id(id)
+                .expect("tab")
+                .selection
+                .just_changed,
+            "the view scrolls to the moved cursor"
         );
+
+        // Shift+Up extends from it; Select All takes every row.
+        workspace.send_to_core(Event::MoveCursor {
+            tab: id.number(),
+            row: 1,
+            command: false,
+            shift: true,
+        });
+        assert_eq!(rows(&mut workspace), (vec![1, 2], Some(1)));
+        workspace.send_to_core(Event::SelectAll { tab: id.number() });
+        assert_eq!(rows(&mut workspace).0, [0, 1, 2]);
         let _ = std::fs::remove_dir_all(&folder);
-        drain();
     }
 
     #[test]
@@ -1795,14 +2068,15 @@ mod tests {
         listed(&mut workspace, id);
 
         // Through subfolders, by name.
-        assert!(workspace.set_core_search(
+        workspace.edit_search(
             id,
-            Some(Search {
+            Some(&Search {
                 value: "needle".into(),
                 depth: 3,
                 ..Search::default()
-            })
-        ));
+            }),
+            true,
+        );
         let mut found = Vec::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !found.iter().any(|name: &String| name == "needle.txt") {
@@ -1817,16 +2091,17 @@ mod tests {
         }
 
         // In the folder, by what the files say.
-        assert!(workspace.set_core_search(
+        workspace.edit_search(
             id,
-            Some(Search {
+            Some(&Search {
                 chips: vec![Chip::Content {
                     pattern: "hello".into(),
                     kind: SearchTermType::Plain,
                 }],
                 ..Search::default()
-            })
-        ));
+            }),
+            true,
+        );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             let shared = listed(&mut workspace, id);
@@ -1839,21 +2114,7 @@ mod tests {
                 names(&shared)
             );
         }
-        assert!(
-            !workspace.set_core_search(
-                id,
-                Some(Search {
-                    chips: vec![Chip::Content {
-                        pattern: "hello".into(),
-                        kind: SearchTermType::Plain,
-                    }],
-                    ..Search::default()
-                })
-            ),
-            "the same search again changes nothing"
-        );
         let _ = std::fs::remove_dir_all(&folder);
-        drain();
     }
 
     #[test]
@@ -1873,11 +2134,7 @@ mod tests {
         let id = workspace.get_current_index().expect("a tab");
         let show = |workspace: &mut Workspace, shared: &SharedListing| {
             let data = workspace.get_tab_by_id(id).expect("tab");
-            data.set_listing(
-                Arc::clone(&shared.listing),
-                shared.order.to_vec(),
-                shared.order.to_vec(),
-            );
+            data.set_rows(shared.clone());
             data.view.row_pitch = 20.0;
             data.view.viewport_height = 200.0;
         };
@@ -1900,9 +2157,10 @@ mod tests {
         };
 
         // Dimensions, once the column is shown.
-        let mut columns = ListColumns::default();
-        columns.toggle(Column::Dimensions);
-        workspace.sync_core_rows(&columns, false);
+        workspace.send(Event::ToggleColumn {
+            column: Column::Dimensions,
+        });
+        workspace.sync_core_rows();
         let dot = entry_of(&shared, "dot.png");
         wait(&mut workspace, "measured", &|workspace| {
             workspace
@@ -1914,15 +2172,16 @@ mod tests {
         assert_eq!(workspace.core_cells[&id].rows[&dot].dimensions, "3 × 2");
 
         // The matching line, when the contents are searched.
-        workspace.set_core_search(
+        workspace.edit_search(
             id,
-            Some(Search {
+            Some(&Search {
                 chips: vec![Chip::Content {
                     pattern: "hello".into(),
                     kind: SearchTermType::Plain,
                 }],
                 ..Search::default()
             }),
+            true,
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let shared = loop {
@@ -1933,7 +2192,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "nothing matched");
         };
         show(&mut workspace, &shared);
-        workspace.sync_core_rows(&columns, false);
+        workspace.sync_core_rows();
         let hay = entry_of(&shared, "hay.txt");
         wait(&mut workspace, "matched", &|workspace| {
             workspace.core_cells.get(&id).is_some_and(|cells| {
@@ -1950,7 +2209,6 @@ mod tests {
                 .contains("hello there")
         );
         let _ = std::fs::remove_dir_all(&folder);
-        drain();
     }
 
     #[test]
@@ -1979,17 +2237,14 @@ mod tests {
         let id = workspace.get_current_index().expect("a tab");
         let shared = listed(&mut workspace, id);
         let data = workspace.get_tab_by_id(id).expect("tab");
-        data.set_listing(
-            Arc::clone(&shared.listing),
-            shared.order.to_vec(),
-            shared.order.to_vec(),
-        );
+        data.set_rows(shared);
         data.view.row_pitch = 20.0;
         data.view.viewport_height = 200.0;
 
-        let mut columns = ListColumns::default();
-        columns.toggle(Column::Duration);
-        workspace.sync_core_rows(&columns, false);
+        workspace.send(Event::ToggleColumn {
+            column: Column::Duration,
+        });
+        workspace.sync_core_rows();
         let ctx = egui::Context::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let duration = |workspace: &Workspace| {
@@ -2007,7 +2262,6 @@ mod tests {
         }
         assert_eq!(duration(&workspace), "0:03");
         let _ = std::fs::remove_dir_all(&folder);
-        drain();
     }
 
     #[test]
@@ -2046,12 +2300,11 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline, "found {names:?}");
             }
         };
-        workspace.set_core_search(id, Some(search(false)));
+        workspace.edit_search(id, Some(&search(false)), true);
         found(&mut workspace, &["keep.txt", "noise.log"]);
-        workspace.set_core_search(id, Some(search(true)));
+        workspace.edit_search(id, Some(&search(true)), true);
         found(&mut workspace, &["keep.txt"]);
         let _ = std::fs::remove_dir_all(&folder);
-        drain();
     }
 
     #[test]
@@ -2073,14 +2326,10 @@ mod tests {
         workspace.send_to_core(Event::ChangeSettings { settings });
         let shared = listed(&mut workspace, id);
         let data = workspace.get_tab_by_id(id).expect("tab");
-        data.set_listing(
-            Arc::clone(&shared.listing),
-            shared.order.to_vec(),
-            shared.order.to_vec(),
-        );
+        data.set_rows(shared);
         data.view.row_pitch = 20.0;
         data.view.viewport_height = 200.0;
-        workspace.sync_core_rows(&ListColumns::default(), true);
+        workspace.sync_core_rows();
         let ctx = egui::Context::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
@@ -2098,7 +2347,6 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let _ = std::fs::remove_dir_all(&folder);
-        drain();
     }
 
     #[test]
@@ -2129,7 +2377,39 @@ mod tests {
         workspace.send_to_core(Event::OpenFolder { tab: id.number() });
         workspace.answer_folder_picks(|_| None);
         assert_eq!(workspace.take_follows(), Vec::new());
-        drain();
+    }
+
+    /// The app's new tabs and windows are the core's: it gives their ids,
+    /// and egui's copy of each goes to the folder the core opened.
+    #[test]
+    fn new_tabs_and_windows_get_their_ids_from_the_core() {
+        let _guard = lock();
+        let mut workspace = Workspace::new(Path::new("src"));
+        let first = workspace.get_current_index().expect("a tab");
+        let id = workspace
+            .open_in_new_tab(Path::new("src/app"))
+            .expect("the core made it");
+        assert_ne!(id, first);
+        assert_eq!(
+            workspace.core_view().windows[0].active.id,
+            id.number(),
+            "the core's own tab, focused"
+        );
+        assert!(workspace.get_tab_by_id(id).is_some(), "egui has a copy");
+        let window = workspace.open_window_at(Path::new("src/data"));
+        assert_ne!(window, WindowId::MAIN);
+        let in_window = workspace
+            .view()
+            .window(window.number())
+            .and_then(|window| tab_id(window.active.id))
+            .expect("its tab");
+        let followed = workspace.take_follows();
+        for (tab, folder) in [(first, "src"), (id, "src/app"), (in_window, "src/data")] {
+            assert!(
+                followed.contains(&(tab, CurrentPath::One(folder.into()))),
+                "{folder} is followed: {followed:?}"
+            );
+        }
     }
 
     #[test]
@@ -2137,7 +2417,6 @@ mod tests {
         let _guard = lock();
         let mut workspace = Workspace::from_tabs(vec![tab("src")]);
         let second = workspace.open_window_at(Path::new("src/app"));
-        drain();
         workspace.close_window(second);
         workspace.set_current_window(second);
         assert_eq!(workspace.current_window(), WindowId::MAIN);

@@ -6,8 +6,8 @@ use egui::{Color32, Ui};
 use super::App;
 use super::commands::ActionToPerform;
 
-fn send(event: Event) {
-    ActionToPerform::CoreEvent(Box::new(event)).schedule();
+fn send(ctx: &egui::Context, event: Event) {
+    ActionToPerform::CoreEvent(Box::new(event)).schedule(ctx);
 }
 
 /// The colour a tag is drawn in.
@@ -55,21 +55,24 @@ pub fn tags_menu(ui: &mut Ui, tab: u32, tags: &[TagView], selected: &[u32]) {
                 .checkbox(&mut on, text.color(tag_color(tag.color)))
                 .clicked()
             {
-                send(Event::SetTag {
-                    tab,
-                    tag: tag.id,
-                    on,
-                });
+                send(
+                    ui.ctx(),
+                    Event::SetTag {
+                        tab,
+                        tag: tag.id,
+                        on,
+                    },
+                );
                 ui.close();
             }
         }
         ui.separator();
         if !selected.is_empty() && ui.button("Remove all tags").clicked() {
-            send(Event::ClearTags { tab });
+            send(ui.ctx(), Event::ClearTags { tab });
             ui.close();
         }
         if ui.button("New tag…").clicked() {
-            send(Event::EditTag { tag: None });
+            send(ui.ctx(), Event::EditTag { tag: None });
             ui.close();
         }
     });
@@ -78,26 +81,32 @@ pub fn tags_menu(ui: &mut Ui, tab: u32, tags: &[TagView], selected: &[u32]) {
 /// A tag's sidebar menu: change it, move it among the tags, or delete it.
 fn tag_menu(ui: &mut Ui, tag: &TagView, index: usize, count: usize) {
     if ui.button("Edit tag…").clicked() {
-        send(Event::EditTag { tag: Some(tag.id) });
+        send(ui.ctx(), Event::EditTag { tag: Some(tag.id) });
         ui.close();
     }
     let to = |place: usize| u32::try_from(place).unwrap_or(u32::MAX);
     if index > 0 && ui.button("Move up").clicked() {
-        send(Event::MoveTag {
-            tag: tag.id,
-            to: to(index - 1),
-        });
+        send(
+            ui.ctx(),
+            Event::MoveTag {
+                tag: tag.id,
+                to: to(index - 1),
+            },
+        );
         ui.close();
     }
     if index + 1 < count && ui.button("Move down").clicked() {
-        send(Event::MoveTag {
-            tag: tag.id,
-            to: to(index + 1),
-        });
+        send(
+            ui.ctx(),
+            Event::MoveTag {
+                tag: tag.id,
+                to: to(index + 1),
+            },
+        );
         ui.close();
     }
     if ui.button("Delete tag").clicked() {
-        send(Event::DeleteTag { tag: tag.id });
+        send(ui.ctx(), Event::DeleteTag { tag: tag.id });
         ui.close();
     }
 }
@@ -106,7 +115,7 @@ impl App {
     /// Draws the core's tag editor: a tag's name and colour.
     pub(crate) fn tag_editor_ui(&mut self, ctx: &egui::Context) {
         let Some(draft) = self.tabs.core_view().tag_draft.clone() else {
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
             return;
         };
         let mut name = draft.name.clone();
@@ -172,7 +181,7 @@ impl App {
         }
         // The core keeps the editor open while the name can't be kept.
         if ends && self.tabs.core_view().tag_draft.is_none() {
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
         }
     }
 
@@ -217,10 +226,13 @@ impl App {
             ui.painter()
                 .circle_filled(dot.center(), 4.0, tag_color(tag.color));
             if response.clicked() {
-                send(Event::OpenTag {
-                    tab: tab.number(),
-                    tag: tag.id,
-                });
+                send(
+                    ui.ctx(),
+                    Event::OpenTag {
+                        tab: tab.number(),
+                        tag: tag.id,
+                    },
+                );
             }
             response.context_menu(|ui| tag_menu(ui, &tag, index, all));
         }
@@ -230,7 +242,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::commands::COMMANDS_QUEUE;
     use crate::app::dock::{TabData, Workspace};
     use egui::Context;
 
@@ -250,7 +261,6 @@ mod tests {
     #[test]
     fn items_are_tagged_shown_with_their_colour_opened_by_tag_and_found_by_it() {
         let _guard = egui_mev_test::snapshot_lock();
-        while COMMANDS_QUEUE.pop().is_some() {}
         // Resolved: tags of an item reached through a symlinked folder (as
         // macOS's /var is) are not found again (dirfleet_effects' tags).
         let here = std::env::temp_dir()
@@ -270,7 +280,7 @@ mod tests {
         run(&mut app, &ctx, "listed", &|app| {
             app.tabs
                 .get_current_tab()
-                .is_some_and(|tab| tab.visible_entries.len() == 2)
+                .is_some_and(|tab| tab.rows.order.len() == 2)
         });
         let id = app.tabs.get_current_index().expect("tab");
         let row_of = |app: &mut App, name: &str| {
@@ -278,8 +288,8 @@ mod tests {
             (0..2).find(|&row| tab.entry_at(row).is_some_and(|e| e.file_name == name))
         };
         let a = row_of(&mut app, "a.txt");
+        app.tabs.select_rows(id, a);
         let tab = app.tabs.get_tab_by_id(id).expect("tab");
-        tab.selection.set_rows(a);
         tab.view.row_pitch = 20.0;
         tab.view.viewport_height = 200.0;
         app.drain_command_queue(&ctx);
@@ -291,7 +301,7 @@ mod tests {
             tag: red.id,
             on: true,
         }))
-        .schedule();
+        .schedule(&ctx);
         run(&mut app, &ctx, "tagged", &|app| {
             app.tabs.core_view().tags[0].count == 1
                 && app
@@ -302,7 +312,7 @@ mod tests {
         });
         let entry = {
             let tab = app.tabs.get_tab_by_id(id).expect("tab");
-            tab.visible_entries[a.expect("a.txt")]
+            tab.rows.order[a.expect("a.txt")]
         };
         run(&mut app, &ctx, "dotted", &|app| {
             app.tabs.core_cells[&id]
@@ -312,17 +322,17 @@ mod tests {
         });
 
         // Found by a tag chip.
-        assert!(app.tabs.set_core_search(
+        app.tabs.edit_search(
             id,
-            Some(crate::app::Search {
+            Some(&crate::app::Search {
                 chips: vec![dirfleet_core::search::Chip::Tag(red.name.to_uppercase())],
                 ..crate::app::Search::default()
-            })
-        ));
+            }),
+            true,
+        );
         run(&mut app, &ctx, "found", &|app| {
             app.tabs.get_tab_by_id(id).is_some_and(|tab| {
-                tab.visible_entries.len() == 1
-                    && tab.entry_at(0).is_some_and(|e| e.file_name == "a.txt")
+                tab.rows.order.len() == 1 && tab.entry_at(0).is_some_and(|e| e.file_name == "a.txt")
             })
         });
 
@@ -337,7 +347,7 @@ mod tests {
                     .as_ref()
                     .and_then(|results| results.tag.as_ref())
                     .is_some_and(|place| place.id == red.id)
-                    && tab.visible_entries.len() == 1
+                    && tab.rows.order.len() == 1
             })
         });
 
@@ -348,7 +358,6 @@ mod tests {
                 from: here.join("a.txt"),
                 to: here.join("renamed.txt"),
             },
-            crate::app::file_ops::AfterOp::Nothing,
         );
         run(&mut app, &ctx, "renamed", &|_| {
             here.join("renamed.txt").is_file()
@@ -363,21 +372,19 @@ mod tests {
                     .as_ref()
                     .and_then(|results| results.tag.as_ref())
                     .is_some_and(|place| place.id == red.id && place.missing == 0)
-                    && tab.visible_entries.len() == 1
+                    && tab.rows.order.len() == 1
                     && tab
                         .entry_at(0)
                         .is_some_and(|e| e.file_name == "renamed.txt")
             })
         });
         let _ = std::fs::remove_dir_all(&here);
-        while COMMANDS_QUEUE.pop().is_some() {}
     }
 
     #[test]
     fn the_tags_menu_gives_takes_and_clears() {
         use egui_kittest::{Harness, kittest::Queryable as _};
         let _guard = egui_mev_test::snapshot_lock();
-        while COMMANDS_QUEUE.pop().is_some() {}
         let tag = |id, name: &str| TagView {
             id,
             name: name.into(),
@@ -403,7 +410,7 @@ mod tests {
         pick(&mut harness, "Home");
         pick(&mut harness, "Remove all tags");
         let mut sent = Vec::new();
-        while let Some(action) = COMMANDS_QUEUE.pop() {
+        while let Some(action) = crate::app::commands::pop(&harness.ctx) {
             if let ActionToPerform::CoreEvent(event) = action {
                 sent.push(*event);
             }
@@ -429,7 +436,6 @@ mod tests {
     #[test]
     fn tags_are_made_moved_and_deleted_in_the_core_s_editor() {
         let _guard = egui_mev_test::snapshot_lock();
-        while COMMANDS_QUEUE.pop().is_some() {}
         let mut app = App {
             tabs: Workspace::from_tabs(vec![TabData::from_path(&std::env::temp_dir())]),
             ..Default::default()
@@ -447,7 +453,7 @@ mod tests {
         let before = names(&app).len();
 
         // As the Tags submenu's New tag… does.
-        send(Event::EditTag { tag: None });
+        send(&ctx, Event::EditTag { tag: None });
         run(&mut app, &ctx, "asked", &|app| {
             app.display_modal == Some(super::super::commands::ModalWindow::TagEditor)
         });
@@ -471,6 +477,5 @@ mod tests {
         assert_eq!(names(&app)[0], "Work");
         app.tabs.send_to_core(Event::DeleteTag { tag: work });
         assert!(!names(&app).contains(&"Work".to_owned()));
-        while COMMANDS_QUEUE.pop().is_some() {}
     }
 }

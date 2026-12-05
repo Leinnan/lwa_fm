@@ -53,11 +53,15 @@ pub struct SharedOperations {
     pub last_id: u64,
     /// The outcomes of the latest finished operations, oldest first.
     pub finished: std::sync::Arc<[Outcome]>,
+    /// The operations waiting or running, with the items each works on.
+    pub running: Vec<(u64, Vec<PathBuf>)>,
 }
 
 impl PartialEq for SharedOperations {
     fn eq(&self, other: &Self) -> bool {
-        self.last_id == other.last_id && std::sync::Arc::ptr_eq(&self.finished, &other.finished)
+        self.last_id == other.last_id
+            && std::sync::Arc::ptr_eq(&self.finished, &other.finished)
+            && self.running == other.running
     }
 }
 
@@ -374,6 +378,13 @@ pub struct ActivityView {
 }
 
 impl Files {
+    /// The operation started last, while it runs or waits.
+    pub(super) fn last_started(&self) -> Option<u64> {
+        self.running
+            .contains_key(&self.next_id)
+            .then_some(self.next_id)
+    }
+
     /// Adds an operation that is over to the Activity list.
     fn record(&mut self, finished: Finished) {
         self.activity.push_back(finished);
@@ -419,6 +430,11 @@ impl Files {
         SharedOperations {
             last_id: self.next_id,
             finished: std::sync::Arc::clone(&self.outcomes),
+            running: self
+                .running
+                .iter()
+                .map(|(&id, running)| (id, running.paths.clone()))
+                .collect(),
         }
     }
 
@@ -537,6 +553,7 @@ impl Tab {
         };
         self.selection.set_rows(rows);
         self.scroll_to = Some(u32::try_from(first).unwrap_or(0));
+        self.scroll_top = false;
         self.scroll_count = self.scroll_count.wrapping_add(1);
         if self.rename_after {
             self.renaming = self
@@ -828,7 +845,8 @@ impl DirFleet {
                 at: model.now,
             });
         }
-        Self::pump(model).and(render())
+        let measured = Self::plugin_file_op_ended(model, id);
+        Self::pump(model).and(render()).and(measured)
     }
 
     /// Pauses or resumes the operation `id`, when it is one that can be.
@@ -1250,6 +1268,14 @@ impl DirFleet {
                 render()
             }
             Event::FileOpUpdated { id, update } => Self::file_op_updated(model, id, update.0),
+            Event::TransferItems {
+                tab,
+                paths,
+                folder,
+                copy,
+            } => tab_of(tab).map_or_else(Command::done, |id| {
+                Self::transfer(model, id, paths, folder, copy)
+            }),
             Event::RunOperation { tab, operation } => Self::run(
                 model,
                 operation.op,
@@ -1431,9 +1457,9 @@ impl DirFleet {
             if more > 0 {
                 let _ = write!(text, " (and {more} more)");
             }
-            Self::toast(model, ToastKind::Error, text)
+            Self::file_op_toast(model, ToastKind::Error, text)
         } else if outcome.cancelled {
-            Self::toast(
+            Self::file_op_toast(
                 model,
                 ToastKind::Info,
                 format!("Stopped: {}", outcome.description),
@@ -1449,7 +1475,7 @@ impl DirFleet {
                     } else {
                         running.done.clone()
                     };
-                    Self::toast(model, ToastKind::Success, text)
+                    Self::file_op_toast(model, ToastKind::Success, text)
                 })
         };
         if let Some(running) = &running
@@ -1468,11 +1494,13 @@ impl DirFleet {
         model.sizes.touched(&affected);
         let refreshes = Self::refresh_changed(model, outcome, &affected);
         let told = Self::tell_plugins_file_op(model, outcome);
+        let measured = Self::plugin_file_op_ended(model, id);
         // Its drives are free for whatever waited behind it.
         let next = Self::pump(model);
         render()
             .and(toast)
             .and(told)
+            .and(measured)
             .and(Self::follow_renames(model, outcome))
             .and(Command::all(refreshes))
             .and(next)

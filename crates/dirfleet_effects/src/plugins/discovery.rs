@@ -103,19 +103,6 @@ const LUARC: &str = r#"{
 }
 "#;
 
-/// Where users put plugins: one folder per plugin.
-pub fn plugins_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("DIRFLEET_PLUGINS_DIR") {
-        return Some(PathBuf::from(dir));
-    }
-    super::dirs().plugins
-}
-
-/// Where plugins' `storage` lives.
-pub fn data_dir() -> Option<PathBuf> {
-    super::dirs().data
-}
-
 /// A folder that has a `plugin.toml` but couldn't be loaded.
 #[derive(Debug, Clone)]
 pub struct Broken {
@@ -306,8 +293,14 @@ mod tests {
             let permissions = crate::plugins::permissions::PermissionSet::from_manifest(
                 &code.manifest.permissions,
             );
-            crate::plugins::sandbox::create(&code, permissions, Arc::default(), None)
-                .unwrap_or_else(|error| panic!("{} failed to load: {error}", code.id()));
+            crate::plugins::sandbox::create(
+                &code,
+                permissions,
+                Arc::default(),
+                None,
+                crate::plugins::PluginEnv::detached(),
+            )
+            .unwrap_or_else(|error| panic!("{} failed to load: {error}", code.id()));
         }
     }
 

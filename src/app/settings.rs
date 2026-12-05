@@ -1,17 +1,11 @@
-use std::{path::Path, process::Command};
+use std::path::Path;
 
 use egui::{Modal, Response, RichText, Ui, Vec2, vec2};
 use lucide_icons::Icon;
-use serde::{Deserialize, Serialize};
 
 use crate::{
-    app::{
-        DisplayType, Sort,
-        assets::IconSize,
-        directory_view_settings::{DirectoryShowHidden, DirectoryViewSettings},
-    },
+    app::{DisplayType, Sort, assets::IconSize, directory_view_settings::DirectoryViewSettings},
     fileops::trash_bin,
-    helper::DataHolder,
 };
 
 use super::{
@@ -64,33 +58,28 @@ impl SettingsCategory {
     }
 }
 
-/// The groups of rows in the sidebar, which can be collapsed and reordered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SidebarSection {
-    Favorites,
-    SavedSearches,
-    Recent,
-    Locations,
-    Drives,
-}
+/// The groups of rows in the sidebar, which can be collapsed and reordered;
+/// the core keeps their order and which are collapsed.
+pub use dirfleet_core::app::SidebarSection;
 
-impl SidebarSection {
-    pub const ALL: [Self; 5] = [
-        Self::Favorites,
-        Self::SavedSearches,
-        Self::Recent,
-        Self::Locations,
-        Self::Drives,
-    ];
+/// The sections egui draws in order; it draws the tags after them.
+pub const SIDEBAR_SECTIONS: [SidebarSection; 5] = [
+    SidebarSection::Favorites,
+    SidebarSection::SavedSearches,
+    SidebarSection::Recent,
+    SidebarSection::Locations,
+    SidebarSection::Drives,
+];
 
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Favorites => "Favorites",
-            Self::SavedSearches => "Saved searches",
-            Self::Recent => "Recent",
-            Self::Locations => "Locations",
-            Self::Drives => "Drives",
-        }
+/// A section's header in egui's sidebar.
+pub const fn section_label(section: SidebarSection) -> &'static str {
+    match section {
+        SidebarSection::Favorites => "Favorites",
+        SidebarSection::SavedSearches => "Saved searches",
+        SidebarSection::Recent => "Recent",
+        SidebarSection::Locations => "Locations",
+        SidebarSection::Drives => "Drives",
+        SidebarSection::Tags => "Tags",
     }
 }
 
@@ -103,105 +92,40 @@ const RESTORE_CONFIRM_SECONDS: f64 = 3.0;
 /// Width of drop-downs in setting rows, so their edges line up.
 const CHOICE_WIDTH: f32 = 160.0;
 
-#[derive(Serialize, Deserialize)]
-#[serde(default)]
-#[allow(clippy::struct_excessive_bools)]
+/// The settings dialog's state. What it changes is the core's to keep: the
+/// settings, the side panels, whether the inspector shows, and the plugins.
+#[derive(Default)]
 pub struct ApplicationSettings {
-    pub terminal_path: String,
-    pub icon_size: IconSize,
-    pub animate_selected_previews: bool,
-    pub appearance: Appearance,
-    pub sidebar_visible: bool,
+    /// The core's settings, as the dialog changes them.
+    pub core: dirfleet_core::app::Settings,
+    /// The side panels, as the core keeps them.
+    pub panels: dirfleet_core::app::PanelLayout,
     pub inspector_visible: bool,
-    pub sidebar_width: f32,
-    pub inspector_width: f32,
-    /// Ask before moving items to the Recycle Bin.
-    pub confirm_trash: bool,
-    /// Ask before moving or copying items dropped onto a folder.
-    pub confirm_drop: bool,
-    /// Remember which files are opened from the app, for "Date opened" and
-    /// "Times opened".
-    pub track_open_history: bool,
-    /// Show the recently opened folders in the sidebar.
-    pub show_recent_folders: bool,
-    /// Show the Recycle Bin / Trash in the sidebar.
-    pub show_trash: bool,
-    /// Show how full each drive is under its sidebar row.
-    pub show_drive_capacity: bool,
-    /// Say when a removable drive is connected or disconnected.
-    pub notify_drive_changes: bool,
-    /// The order of the sidebar sections, top to bottom.
-    pub sidebar_order: Vec<SidebarSection>,
-    /// The sidebar sections showing only their header.
-    pub collapsed_sections: Vec<SidebarSection>,
-    /// Suggest Full Disk Access at launch while the app lacks it (macOS).
-    pub ask_full_disk_access: bool,
-    /// How copies, moves and deletions take turns (the core's queue).
-    pub queue_mode: dirfleet_core::app::QueueMode,
-    /// Read each copied file back and compare it with its original.
-    pub verify_copies: bool,
-    /// Open archives as folders rather than in their app.
-    pub browse_archives: bool,
-    /// Add up the folders in view, for the Size column.
-    pub folder_sizes: bool,
-    /// Each plugin's enabled state, approval, shortcuts and form values.
-    pub plugins: crate::plugins::host::SettingsMap,
+    /// What Settings ▸ Plugins asked the core for this frame.
+    plugin_events: Vec<dirfleet_core::app::Event>,
     /// The page shown when the dialog opens: the last one used.
-    #[serde(skip)]
     category: SettingsCategory,
     /// The core's commands and keyboard settings, while the dialog is open.
-    #[serde(skip)]
     pub keyboard: crate::app::keyboard_ui::KeyboardCore,
+    /// The core's view of folders without their own, while the dialog is open.
+    pub folder_defaults: dirfleet_core::app::FolderView,
     /// The command whose shortcut the Keyboard page is changing.
-    #[serde(skip)]
     shortcut_choice: Option<dirfleet_core::app::CommandId>,
     /// "Restore defaults" was clicked once on this page at this time and
     /// waits for the confirming click.
-    #[serde(skip)]
     restore_armed: Option<(SettingsCategory, f64)>,
     /// "Clear open history" was clicked once at this time and waits for the
     /// confirming click.
-    #[serde(skip)]
     clear_history_armed: Option<f64>,
 }
 
-impl Default for ApplicationSettings {
-    fn default() -> Self {
-        Self {
-            #[cfg(not(target_os = "macos"))]
-            terminal_path: "C:\\Program Files\\Alacritty\\alacritty.exe".into(),
-            #[cfg(target_os = "macos")]
-            terminal_path: "Terminal".into(),
-            icon_size: IconSize::default(),
-            animate_selected_previews: false,
-            appearance: Appearance::System,
-            sidebar_visible: true,
-            inspector_visible: false,
-            sidebar_width: 200.0,
-            inspector_width: 280.0,
-            confirm_trash: false,
-            confirm_drop: true,
-            track_open_history: true,
-            show_recent_folders: true,
-            show_trash: true,
-            show_drive_capacity: true,
-            notify_drive_changes: true,
-            sidebar_order: SidebarSection::ALL.to_vec(),
-            collapsed_sections: Vec::new(),
-            ask_full_disk_access: true,
-            queue_mode: dirfleet_core::app::QueueMode::default(),
-            verify_copies: false,
-            browse_archives: true,
-            folder_sizes: false,
-            plugins: crate::plugins::host::SettingsMap::new(),
-            category: SettingsCategory::General,
-            keyboard: crate::app::keyboard_ui::KeyboardCore::default(),
-            shortcut_choice: None,
-            restore_armed: None,
-            clear_history_armed: None,
-        }
-    }
-}
+/// What the core keeps of the dialog's: the settings, the side panels and
+/// whether the inspector shows.
+pub type KeptSettings = (
+    dirfleet_core::app::Settings,
+    dirfleet_core::app::PanelLayout,
+    bool,
+);
 
 /// The dialog's size: fixed while it is open, so switching pages never
 /// moves or resizes it.
@@ -233,84 +157,25 @@ fn choice<T: Copy + PartialEq>(
     *value != before
 }
 
-/// Saves the default view for new folders when it changed, and tells open
-/// tabs to pick it up.
-fn apply_directory_defaults(
-    ui: &Ui,
-    view: DirectoryViewSettings,
-    hidden: DirectoryShowHidden,
-    before: (Sort, bool, bool, DisplayType),
-) {
-    if before != (view.sorting, view.invert_sort, hidden.0, view.display_type) {
-        ui.data_set_persisted(view);
-        ui.data_set_persisted(hidden);
-        ActionToPerform::ViewSettingsChanged(crate::app::DataSource::Settings).schedule();
-    }
+/// Has the core keep `view` for folders without their own, and open tabs
+/// pick it up.
+fn set_folder_defaults(ctx: &egui::Context, view: dirfleet_core::app::FolderView) {
+    ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::SetFolderDefaults {
+        view,
+    }))
+    .schedule(ctx);
+    ActionToPerform::ViewSettingsChanged(crate::app::DataSource::Settings).schedule(ctx);
 }
 
 impl ApplicationSettings {
     #[allow(clippy::unused_self)]
-    pub fn open_in_terminal<P>(&self, directory: P) -> std::io::Result<std::process::Child>
-    where
-        P: AsRef<Path>,
-    {
-        #[cfg(target_os = "macos")]
-        {
-            Command::new("open")
-                .current_dir(directory)
-                .arg("-a")
-                .arg(&self.terminal_path)
-                .arg(".")
-                .spawn()
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            Command::new(&self.terminal_path)
-                .current_dir(directory)
-                .spawn()
-        }
-    }
-
-    /// The sidebar sections top to bottom: the saved order without
-    /// duplicates, followed by any section it is missing.
-    pub fn sidebar_order(&self) -> Vec<SidebarSection> {
-        let mut order: Vec<SidebarSection> = Vec::with_capacity(SidebarSection::ALL.len());
-        for section in self.sidebar_order.iter().chain(&SidebarSection::ALL) {
-            if !order.contains(section) {
-                order.push(*section);
-            }
-        }
-        order
-    }
-
-    /// Moves `section` to `to`, an index in [`Self::sidebar_order`].
-    pub fn move_sidebar_section(&mut self, section: SidebarSection, to: usize) {
-        let mut order = self.sidebar_order();
-        if let Some(from) = order.iter().position(|s| *s == section) {
-            order.remove(from);
-            order.insert(to.min(order.len()), section);
-        }
-        self.sidebar_order = order;
-    }
-
-    pub fn is_section_collapsed(&self, section: SidebarSection) -> bool {
-        self.collapsed_sections.contains(&section)
-    }
-
-    pub fn set_section_collapsed(&mut self, section: SidebarSection, collapsed: bool) {
-        self.collapsed_sections.retain(|s| *s != section);
-        if collapsed {
-            self.collapsed_sections.push(section);
-        }
-    }
-
     /// Displays the settings dialog: a header, the pages on the left and
     /// the open page on the right, at a fixed size.
     pub(crate) fn display(
         &mut self,
         ctx: &egui::Context,
-        plugins: &mut crate::plugins::PluginHost,
-    ) {
+        plugins: &dirfleet_core::app::PluginsView,
+    ) -> Vec<dirfleet_core::app::Event> {
         let size = dialog_size(ctx);
         let narrow = size.x < NARROW_WIDTH;
         let palette = egui_mev_theme::Theme::of(ctx).palette(ctx.global_style().visuals.dark_mode);
@@ -361,10 +226,11 @@ impl ApplicationSettings {
                 self.page(&mut page_ui, plugins);
                 ui.allocate_rect(body, egui::Sense::hover());
             });
-        self.appearance.apply(ctx);
+        self.appearance().apply(ctx);
         if modal.should_close() {
-            ActionToPerform::CloseActiveModalWindow.schedule();
+            ActionToPerform::CloseActiveModalWindow.schedule(ctx);
         }
+        std::mem::take(&mut self.plugin_events)
     }
 
     /// "Settings" and the close button.
@@ -379,7 +245,7 @@ impl ApplicationSettings {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(10.0);
                     if ui::icon_button(ui, Icon::X, "Close (Esc)", false).clicked() {
-                        ActionToPerform::CloseActiveModalWindow.schedule();
+                        ActionToPerform::CloseActiveModalWindow.schedule(ui.ctx());
                     }
                 });
             },
@@ -440,7 +306,7 @@ impl ApplicationSettings {
     }
 
     /// The open page: its title and settings, scrolling as one.
-    fn page(&mut self, ui: &mut Ui, plugins: &mut crate::plugins::PluginHost) {
+    fn page(&mut self, ui: &mut Ui, plugins: &dirfleet_core::app::PluginsView) {
         egui::ScrollArea::vertical()
             .id_salt("settings_page")
             .auto_shrink([false; 2])
@@ -468,7 +334,11 @@ impl ApplicationSettings {
                                 );
                             }
                             SettingsCategory::Plugins => {
-                                crate::plugins::ui::settings_page(ui, plugins, &mut self.plugins);
+                                crate::app::plugins_ui::settings_ui(
+                                    ui,
+                                    plugins,
+                                    &mut self.plugin_events,
+                                );
                             }
                         }
                         if !matches!(
@@ -482,7 +352,7 @@ impl ApplicationSettings {
     }
 
     fn general_page(&mut self, ui: &mut Ui) {
-        let found = cfg!(target_os = "macos") || Path::new(&self.terminal_path).is_file();
+        let found = cfg!(target_os = "macos") || Path::new(&self.core.terminal).is_file();
         ui::settings_group(ui, "Apps", |group| {
             group.row(
                 "Terminal",
@@ -494,14 +364,14 @@ impl ApplicationSettings {
                 |ui| {
                     #[cfg(any(windows, target_os = "macos"))]
                     if ui.button("Browse…").clicked() {
-                        let start = Path::new(&self.terminal_path).parent();
+                        let start = Path::new(&self.core.terminal).parent();
                         if let Some(program) =
                             crate::shell::pick_program(start.filter(|p| p.is_dir()))
                         {
-                            self.terminal_path = program.display().to_string();
+                            self.core.terminal = program.display().to_string();
                         }
                     }
-                    ui.add(ui::text_field(ui, &mut self.terminal_path).desired_width(240.0));
+                    ui.add(ui::text_field(ui, &mut self.core.terminal).desired_width(240.0));
                 },
             );
         });
@@ -524,7 +394,7 @@ impl ApplicationSettings {
                 "Suggest at launch",
                 Some("Show a banner while Full Disk Access is off"),
                 |ui| {
-                    ui::toggle_switch(ui, &mut self.ask_full_disk_access, "Suggest at launch");
+                    ui::toggle_switch(ui, &mut self.core.ask_full_disk_access, "Suggest at launch");
                 },
             );
         });
@@ -546,13 +416,16 @@ impl ApplicationSettings {
                 "App theme",
                 Some("Light, dark, or the same as the system"),
                 |ui| {
-                    choice(
+                    let mut appearance = self.appearance();
+                    if choice(
                         ui,
                         "appearance",
-                        &mut self.appearance,
+                        &mut appearance,
                         &Appearance::ALL,
                         Appearance::label,
-                    );
+                    ) {
+                        self.set_appearance(appearance);
+                    }
                 },
             );
         });
@@ -562,7 +435,7 @@ impl ApplicationSettings {
                 (
                     "Sidebar",
                     "Favorites, drives and recent folders",
-                    &mut self.sidebar_visible,
+                    &mut self.panels.sidebar_shown,
                 ),
                 (
                     "File inspector",
@@ -572,22 +445,22 @@ impl ApplicationSettings {
                 (
                     "Recent folders in the sidebar",
                     "The folders you opened last",
-                    &mut self.show_recent_folders,
+                    &mut self.core.show_recent,
                 ),
                 (
                     trash.as_str(),
                     "Deleted items, ready to restore",
-                    &mut self.show_trash,
+                    &mut self.core.show_trash,
                 ),
                 (
                     "Drive capacity",
                     "A bar under each drive showing how full it is",
-                    &mut self.show_drive_capacity,
+                    &mut self.core.show_drive_capacity,
                 ),
                 (
                     "Drive notifications",
                     "Say when a USB drive or card is connected or removed",
-                    &mut self.notify_drive_changes,
+                    &mut self.core.notify_drive_changes,
                 ),
             ] {
                 group.row(title, Some(description), |ui| {
@@ -598,14 +471,11 @@ impl ApplicationSettings {
         });
     }
 
-    fn files_page(&mut self, ui: &mut Ui) {
-        let mut view = ui
-            .data_get_persisted::<DirectoryViewSettings>()
-            .unwrap_or_default();
-        let mut hidden = ui
-            .data_get_persisted::<DirectoryShowHidden>()
-            .unwrap_or_default();
-        let before = (view.sorting, view.invert_sort, hidden.0, view.display_type);
+    /// "New folders open with": the core's view of folders without their own.
+    fn folder_defaults_group(&mut self, ui: &mut Ui) {
+        let before = self.folder_defaults;
+        let mut view = DirectoryViewSettings::from(before);
+        let mut hidden = before.show_hidden;
         ui::settings_group(ui, "New folders open with", |group| {
             group.row(
                 "View",
@@ -640,18 +510,29 @@ impl ApplicationSettings {
                 "Hidden items",
                 Some("Show files and folders marked as hidden"),
                 |ui| {
-                    ui::toggle_switch(ui, &mut hidden.0, "Hidden items");
+                    ui::toggle_switch(ui, &mut hidden, "Hidden items");
                 },
             );
         });
-        apply_directory_defaults(ui, view, hidden, before);
+        let after = dirfleet_core::app::FolderView {
+            show_hidden: hidden,
+            ..view.applied_to(before)
+        };
+        if after != before {
+            self.folder_defaults = after;
+            set_folder_defaults(ui.ctx(), after);
+        }
+    }
+
+    fn files_page(&mut self, ui: &mut Ui) {
+        self.folder_defaults_group(ui);
         ui::settings_group(ui, "Confirmations", |group| {
             let title = format!("Ask before moving items to the {}", trash_bin::LABEL);
             group.row(
                 &title,
                 Some("Shift+Delete always asks, because it can't be undone."),
                 |ui| {
-                    ui::toggle_switch(ui, &mut self.confirm_trash, &title);
+                    ui::toggle_switch(ui, &mut self.core.confirm_trash, &title);
                 },
             );
             let title = "Ask before moving or copying dragged items";
@@ -659,7 +540,7 @@ impl ApplicationSettings {
                 title,
                 Some("So an item let go over the wrong folder stays where it was."),
                 |ui| {
-                    ui::toggle_switch(ui, &mut self.confirm_drop, title);
+                    ui::toggle_switch(ui, &mut self.core.confirm_drop, title);
                 },
             );
         });
@@ -673,7 +554,7 @@ impl ApplicationSettings {
                 title,
                 Some("Files opened here sort by \"Date opened\" and \"Times opened\""),
                 |ui| {
-                    ui::toggle_switch(ui, &mut self.track_open_history, title);
+                    ui::toggle_switch(ui, &mut self.core.track_open_history, title);
                 },
             );
             group.row("Forget every opened file", None, |ui| {
@@ -684,9 +565,13 @@ impl ApplicationSettings {
                 };
                 if ui.button(label).clicked() {
                     if armed {
-                        crate::app::open_history::clear();
+                        crate::app::open_history::clear(ui.ctx());
                         self.clear_history_armed = None;
-                        crate::toast!(Info, "Open history cleared");
+                        crate::app::commands::show_toast(
+                            ui.ctx(),
+                            dirfleet_core::app::ToastKind::Info,
+                            "Open history cleared".to_owned(),
+                        );
                     } else {
                         self.clear_history_armed = Some(now);
                     }
@@ -710,7 +595,7 @@ impl ApplicationSettings {
                     choice(
                         ui,
                         "queue_mode",
-                        &mut self.queue_mode,
+                        &mut self.core.queue_mode,
                         &dirfleet_core::app::QueueMode::ALL,
                         dirfleet_core::app::QueueMode::label,
                     );
@@ -721,37 +606,24 @@ impl ApplicationSettings {
                 title,
                 Some("Read each copy back and compare it with its original"),
                 |ui| {
-                    ui::toggle_switch(ui, &mut self.verify_copies, title);
+                    ui::toggle_switch(ui, &mut self.core.verify_copies, title);
                 },
             );
         });
         ui::settings_group(ui, "Archives and folders", |group| {
             let title = "Open archives as folders";
             group.row(title, Some("Zip, 7z, rar, tar and the like"), |ui| {
-                ui::toggle_switch(ui, &mut self.browse_archives, title);
+                ui::toggle_switch(ui, &mut self.core.browse_archives, title);
             });
             let title = "Show folder sizes";
             group.row(
                 title,
                 Some("Adds up the folders in view: every one is read to its last file"),
                 |ui| {
-                    ui::toggle_switch(ui, &mut self.folder_sizes, title);
+                    ui::toggle_switch(ui, &mut self.core.folder_sizes, title);
                 },
             );
         });
-    }
-
-    /// The core's settings with egui's choices for what the core does: how
-    /// file operations take turns, whether copies are checked, archives
-    /// browsed and folders added up.
-    pub fn for_core(&self, core: &dirfleet_core::app::Settings) -> dirfleet_core::app::Settings {
-        dirfleet_core::app::Settings {
-            queue_mode: self.queue_mode,
-            verify_copies: self.verify_copies,
-            browse_archives: self.browse_archives,
-            folder_sizes: self.folder_sizes,
-            ..core.clone()
-        }
     }
 
     fn previews_page(&mut self, ui: &mut Ui) {
@@ -763,7 +635,7 @@ impl ApplicationSettings {
                     choice(
                         ui,
                         "icon_size",
-                        &mut self.icon_size,
+                        &mut self.core.icon_size,
                         &IconSize::ALL,
                         IconSize::label,
                     );
@@ -775,7 +647,7 @@ impl ApplicationSettings {
                 |ui| {
                     ui::toggle_switch(
                         ui,
-                        &mut self.animate_selected_previews,
+                        &mut self.core.animate_selected_previews,
                         "Animate selected videos and GIFs",
                     );
                 },
@@ -785,8 +657,15 @@ impl ApplicationSettings {
                 Some("Frames picked with \"Select thumbnail…\""),
                 |ui| {
                     if ui.button("Reset all").clicked() {
-                        crate::app::thumbnail_choice::clear_all();
-                        crate::toast!(Info, "Video thumbnails reset");
+                        ActionToPerform::CoreEvent(Box::new(
+                            dirfleet_core::app::Event::ResetAllThumbnails,
+                        ))
+                        .schedule(ui.ctx());
+                        crate::app::commands::show_toast(
+                            ui.ctx(),
+                            dirfleet_core::app::ToastKind::Info,
+                            "Video thumbnails reset".to_owned(),
+                        );
                     }
                 },
             );
@@ -815,7 +694,7 @@ impl ApplicationSettings {
                 .clicked()
             {
                 if armed {
-                    self.restore_page(ui);
+                    self.restore_page(ui.ctx());
                     self.restore_armed = None;
                 } else {
                     self.restore_armed = Some((self.category, now));
@@ -829,113 +708,95 @@ impl ApplicationSettings {
     }
 
     /// Puts the open page's settings back to their defaults.
-    fn restore_page(&mut self, ui: &Ui) {
-        let defaults = Self::default();
+    fn restore_page(&mut self, ctx: &egui::Context) {
+        let defaults = dirfleet_core::app::Settings::default();
+        let core = &mut self.core;
         match self.category {
             SettingsCategory::General => {
-                self.terminal_path = defaults.terminal_path;
-                self.ask_full_disk_access = defaults.ask_full_disk_access;
+                core.terminal = defaults.terminal;
+                core.ask_full_disk_access = defaults.ask_full_disk_access;
             }
             SettingsCategory::Appearance => {
-                self.appearance = defaults.appearance;
-                self.sidebar_visible = defaults.sidebar_visible;
-                self.inspector_visible = defaults.inspector_visible;
-                self.show_recent_folders = defaults.show_recent_folders;
-                self.show_trash = defaults.show_trash;
-                self.show_drive_capacity = defaults.show_drive_capacity;
-                self.notify_drive_changes = defaults.notify_drive_changes;
-                self.sidebar_order = defaults.sidebar_order;
-                self.collapsed_sections = defaults.collapsed_sections;
+                core.appearance = defaults.appearance;
+                self.panels.sidebar_shown =
+                    dirfleet_core::app::PanelLayout::default().sidebar_shown;
+                self.inspector_visible = false;
+                core.show_recent = defaults.show_recent;
+                core.show_trash = defaults.show_trash;
+                core.show_drive_capacity = defaults.show_drive_capacity;
+                core.notify_drive_changes = defaults.notify_drive_changes;
+                ActionToPerform::CoreEvent(Box::new(
+                    dirfleet_core::app::Event::ResetSidebarSections,
+                ))
+                .schedule(ctx);
             }
             SettingsCategory::Files => {
-                self.confirm_trash = defaults.confirm_trash;
-                self.confirm_drop = defaults.confirm_drop;
-                self.track_open_history = defaults.track_open_history;
-                self.queue_mode = defaults.queue_mode;
-                self.verify_copies = defaults.verify_copies;
-                self.browse_archives = defaults.browse_archives;
-                self.folder_sizes = defaults.folder_sizes;
-                ui.data_set_persisted(DirectoryViewSettings::default());
-                ui.data_set_persisted(DirectoryShowHidden::default());
-                ActionToPerform::ViewSettingsChanged(crate::app::DataSource::Settings).schedule();
+                core.confirm_trash = defaults.confirm_trash;
+                core.confirm_drop = defaults.confirm_drop;
+                core.track_open_history = defaults.track_open_history;
+                core.queue_mode = defaults.queue_mode;
+                core.verify_copies = defaults.verify_copies;
+                core.browse_archives = defaults.browse_archives;
+                core.folder_sizes = defaults.folder_sizes;
+                self.folder_defaults = dirfleet_core::app::FolderView::default();
+                set_folder_defaults(ctx, self.folder_defaults);
             }
             SettingsCategory::Previews => {
-                self.icon_size = defaults.icon_size;
-                self.animate_selected_previews = defaults.animate_selected_previews;
+                core.icon_size = defaults.icon_size;
+                core.animate_selected_previews = defaults.animate_selected_previews;
             }
             SettingsCategory::Keyboard | SettingsCategory::Plugins => return,
         }
-        crate::toast!(Info, "{} settings restored", self.category.label());
+        crate::app::commands::show_toast(
+            ctx,
+            dirfleet_core::app::ToastKind::Info,
+            format!("{} settings restored", self.category.label()),
+        );
+    }
+
+    /// The app's theme, as the core keeps it.
+    pub const fn appearance(&self) -> Appearance {
+        match self.core.appearance {
+            dirfleet_core::app::Appearance::System => Appearance::System,
+            dirfleet_core::app::Appearance::Light => Appearance::Light,
+            dirfleet_core::app::Appearance::Dark => Appearance::Dark,
+        }
+    }
+
+    pub const fn set_appearance(&mut self, appearance: Appearance) {
+        self.core.appearance = match appearance {
+            Appearance::System => dirfleet_core::app::Appearance::System,
+            Appearance::Light => dirfleet_core::app::Appearance::Light,
+            Appearance::Dark => dirfleet_core::app::Appearance::Dark,
+        };
+    }
+
+    /// What the core keeps of these.
+    pub fn kept(&self) -> KeptSettings {
+        (self.core.clone(), self.panels, self.inspector_visible)
+    }
+
+    /// Takes what the core keeps; the dialog's own state stays.
+    pub fn take_kept(&mut self, (core, panels, inspector): KeptSettings) {
+        self.core = core;
+        self.panels = panels;
+        self.inspector_visible = inspector;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn old_settings_receive_new_defaults() {
-        let settings: ApplicationSettings = serde_json::from_str(
-            r#"{"terminal_path":"Terminal","animate_selected_previews":true}"#,
-        )
-        .expect("legacy settings");
-        assert_eq!(settings.appearance, Appearance::System);
-        assert!(settings.sidebar_visible);
-        assert!(!settings.inspector_visible);
-        assert!(settings.show_recent_folders);
-        assert!(settings.show_trash);
-        assert!(settings.track_open_history);
-        assert!((settings.sidebar_width - 200.0).abs() < f32::EPSILON);
-    }
-    #[test]
-    fn panel_preferences_round_trip() {
-        let settings = ApplicationSettings {
-            appearance: Appearance::Light,
-            inspector_visible: true,
-            sidebar_width: 225.0,
-            track_open_history: false,
-            ..Default::default()
-        };
-        let encoded = serde_json::to_string(&settings).expect("encode");
-        let restored: ApplicationSettings = serde_json::from_str(&encoded).expect("decode");
-        assert_eq!(restored.appearance, Appearance::Light);
-        assert!(restored.inspector_visible);
-        assert!((restored.sidebar_width - 225.0).abs() < f32::EPSILON);
-        assert!(!restored.track_open_history);
-    }
-    #[test]
-    fn sidebar_sections_default_and_round_trip() {
+    fn the_theme_is_the_core_s() {
         let mut settings = ApplicationSettings::default();
-        assert_eq!(settings.sidebar_order(), SidebarSection::ALL);
-        assert!(!settings.is_section_collapsed(SidebarSection::Drives));
-        settings.move_sidebar_section(SidebarSection::Drives, 0);
-        settings.set_section_collapsed(SidebarSection::Recent, true);
-        let encoded = serde_json::to_string(&settings).expect("encode");
-        let restored: ApplicationSettings = serde_json::from_str(&encoded).expect("decode");
-        assert_eq!(restored.sidebar_order()[0], SidebarSection::Drives);
-        assert!(restored.is_section_collapsed(SidebarSection::Recent));
-        let mut restored = restored;
-        restored.set_section_collapsed(SidebarSection::Recent, false);
-        assert!(!restored.is_section_collapsed(SidebarSection::Recent));
-    }
-    #[test]
-    fn sidebar_order_repairs_partial_lists() {
-        let settings = ApplicationSettings {
-            sidebar_order: vec![
-                SidebarSection::Drives,
-                SidebarSection::Drives,
-                SidebarSection::Recent,
-            ],
-            ..Default::default()
-        };
+        assert_eq!(settings.appearance(), Appearance::System);
+        settings.set_appearance(Appearance::Light);
         assert_eq!(
-            settings.sidebar_order(),
-            [
-                SidebarSection::Drives,
-                SidebarSection::Recent,
-                SidebarSection::Favorites,
-                SidebarSection::SavedSearches,
-                SidebarSection::Locations,
-            ]
+            settings.core.appearance,
+            dirfleet_core::app::Appearance::Light
         );
+        assert_eq!(settings.appearance(), Appearance::Light);
     }
 }

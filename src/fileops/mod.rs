@@ -3,7 +3,6 @@
 
 pub mod trash_bin;
 
-pub use dirfleet_effects::fileops::{
-    ConflictPolicy, FileOp, Origin, Outcome, Undo, UndoStack, display_name, is_respelling,
-    validate_name,
-};
+#[cfg(test)]
+pub use dirfleet_effects::fileops::{FileOp, Origin};
+pub use dirfleet_effects::fileops::{Outcome, Undo, display_name, validate_name};

@@ -7,8 +7,8 @@ use egui::Ui;
 use crate::app::commands::ActionToPerform;
 use crate::app::dock::TabId;
 
-fn send(event: Event) {
-    ActionToPerform::CoreEvent(Box::new(event)).schedule();
+fn send(ctx: &egui::Context, event: Event) {
+    ActionToPerform::CoreEvent(Box::new(event)).schedule(ctx);
 }
 
 /// Draws the bar for tab `tab`.
@@ -23,7 +23,7 @@ pub fn results_bar(ui: &mut Ui, tab: TabId, results: &ResultsView) {
                     ui.spinner();
                     ui.weak(&results.progress);
                     if ui.small_button("Stop").clicked() {
-                        send(Event::StopResults { tab });
+                        send(ui.ctx(), Event::StopResults { tab });
                     }
                 } else {
                     ui.weak(&results.summary);
@@ -39,7 +39,7 @@ pub fn results_bar(ui: &mut Ui, tab: TabId, results: &ResultsView) {
                             (Keep::First, "All but the first of each set"),
                         ] {
                             if ui.button(label).clicked() {
-                                send(Event::SelectDuplicates { tab, keep });
+                                send(ui.ctx(), Event::SelectDuplicates { tab, keep });
                                 ui.close();
                             }
                         }
@@ -69,7 +69,7 @@ fn compare_controls(ui: &mut Ui, tab: u32, compare: &CompareView) {
         .on_hover_text("Compare the bytes of files that are the same size")
         .changed()
     {
-        send(Event::SetCompareOptions { tab, contents });
+        send(ui.ctx(), Event::SetCompareOptions { tab, contents });
     }
     let copy = |ui: &mut Ui, to_left: bool| {
         let (count, into) = if to_left {
@@ -88,7 +88,7 @@ fn compare_controls(ui: &mut Ui, tab: u32, compare: &CompareView) {
             response
         };
         if response.clicked() {
-            send(Event::SyncSelection { tab, to_left });
+            send(ui.ctx(), Event::SyncSelection { tab, to_left });
         }
     };
     copy(ui, true);
@@ -105,7 +105,7 @@ fn compare_controls(ui: &mut Ui, tab: u32, compare: &CompareView) {
             (ConflictChoice::Cancel, "Cancel"),
         ] {
             if ui.button(label).clicked() {
-                send(Event::AnswerSync { tab, choice });
+                send(ui.ctx(), Event::AnswerSync { tab, choice });
             }
         }
     }
@@ -114,13 +114,12 @@ fn compare_controls(ui: &mut Ui, tab: u32, compare: &CompareView) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::commands::COMMANDS_QUEUE;
     use dirfleet_core::app::{SyncAsk, SyncCount};
     use egui_kittest::{Harness, kittest::Queryable as _};
 
-    fn sent() -> Vec<Event> {
+    fn sent(ctx: &egui::Context) -> Vec<Event> {
         let mut events = Vec::new();
-        while let Some(action) = COMMANDS_QUEUE.pop() {
+        while let Some(action) = crate::app::commands::pop(ctx) {
             if let ActionToPerform::CoreEvent(event) = action {
                 events.push(*event);
             }
@@ -131,7 +130,6 @@ mod tests {
     #[test]
     fn the_bar_asks_the_core_to_stop_copy_across_and_answer() {
         let _guard = egui_mev_test::snapshot_lock();
-        while COMMANDS_QUEUE.pop().is_some() {}
         let tab = TabId::new(std::num::NonZeroU32::new(9).expect("an id"));
         let count = SyncCount {
             copies: 2,
@@ -175,7 +173,7 @@ mod tests {
             harness.run_steps(2);
         }
         assert_eq!(
-            sent(),
+            sent(&harness.ctx),
             [
                 Event::StopResults { tab: 9 },
                 Event::SetCompareOptions {
