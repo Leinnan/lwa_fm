@@ -529,6 +529,9 @@ fn inspector_selection_states_and_split_panes() {
         ));
     let mut harness = Harness::builder()
         .with_options(egui_mev_test::snapshot_options())
+        // egui_dock 0.23 reports its separators as Splitter without a name;
+        // egui_kittest 0.38's accessibility check rejects that upstream gap.
+        .with_accessibility_check(false)
         .with_size(egui::vec2(1100.0, 720.0))
         .build_ui_state(draw, app);
     harness.run_steps(12);
@@ -1929,7 +1932,11 @@ fn bar_controls(harness: &Harness<'_, App>) -> Vec<(String, String, egui::Rect)>
                 node.rect(),
             )
         })
-        .filter(|(_, _, rect)| rect.top() < list_top && rect.width() > 0.0)
+        .filter(|(_, _, rect)| {
+            // egui_dock also exposes its add-tab control when it is
+            // clipped to nothing; it is not a visible target then.
+            rect.top() < list_top && rect.width() > 0.0 && rect.height() > 0.0
+        })
         .collect()
 }
 
@@ -2020,13 +2027,21 @@ fn top_bar_names_hidden_folders_and_marks_the_shown_panels() {
     // Wide enough for the whole path: no "…".
     let harness = bar_harness(deep, false, false, 2560.0);
     assert!(harness.query_by_label("Acme Corp").is_some());
-    assert!(harness.query_by_label("Final").is_some());
+    assert!(
+        harness
+            .query_by_role_and_label(egui::accesskit::Role::Button, "Final")
+            .is_some()
+    );
     assert!(harness.query_by_label("Folders in Retina").is_some());
     // Narrower: the middle collapses, the nearest parents stay.
     let harness = bar_harness(deep, false, false, 1024.0);
     assert!(harness.query_by_label("Acme Corp").is_none());
     assert!(harness.query_by_label("Retina").is_some());
-    assert!(harness.query_by_label("Final").is_some());
+    assert!(
+        harness
+            .query_by_role_and_label(egui::accesskit::Role::Button, "Final")
+            .is_some()
+    );
     let more = harness
         .get_all_by(|node| node.label().is_some_and(|l| l.ends_with("more folders")))
         .count();
@@ -2138,8 +2153,11 @@ fn breadcrumbs_keep_their_size_when_hovered() {
     for fluent in [false, true] {
         let mut harness = bar_harness(&bar_paths()[0], false, fluent, 1100.0);
         let rects = |harness: &Harness<'_, App>| {
-            ["Exports", "Folders in Exports", "Retina", "Final"]
-                .map(|label| harness.get_by_label(label).rect())
+            ["Exports", "Folders in Exports", "Retina", "Final"].map(|label| {
+                harness
+                    .get_by_role_and_label(egui::accesskit::Role::Button, label)
+                    .rect()
+            })
         };
         let before = rects(&harness);
         for label in ["Exports", "Folders in Exports", "Retina"] {
@@ -3835,15 +3853,21 @@ fn entry_menu_scrolls_inside_a_short_window() {
         "the menu starts in the window: {first:?}"
     );
     // Other systems have fewer rows, which may just fit.
-    let overflow = harness.get_by_label_contains(last).rect();
+    let overflow = harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, last)
+        .rect();
     assert!(
         !cfg!(windows) || overflow.bottom() > height,
         "too long to fit: {overflow:?}"
     );
 
-    harness.get_by_label_contains(last).scroll_to_me();
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, last)
+        .scroll_to_me();
     harness.run_steps(6);
-    let scrolled = harness.get_by_label_contains(last).rect();
+    let scrolled = harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, last)
+        .rect();
     assert!(scrolled.bottom() <= height, "reachable: {scrolled:?}");
 }
 

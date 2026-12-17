@@ -2303,9 +2303,9 @@ dependencies = [
 
 [[package]]
 name = "ecolor"
-version = "0.37.0"
+version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31bcbef0d4263a63eb32c4834e5d711613035ce1333468e107d928923e21e6e2"
+checksum = "ad0cd7b06ea90f9f9dc0170e86e3965fbef8361954f934dd1eefb0d966e75da5"
 dependencies = [
  "bytemuck",
  "emath",
@@ -2340,9 +2340,9 @@ dependencies = [
 
 [[package]]
 name = "eframe"
-version = "0.37.0"
+version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c5642501a65ca657d05f00c643a5c14ff2346cb3818032bfe23d58e1f8e5f84"
+checksum = "a824764eaf4d7d9752c4642a54c105f0cbe35068823520b0120604b1b15f03fe"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -2380,9 +2380,9 @@ dependencies = [
 
 [[package]]
 name = "egui"
-version = "0.37.0"
+version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bec9144f49b7a28b5f395d3147e325b4fe3e77ba686eac11d1bdf0a7da3f375f"
+checksum = "45edb9465240e7d8b3837bacfeb690bce8bf9d8a63a02de7e6c1f8ae7285db26"
 dependencies = [
  "accesskit",
  "ahash",
@@ -2402,9 +2402,9 @@ dependencies = [
 
 [[package]]
 name = "egui-wgpu"
-version = "0.37.0"
+version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0309cbe1febed48af5b974e4bcc424b35e9664863a4d402697147b57a488c864"
+checksum = "e82e660b4546ed85f3130a3aed566861d59fa3b01ed2dc61c42b63224c64088e"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -2422,9 +2422,9 @@ dependencies = [
 
 [[package]]
 name = "egui-winit"
-version = "0.37.0"
+version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4e449f4c4a2a60c7ccb4ba7fa4078417bfe1f9ddc03b5e05ce75748e33a70de"
+checksum = "a9521a24eb1fa605e4243e1275f9eaeb82759bef4b6ce9da0eecd371e5bd9390"
 dependencies = [
  "accesskit_winit",
  "arboard",
@@ -2448,8 +2448,9 @@ dependencies = [
 
 [[package]]
 name = "egui_dock"
-version = "0.21.1"
-source = "git+https://github.com/crumblingstatue/egui_dock.git?rev=4bd1dcd90c7a71ed3bf38159f49a2992fa653c2c#4bd1dcd90c7a71ed3bf38159f49a2992fa653c2c"
+version = "0.23.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67313f06bce15333ce98bd4dfa0a21ef13980e6f68a535493305338b54fa7802"
 dependencies = [
  "duplicate",
  "egui",
@@ -2460,9 +2461,9 @@ dependencies = [
 
 [[package]]
 name = "egui_extras"
-version = "0.37.0"
+version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "def286cf47194f3fe45b8e37c503ada7a20a64b59a903b4bc704baec943b1827"
+checksum = "dada321f2007e3eeb6a258cbf8f424f805f62c852471ef00d39a721d3609780b"
 dependencies = [
  "ahash",
  "egui",
@@ -2476,9 +2477,9 @@ dependencies = [
 
 [[package]]
 name = "egui_glow"
-version = "0.37.0"
+version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9275ca5cc35a6b7c94e0e8cedf22542f66cb0cf45ed8ab2657c78ff49fec7268"
+checksum = "2a0b25f3049f3c6a8dd5b5ed60276e3e8d2f0b36835bdecd5d68c1ed0fa245e7"
 dependencies = [
  "bytemuck",
  "egui",
@@ -2490,9 +2491,9 @@ dependencies = [
 
 [[package]]
 name = "egui_kittest"
-version = "0.37.0"
+version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0979c2e37860fcf13a2bea77508607f067a9a6a84ba9bd47b5e298582fb59b86"
+checksum = "be56f03a22813b10801b61e4f4e7e1ee26fae0f461c617920387bde44749f101"
 dependencies = [
  "dify",
  "eframe",
@@ -2512,7 +2513,7 @@ dependencies = [
 [[package]]
 name = "egui_mev_app"
 version = "0.1.0"
-source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=a07970f68c50847084dab774391994997cf71c93#a07970f68c50847084dab774391994997cf71c93"
 dependencies = [
  "eframe",
  "egui",
@@ -2528,7 +2529,7 @@ dependencies = [
 [[package]]
 name = "egui_mev_commands"
 version = "0.1.0"
-source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=a07970f68c50847084dab774391994997cf71c93#a07970f68c50847084dab774391994997cf71c93"
 dependencies = [
  "egui",
  "egui_mev_theme",
@@ -2539,7 +2540,7 @@ dependencies = [
 [[package]]
 name = "egui_mev_core"
 version = "0.1.0"
-source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=a07970f68c50847084dab774391994997cf71c93#a07970f68c50847084dab774391994997cf71c93"
 dependencies = [
  "fixedbitset",
  "lru",
@@ -2559,7 +2560,7 @@ dependencies = [
 [[package]]
 name = "egui_mev_test"
 version = "0.1.0"
-source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=a07970f68c50847084dab774391994997cf71c93#a07970f68c50847084dab774391994997cf71c93"
 dependencies = [
  "egui",
  "egui_kittest",
@@ -2569,7 +2570,7 @@ dependencies = [
 [[package]]
 name = "egui_mev_theme"
 version = "0.1.0"
-source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=a07970f68c50847084dab774391994997cf71c93#a07970f68c50847084dab774391994997cf71c93"
 dependencies = [
  "egui",
  "lucide-icons",
@@ -2583,7 +2584,7 @@ dependencies = [
 [[package]]
 name = "egui_mev_widgets"
 version = "0.1.0"
-source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=a07970f68c50847084dab774391994997cf71c93#a07970f68c50847084dab774391994997cf71c93"
 dependencies = [
  "egui",
  "egui_mev_core",
@@ -2594,9 +2595,9 @@ dependencies = [
 
 [[package]]
 name = "egui_system_font_provider"
-version = "0.37.0"
+version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f2a2fdfe3c05dd9f691d2b1388b2312d6dce1af502f217c22136d22d9bd76f6"
+checksum = "4cb53107ac8e2f3346da118987030c544e3af17b63d4b7811251b3bfb7d1b2ef"
 dependencies = [
  "epaint",
  "fontique",
@@ -2609,15 +2610,14 @@ dependencies = [
 
 [[package]]
 name = "egui_taffy"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a0dfb2e0e6ab11dd49b0d0ea109b139456f9e61c421d604410922c60995f080"
+version = "0.16.0"
 dependencies = [
  "egui",
  "log",
  "parking_lot 0.12.5",
  "stackbox",
  "taffy",
+ "tracing",
 ]
 
 [[package]]
@@ -2650,9 +2650,9 @@ dependencies = [
 
 [[package]]
 name = "emath"
-version = "0.37.0"
+version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e73ce90f54750be8672c02be0743fe47530e6f251e066f0ee2869b59eb297af5"
+checksum = "81529a8267210f2d5956e1b248113915992b98046a2815a1e3e9989bf30e2c75"
 dependencies = [
  "bytemuck",
  "serde",
@@ -2773,9 +2773,9 @@ dependencies = [
 
 [[package]]
 name = "epaint"
-version = "0.37.0"
+version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97bac86ae3dde93fc3951e790951caea739ff39a6c89d909cdaf1d9278dbb1bd"
+checksum = "7e3c896059bf64a121101c8f6c2f45d067f95a8856e197f31a1b362c3e7380ba"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -2800,9 +2800,9 @@ dependencies = [
 
 [[package]]
 name = "epaint_default_fonts"
-version = "0.37.0"
+version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfc1cc505827f4c23eedc297975a0fd038268d41293f389dd8ff3b574aefab19"
+checksum = "ce0a6abdf4287d0cf22a9f1e0e7397e1a8cf7ac7210c5161e82db904e7fdafe4"
 
 [[package]]
 name = "equator"
@@ -3023,9 +3023,20 @@ dependencies = [
 
 [[package]]
 name = "fearless_simd"
-version = "0.4.1"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b97b65636e5b9ef369943878ac74335ba1c55c1cb6adbf1e2c293c624248d693"
+checksum = "6a7107516a8be9a4ffe92495f3dbfe04348be0ad18f17c67a1d846511f99e599"
+
+[[package]]
+name = "fearless_simd_macros"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e91d94c6885390b81782d7ee60fd6583b33907333a8b340de25ccf468353315"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
 
 [[package]]
 name = "ff"
@@ -3125,9 +3136,9 @@ dependencies = [
 
 [[package]]
 name = "fontique"
-version = "0.11.1"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6688bc1294fe7117d788937b6c53480169b29c566954af490830d4c09da9516a"
+checksum = "eb17c03da08e75b2a84346a7548f34c038fa24d9d5cb12b1ed18c1ea8dbe86d8"
 dependencies = [
  "hashbrown 0.17.1",
  "linebender_resource_handle",
@@ -3600,9 +3611,9 @@ dependencies = [
 
 [[package]]
 name = "glifo"
-version = "0.3.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "282a26c1e23de04bdab3e34a21b6f877a479b96737792516b9b8b8f69b6661be"
+checksum = "9ae2e3b09ea1cc45c994a405e4d4154901d4caa867d3e1be3a02be641f62fefa"
 dependencies = [
  "bytemuck",
  "foldhash 0.2.0",
@@ -3799,12 +3810,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "grid"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b40ca9252762c466af32d0b1002e91e4e1bc5398f77455e55474deb466355ff5"
-
-[[package]]
 name = "group"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3890,14 +3895,15 @@ dependencies = [
 
 [[package]]
 name = "harfrust"
-version = "0.12.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c03d949a14aa089bbb282f7dd76a498a7f684428e4257202efc119ec010376f9"
+checksum = "865dcc4105d51c323d8fedbb2d75b5e9c8ecddf5613f74c82f851d0afbc97114"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
  "read-fonts",
  "smallvec",
+ "yoke 0.8.4",
 ]
 
 [[package]]
@@ -5275,7 +5281,7 @@ dependencies = [
 [[package]]
 name = "mev_commands_core"
 version = "0.1.0"
-source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=a07970f68c50847084dab774391994997cf71c93#a07970f68c50847084dab774391994997cf71c93"
 dependencies = [
  "fuzzy-matcher",
 ]
@@ -5283,7 +5289,7 @@ dependencies = [
 [[package]]
 name = "mev_crux"
 version = "0.1.0"
-source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=a07970f68c50847084dab774391994997cf71c93#a07970f68c50847084dab774391994997cf71c93"
 dependencies = [
  "crux_core",
  "mev_tasks_core",
@@ -5292,7 +5298,7 @@ dependencies = [
 [[package]]
 name = "mev_desktop"
 version = "0.1.0"
-source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=a07970f68c50847084dab774391994997cf71c93#a07970f68c50847084dab774391994997cf71c93"
 dependencies = [
  "directories",
 ]
@@ -5300,7 +5306,7 @@ dependencies = [
 [[package]]
 name = "mev_tasks_core"
 version = "0.1.0"
-source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=a07970f68c50847084dab774391994997cf71c93#a07970f68c50847084dab774391994997cf71c93"
 dependencies = [
  "web-time",
 ]
@@ -5308,7 +5314,7 @@ dependencies = [
 [[package]]
 name = "mev_theme_core"
 version = "0.1.0"
-source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7#4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7"
+source = "git+https://github.com/Leinnan/egui_mev_toolkit?rev=a07970f68c50847084dab774391994997cf71c93#a07970f68c50847084dab774391994997cf71c93"
 
 [[package]]
 name = "mimalloc"
@@ -7540,13 +7546,16 @@ dependencies = [
 
 [[package]]
 name = "read-fonts"
-version = "0.41.0"
+version = "0.46.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "046a7d674daf459825b32f5062056d6882db0d2f5a479fbd76ccfc870ac18709"
+checksum = "bdaa4fffe9ff3ca2c353fa9729792805b9b3e324695ff5a081f860612e81b330"
 dependencies = [
  "bytemuck",
+ "foldhash 0.2.0",
  "font-types",
  "once_cell",
+ "smallvec",
+ "yoke 0.8.4",
 ]
 
 [[package]]
@@ -8507,12 +8516,15 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "skrifa"
-version = "0.44.0"
+version = "0.49.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "819ab7d62b1d3e72d9d9dea5650bac30424f9111364bb94928dbf5ecad1baa68"
+checksum = "a7459fb60888ad9a5f367dd293fa2fb9df142cb451aa6bfd6cd66a7d6a9b739d"
 dependencies = [
  "bytemuck",
+ "once_cell",
  "read-fonts",
+ "smallvec",
+ "yoke 0.8.4",
 ]
 
 [[package]]
@@ -8906,14 +8918,13 @@ dependencies = [
 
 [[package]]
 name = "taffy"
-version = "0.9.2"
+version = "0.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41ba83ebaf2954d31d05d67340fd46cebe99da2b7133b0dd68d70c65473a437b"
+checksum = "31f7bd2d97198df05186f93a3a3c306845f40e8b3c22bf9279cdd7e5cf5fea7d"
 dependencies = [
- "arrayvec",
- "grid",
  "serde",
  "slotmap",
+ "smallvec",
 ]
 
 [[package]]
@@ -9590,12 +9601,13 @@ checksum = "eab68b56840f69efb0fefbe3ab6661499217ffdc58e2eef7c3f6f69835386322"
 
 [[package]]
 name = "vello_common"
-version = "0.2.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbb2141a2bca6e6d598e471fd4d1d7eed8e020aad6a28187edda07f091a325dd"
+checksum = "6d9447018538224861c1bd825471dcc67ffa973c97de666bf6296b72dbb2f166"
 dependencies = [
  "bytemuck",
  "fearless_simd",
+ "fearless_simd_macros",
  "guillotiere",
  "log",
  "peniko",
@@ -9606,11 +9618,13 @@ dependencies = [
 
 [[package]]
 name = "vello_cpu"
-version = "0.2.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ace506ca414548966fcf3c283be94eb1cad8254de488791ee698bf438b0890a9"
+checksum = "5d6b3db720c5d3aa8783cb1c042d8a77142df70bd0f742dc9005f6d6efe33ebf"
 dependencies = [
  "bytemuck",
+ "fearless_simd",
+ "fearless_simd_macros",
  "glifo",
  "hashbrown 0.17.1",
  "png",

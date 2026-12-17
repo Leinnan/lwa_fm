@@ -44,7 +44,7 @@ fn paint_frame(ui: &Ui, assets: &mut AssetManager, area: Rect, file: &str, spinn
         Some(texture) => {
             egui::Image::new(&texture)
                 .corner_radius(CORNER)
-                .paint_at(ui, letterbox(area, texture.size_vec2()));
+                .paint_at(ui, letterbox(area, texture.resolution_vec2()));
         }
         None => paint_spinner(ui, area, spinner),
     }

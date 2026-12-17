@@ -1,0 +1,36 @@
+[package]
+name = "egui_taffy"
+version = "0.16.0"
+edition = "2024"
+authors = ["Pēteris Pakalns"]
+repository = "https://github.com/PPakalns/egui_taffy/"
+description = "Grid, Flexbox, Block layout support for egui using taffy"
+keywords = ["egui", "flexbox", "taffy", "layout", "ui"]
+categories = ["gui"]
+license = "MIT"
+rust-version = "1.95"
+exclude = ["/.github", "./examples/web/"]
+
+[dependencies]
+stackbox = "0.2"
+egui = { version = "0.38.1", default-features = false }
+log = { version = "0.4", default-features = false }
+taffy = { version = "0.15.0", default-features = false, features = [
+  "taffy_tree",
+  "detailed_layout_info",
+] }
+parking_lot = { version = "0.12", features = ["arc_lock"] }
+tracing = { version = "0.1", optional = true }
+
+[features]
+default = ["taffy_default"]
+
+taffy_default = [
+  "taffy/block_layout",
+  "taffy/content_size",
+  "taffy/flexbox",
+  "taffy/grid",
+  "taffy/std",
+]
+tracing = ["dep:tracing"]
+

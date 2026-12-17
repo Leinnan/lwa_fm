@@ -1,6 +1,6 @@
-# Egui 0.37 and Windows Fluent
+# Egui 0.38 and Windows Fluent
 
-DirFleet pins egui, eframe, egui_extras, egui-winit and egui_kittest to 0.37.0, with egui_dock pinned to an unreleased 0.37 revision, egui_taffy 0.15.0 and WGPU 30. Rust 1.95 or newer is required. Cargo.lock is now included for reproducible application builds. Renderer, persistence, image loaders and existing platform features are retained. Present mode moved to WGPU's SurfaceConfig; the existing skip/recreate policy is unchanged.
+DirFleet pins egui, eframe, egui-wgpu, egui_extras, egui-winit and egui_kittest to 0.38.1, egui_dock to 0.23.0 and WGPU to 30. The local egui_taffy 0.16.0 copy targets egui 0.38 because the published release still requires 0.37. Rust 1.95 or newer is required. Cargo.lock is included for reproducible application builds. Renderer, persistence, image loaders and existing platform features are retained.
 
 The notification fork and pinned profiler UI are local dependencies; licenses and revisions are recorded in ../vendor/PROVENANCE.md. The profiler core and HTTP server remain at their original pinned revision. Both default and profiling dependency graphs contain one egui version.
 

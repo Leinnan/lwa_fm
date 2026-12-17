@@ -475,7 +475,7 @@ impl MyTabViewer<'_> {
                 .rect_filled(placeholder, 6.0, ui.visuals().faint_bg_color);
             return;
         };
-        let size = texture.size_vec2();
+        let size = texture.resolution_vec2();
         let scale = (area.width() / size.x).min(area.height() / size.y);
         let shown = size * scale;
         let rect = egui::Rect::from_min_size(

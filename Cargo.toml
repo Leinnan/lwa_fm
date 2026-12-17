@@ -82,7 +82,7 @@ unicode-normalization = "0.1"
 itertools = "0.14.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-eframe = { version = "=0.37.0", default-features = false, features = [
+eframe = { version = "=0.38.1", default-features = false, features = [
     "accesskit",     # Screen-reader support (VoiceOver, Narrator, Orca).
     "default_fonts", # Embed the default egui fonts.
     "wgpu_no_default_features", # WGPU renderer; backends are picked per OS below.
@@ -91,7 +91,7 @@ eframe = { version = "=0.37.0", default-features = false, features = [
     "clipboard",     # Text copy/paste; off without default features since eframe 0.37.
     "system_fonts",  # Emoji and non-Latin file names through system font fallback.
 ] }
-egui = "=0.37.0"
+egui = "=0.38.1"
 open = "5.3"
 walkdir = "2"
 sysinfo = "0.33"
@@ -106,14 +106,14 @@ sha2 = "0.10"
 rand = "0.8"
 anyhow = "1"
 crossbeam = "0.8"
-# Unreleased egui 0.37 bump (anhosh/egui_dock#354); go back to crates.io once released.
-egui_dock = { git = "https://github.com/crumblingstatue/egui_dock.git", rev = "4bd1dcd90c7a71ed3bf38159f49a2992fa653c2c", features = ["serde"] }
+egui_dock = { version = "=0.23.0", features = ["serde"] }
 trash = "5.2"
 arboard = "3.4.1"
 embed_plist = "1.2"
 rayon = "1.10"
 bincode = "=2.0.1"
-egui_taffy = "=0.15.0"
+# 0.16.0 still requires egui 0.37; the copy only retargets egui 0.38.
+egui_taffy = { path = "vendor/egui_taffy" }
 lru = "0.16.3"
 glob = "0.3"
 # Unicode classes beyond case folding and \w/\d/\s (scripts, ages, ...) are rarely used in file names.
@@ -131,11 +131,11 @@ raw-window-handle = "0.6"
 rfd = "0.18"
 # Shared with other egui apps. Every egui_mev_* crate must use the same rev: two revs
 # compile two copies, and their types do not match.
-egui_mev_app = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7", features = ["chrome", "wgpu"] }
-egui_mev_commands = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7" }
-egui_mev_core = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7" }
-egui_mev_theme = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7", features = ["lucide", "native", "serde"] }
-egui_mev_widgets = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7" }
+egui_mev_app = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "a07970f68c50847084dab774391994997cf71c93", features = ["chrome", "wgpu"] }
+egui_mev_commands = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "a07970f68c50847084dab774391994997cf71c93" }
+egui_mev_core = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "a07970f68c50847084dab774391994997cf71c93" }
+egui_mev_theme = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "a07970f68c50847084dab774391994997cf71c93", features = ["lucide", "native", "serde"] }
+egui_mev_widgets = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "a07970f68c50847084dab774391994997cf71c93" }
 
 [patch.crates-io]
 puffin = { git = "https://github.com/EmbarkStudios/puffin.git", rev = "7e08a533f9debfb7d051547263d2ab84c666314f" }
@@ -160,7 +160,7 @@ windows = { version = "0.59", features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 drag = "=2.1.1"
 wgpu = { version = "30", default-features = false, features = ["metal"] }
-egui-wgpu = { version = "=0.37.0", default-features = false, features = ["macos-window-resize-jitter-fix"] }
+egui-wgpu = { version = "=0.38.1", default-features = false, features = ["macos-window-resize-jitter-fix"] }
 objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-foundation = "0.3"
@@ -182,10 +182,10 @@ zip = { version = "9.4", default-features = false, features = ["aes-crypto", "de
 # Harnesses have no system font fallback, so the bundled symbols keep glyphs like the
 # saved-search star drawn the same on every machine. Not for release builds, where
 # these would win over system color emoji.
-egui = { version = "=0.37.0", features = ["monochrome_emoji_fonts"] }
-egui_kittest = { version = "=0.37.0", features = ["snapshot", "wgpu"] }
-egui-winit = { version = "=0.37.0", features = ["accesskit"] }
-egui_mev_test = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7" }
+egui = { version = "=0.38.1", features = ["monochrome_emoji_fonts"] }
+egui_kittest = { version = "=0.38.1", features = ["snapshot", "wgpu"] }
+egui-winit = { version = "=0.38.1", features = ["accesskit"] }
+egui_mev_test = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "a07970f68c50847084dab774391994997cf71c93" }
 
 [build-dependencies]
 anyhow = "1.0"

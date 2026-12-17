@@ -11,7 +11,7 @@ description = "Forms and tables described as data, with no egui: validation, con
 doctest = false
 
 [dependencies]
-egui_mev_core = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "4c8b9ddc9e1b26b824e5a8f7874e10ea920583f7" }
+egui_mev_core = { git = "https://github.com/Leinnan/egui_mev_toolkit", rev = "a07970f68c50847084dab774391994997cf71c93" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 web-time = "1"

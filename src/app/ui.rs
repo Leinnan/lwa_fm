@@ -290,6 +290,8 @@ pub fn configure_test(ctx: &Context, fluent: bool) {
     };
     egui_mev_test::install_with(ctx, app_theme(family, accent), &icon_fonts());
     adjust_style(ctx);
+    // A focused field must look the same whenever the snapshot is taken.
+    ctx.all_styles_mut(|style| style.visuals.text_cursor.blink = false);
     if fluent {
         ctx.all_styles_mut(|style| {
             style.text_styles.insert(

@@ -1547,6 +1547,9 @@ pub mod tests {
         let (tabs, [a, b, _]) = split_tabs();
         let assets = RefCell::new(crate::app::assets::AssetManager::default());
         let mut harness = egui_kittest::Harness::builder()
+            // egui_dock 0.23 reports its separators as Splitter without a name;
+            // egui_kittest 0.38's accessibility check rejects that upstream gap.
+            .with_accessibility_check(false)
             .with_size(egui::Vec2::new(900.0, 500.0))
             .build_ui_state(
                 |ui, my_tabs: &mut Workspace| draw_frame(ui, my_tabs, &assets),

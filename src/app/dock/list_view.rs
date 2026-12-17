@@ -248,7 +248,7 @@ impl MyTabViewer<'_> {
                                                     height: length(row_height),
                                                 };
                                                 style.overflow.x = taffy::Overflow::Hidden;
-                                                style.align_items = Some(taffy::AlignItems::End);
+                                                style.align_items = taffy::AlignItems::END;
                                             })
                                             .ui(|ui: &mut Ui| {
                                                 if position == 0 {
@@ -320,7 +320,7 @@ impl MyTabViewer<'_> {
                                                 height: length(row_height),
                                             };
                                             style.overflow.x = taffy::Overflow::Hidden;
-                                            style.align_items = Some(taffy::AlignItems::Center);
+                                            style.align_items = taffy::AlignItems::CENTER;
                                         })
                                         .add_with_background_ui(
                                             |ui, container| {
@@ -468,7 +468,7 @@ impl MyTabViewer<'_> {
                                     width: length(0.0_f32),
                                     height: length(row_height),
                                 };
-                                style.align_items = Some(taffy::AlignItems::Center);
+                                style.align_items = taffy::AlignItems::CENTER;
                                 style.overflow.x = taffy::Overflow::Hidden;
                             })
                             .add_with_background_ui(

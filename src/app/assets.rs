@@ -399,7 +399,7 @@ pub struct AssetManager {
 
 /// Memory a texture takes on the GPU (RGBA8).
 fn texture_bytes(texture: &TextureHandle) -> usize {
-    let [width, height] = texture.size();
+    let [width, height] = texture.resolution();
     width.saturating_mul(height).saturating_mul(4)
 }
 
@@ -1229,7 +1229,7 @@ mod tests {
         let (texture, thumbnail) =
             decoded_thumbnail(&mut assets, &ctx, &entry.entry_ref()).expect("drawn");
         assert!(thumbnail, "the core's file, not the icon");
-        assert_eq!(texture.size(), [12, 8]);
+        assert_eq!(texture.resolution(), [12, 8]);
         assert_eq!(assets.take_unreadable(), Vec::<String>::new());
     }
 
@@ -1313,7 +1313,7 @@ mod tests {
         let playing = assets
             .request_animation_for_size(&ctx, &entry.entry_ref(), target)
             .expect("plays");
-        assert_eq!(playing.size(), [20, 10]);
+        assert_eq!(playing.resolution(), [20, 10]);
         let held = assets
             .animations
             .peek(gif.to_string_lossy().as_ref())
