@@ -42,8 +42,8 @@ impl App {
         // activated it.
         match context_menu::show(crate::shell::active_window(), &pending.paths) {
             Ok(Outcome::Done) => {}
-            Ok(Outcome::Rename) => in_window(pending.window, || {
-                ActionToPerform::RunCommand(Command::Rename).schedule(ui.ctx());
+            Ok(Outcome::Rename) => in_window(ctx, pending.window, || {
+                ActionToPerform::RunCommand(Command::Rename).schedule(ctx);
             }),
             Err(error) => {
                 self.toast(
