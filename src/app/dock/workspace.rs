@@ -513,9 +513,13 @@ impl Workspace {
         self.note_core_listings();
         for (id, path) in shown {
             let before = self.core_paths.insert(id, path.clone());
-            if before.is_some_and(|before| before != path)
-                && let Some(data) = self.tabs.get(&id)
+            // Follow when the core moved an existing tab, or when a tab the
+            // core created itself (such as one restored from `state.json` on
+            // startup) still has no path in egui.
+            if let Some(data) = self.tabs.get(&id)
                 && data.current_path != path
+                && (before.is_some_and(|before| before != path)
+                    || data.current_path == CurrentPath::None)
             {
                 self.follows.retain(|(tab, _)| *tab != id);
                 self.follows.push((id, path));
@@ -889,6 +893,20 @@ impl Workspace {
     /// Makes each window's mirror match the core where the core changed,
     /// and retires the tabs the core no longer has.
     fn sync(&mut self) {
+        // Tabs the core made itself (restored windows, a scan's results) must
+        // exist before `note_core_paths` checks whether egui should follow them.
+        let kept: std::collections::HashSet<TabId> = self
+            .core
+            .view()
+            .windows
+            .iter()
+            .flat_map(|window| window.tabs.iter().filter_map(|t| tab_id(t.id)))
+            .collect();
+        for &id in &kept {
+            self.tabs
+                .entry(id)
+                .or_insert_with(|| TabData::from_core(id));
+        }
         self.note_core_paths();
         self.note_core_cells();
         self.mirror_selections();
@@ -921,17 +939,6 @@ impl Workspace {
                 mirror.synced = synced;
             }
             self.windows.push(mirror);
-        }
-        let kept: std::collections::HashSet<TabId> = view
-            .windows
-            .iter()
-            .flat_map(|window| window.tabs.iter().filter_map(|t| tab_id(t.id)))
-            .collect();
-        // Tabs the core made itself (a scan's results) are egui's too.
-        for &id in &kept {
-            self.tabs
-                .entry(id)
-                .or_insert_with(|| TabData::from_core(id));
         }
         let gone: Vec<TabId> = self
             .tabs
@@ -1822,6 +1829,17 @@ mod tests {
             ))
         );
         assert!(restored.get_current_tab().is_some(), "a current tab");
+        let follows: std::collections::HashSet<CurrentPath> = restored
+            .take_follows()
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
+        assert!(
+            follows.contains(&CurrentPath::One(here.join("src/app")))
+                && follows.contains(&CurrentPath::One(here.join("src/plugins")))
+                && follows.contains(&CurrentPath::One(here.join("src/data"))),
+            "restored tabs must follow their saved folders, got: {follows:?}"
+        );
         drop(restored);
 
         // A folder given at launch opens alone; the saved windows stay shut.
