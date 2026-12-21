@@ -1202,7 +1202,10 @@ mod tests {
     fn the_tab_strip_leaves_the_rest_of_the_title_bar_free() {
         // A few tabs take what they need, at their widest.
         assert_eq!(strip_width(1, 900.0), TAB_WIDTH + STRIP_EXTRA);
-        assert_eq!(strip_width(3, 900.0), 3.0 * TAB_WIDTH + STRIP_EXTRA);
+        assert_eq!(
+            strip_width(3, 900.0),
+            3.0f64.mul_add(TAB_WIDTH, STRIP_EXTRA)
+        );
         // Many stop at the room there is, and narrow.
         assert_eq!(strip_width(12, 900.0), 900.0);
         // A window too small for anything still shows a tab.

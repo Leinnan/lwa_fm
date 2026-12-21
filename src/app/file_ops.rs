@@ -299,7 +299,7 @@ impl App {
         self.tabs.send_to_core(Event::RunOperation {
             tab,
             operation: dirfleet_core::app::ShellOperation {
-                op,
+                op: local_file_op(op),
                 origin: Origin::User,
             },
         });
@@ -1540,6 +1540,80 @@ fn select_stem(ctx: &Context, id: egui::Id, name: &str, is_dir: bool) {
         CCursor::new(stem_chars),
     )));
     egui::TextEdit::store_state(ctx, id, state);
+}
+
+/// Paths a test made (for example with `canonicalize`) in this shell's
+/// normal form: on Windows without the `\\?\` prefix.
+#[cfg(test)]
+fn local_file_op(op: FileOp) -> FileOp {
+    let one = |path: PathBuf| crate::helper::local_path(&path);
+    let many = |paths: Vec<PathBuf>| paths.iter().map(|path| one(path.clone())).collect();
+    let pairs = |pairs: Vec<(PathBuf, PathBuf)>| {
+        pairs
+            .into_iter()
+            .map(|(from, to)| (one(from), one(to)))
+            .collect()
+    };
+    match op {
+        FileOp::Copy { srcs, dst, policy } => FileOp::Copy {
+            srcs: many(srcs),
+            dst: one(dst),
+            policy,
+        },
+        FileOp::Move { srcs, dst, policy } => FileOp::Move {
+            srcs: many(srcs),
+            dst: one(dst),
+            policy,
+        },
+        FileOp::Trash(paths) => FileOp::Trash(many(paths)),
+        FileOp::Delete(paths) => FileOp::Delete(many(paths)),
+        FileOp::RestoreTrashed(keys) => FileOp::RestoreTrashed(keys),
+        FileOp::PurgeTrashed(keys) => FileOp::PurgeTrashed(keys),
+        FileOp::EmptyTrash => FileOp::EmptyTrash,
+        FileOp::Rename { from, to } => FileOp::Rename {
+            from: one(from),
+            to: one(to),
+        },
+        FileOp::RenameMany(items) => FileOp::RenameMany(pairs(items)),
+        FileOp::NewFolder { parent } => FileOp::NewFolder {
+            parent: one(parent),
+        },
+        FileOp::NewFile { parent } => FileOp::NewFile {
+            parent: one(parent),
+        },
+        FileOp::Duplicate(paths) => FileOp::Duplicate(many(paths)),
+        FileOp::Compress { srcs, dst, format } => FileOp::Compress {
+            srcs: many(srcs),
+            dst: one(dst),
+            format,
+        },
+        FileOp::Extract {
+            archive,
+            members,
+            dst,
+            policy,
+            own_folder,
+        } => FileOp::Extract {
+            archive: one(archive),
+            members,
+            dst: one(dst),
+            policy,
+            own_folder,
+        },
+        FileOp::CopyPairs { pairs: items, into } => FileOp::CopyPairs {
+            pairs: pairs(items),
+            into: one(into),
+        },
+        FileOp::Undo(undo) => FileOp::Undo(match undo {
+            crate::fileops::Undo::Rename { from, to } => crate::fileops::Undo::Rename {
+                from: one(from),
+                to: one(to),
+            },
+            crate::fileops::Undo::Moves(items) => crate::fileops::Undo::Moves(pairs(items)),
+            crate::fileops::Undo::Created(paths) => crate::fileops::Undo::Created(many(paths)),
+            crate::fileops::Undo::Trashed(paths) => crate::fileops::Undo::Trashed(many(paths)),
+        }),
+    }
 }
 
 #[cfg(test)]

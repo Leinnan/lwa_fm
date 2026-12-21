@@ -91,6 +91,29 @@ pub fn canonical_string(path: &Path) -> String {
     canonical_form(path).to_string_lossy().into_owned()
 }
 
+/// The form the shells keep a path in: [`canonical_form`], except that on
+/// Windows a path with no drive or UNC prefix is left as written (a virtual
+/// root a test made, or a path relative to the current folder).
+#[must_use]
+pub fn local_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        if path
+            .components()
+            .next()
+            .is_some_and(|component| matches!(component, Component::Prefix(_)))
+        {
+            return canonical_form(path);
+        }
+        path.to_path_buf()
+    }
+    #[cfg(not(windows))]
+    {
+        canonical_form(path)
+    }
+}
+
 impl<T: AsRef<Path>> PathHelper for T {
     fn to_full_path_string(&self) -> String {
         normalize_path_string(self.as_ref())

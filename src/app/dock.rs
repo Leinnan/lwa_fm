@@ -559,8 +559,9 @@ impl TabData {
     /// A tab a test makes at `path`, with an id of its own.
     #[cfg(test)]
     pub fn from_path(path: &Path) -> Self {
-        let mut new = Self::blank(next_tab_id(), path);
-        new.opens = Some(path.to_path_buf());
+        let path = crate::helper::local_path(path);
+        let mut new = Self::blank(next_tab_id(), &path);
+        new.opens = Some(path);
         new
     }
 

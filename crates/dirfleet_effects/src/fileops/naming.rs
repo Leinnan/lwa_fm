@@ -58,19 +58,19 @@ pub fn is_respelling(from: &Path, to: &Path) -> bool {
         Some(name.nfc().flat_map(char::to_lowercase).collect())
     };
     // Hard links share an identity too, but have unrelated names.
-    if from == to || from.parent() != to.parent() || fold(from) != fold(to) {
-        return false;
-    }
+    let same_name = from != to && from.parent() == to.parent() && fold(from) == fold(to);
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        from.symlink_metadata()
-            .ok()
-            .zip(to.symlink_metadata().ok())
-            .is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino())
+        same_name
+            && from
+                .symlink_metadata()
+                .ok()
+                .zip(to.symlink_metadata().ok())
+                .is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino())
     }
     #[cfg(not(unix))]
     {
-        true
+        same_name
     }
 }

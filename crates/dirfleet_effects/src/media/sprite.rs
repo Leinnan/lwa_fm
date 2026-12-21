@@ -209,7 +209,7 @@ mod tests {
         let animation = DecodedAnimation {
             frames,
             frame_delays: vec![Duration::from_millis(250); 4],
-            source_timestamps: (0..4).map(|i| Duration::from_secs(i)).collect(),
+            source_timestamps: (0..4).map(Duration::from_secs).collect(),
         };
         let saved = encode_and_save(&animation, 160, &base).expect("sprite saved");
         assert!(saved.is_file());

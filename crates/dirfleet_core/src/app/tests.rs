@@ -3383,7 +3383,10 @@ fn script_open_uses_the_originating_pane_and_keeps_ordinary_files_in_the_selecti
         folder: Some(folder.into()),
     };
     let mut cmd = app.update(Event::OpenRow { tab: first, row: 0 }, &mut model);
-    assert_eq!(system_ops(&mut cmd), [expected.clone()]);
+    assert_eq!(
+        system_ops(&mut cmd).as_slice(),
+        std::slice::from_ref(&expected)
+    );
     click(&app, &mut model, first, 0, false, false);
     let mut cmd = app.update(Event::OpenSelection { tab: first }, &mut model);
     assert_eq!(system_ops(&mut cmd), [expected]);

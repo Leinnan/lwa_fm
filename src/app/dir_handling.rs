@@ -11,7 +11,16 @@ impl TabData {
     /// Shows `path`: the core keeps the history and selects what you came
     /// from.
     pub fn set_path(&mut self, path: impl Into<CurrentPath>) -> &CurrentPath {
-        let path = path.into();
+        let path = match path.into() {
+            CurrentPath::One(path) => CurrentPath::One(crate::helper::local_path(&path)),
+            CurrentPath::Multiple(paths) => CurrentPath::Multiple(
+                paths
+                    .iter()
+                    .map(|path| crate::helper::local_path(path))
+                    .collect(),
+            ),
+            other => other,
+        };
         self.current_path = path;
         if let Some(path) = self.current_path.get_path() {
             self.top_display_path.build(&path);

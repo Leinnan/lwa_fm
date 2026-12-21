@@ -6,8 +6,9 @@ use std::process::{Child, Command, Stdio};
 use egui::util::id_type_map::{SerializableAny, TypeId};
 use egui::{Context, Id, InputState, Ui};
 
-pub use dirfleet_effects::paths::canonical_form;
 #[cfg(test)]
+pub use dirfleet_effects::paths::canonical_form;
+pub use dirfleet_effects::paths::local_path;
 pub use dirfleet_effects::paths::normalize_path;
 
 #[allow(dead_code)]

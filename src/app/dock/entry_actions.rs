@@ -451,7 +451,8 @@ impl MyTabViewer<'_> {
                 row: u32::try_from(row).unwrap_or(u32::MAX),
             }))
             .schedule(ctx);
-        } else if let Ok(path) = std::fs::canonicalize(entry.get_path()) {
+        } else if entry.get_path().is_dir() {
+            let path = crate::helper::normalize_path(&entry.get_path());
             if open_in_new_tab {
                 ActionToPerform::NewTab(path).schedule(ctx);
             } else {

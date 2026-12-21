@@ -168,6 +168,7 @@ impl Context<'_> {
     }
 
     /// The menu of the selected entries.
+    #[allow(clippy::too_many_lines, reason = "every entry of the menu, in order")]
     pub fn selection(&self) -> Vec<Entry> {
         let tab = self.tab.id;
         // Inside an archive an entry is no file yet: it can only be opened,

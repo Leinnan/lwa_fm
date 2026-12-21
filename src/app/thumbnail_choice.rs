@@ -7,7 +7,7 @@
 //!
 //! A choice is tied to the file's revision and size: once the file changes,
 //! its frames may show something else, so the default thumbnail returns.
-use crate::helper::canonical_form;
+use crate::helper::local_path;
 use dirfleet_core::app::{ChosenFrame, ThumbnailChoiceOp};
 use dirfleet_effects::thumbnail_choices::ThumbnailChoices;
 use std::path::Path;
@@ -23,7 +23,7 @@ fn store() -> Arc<ThumbnailChoices> {
 }
 
 fn key(path: &Path) -> String {
-    canonical_form(path).to_string_lossy().into_owned()
+    local_path(path).to_string_lossy().into_owned()
 }
 
 /// The source position of the frame chosen for `path`, while the file still
@@ -31,13 +31,13 @@ fn key(path: &Path) -> String {
 #[cfg(test)]
 #[must_use]
 pub fn get(path: &Path, revision: u128, size: u64) -> Option<Duration> {
-    store().get(&canonical_form(path), revision, size)
+    store().get(&local_path(path), revision, size)
 }
 
 /// Whether `path` has a choice, current or not.
 #[must_use]
 pub fn has(path: &Path) -> bool {
-    store().has(&canonical_form(path))
+    store().has(&local_path(path))
 }
 
 #[cfg(test)]
@@ -56,7 +56,7 @@ pub fn set(path: &Path, revision: u128, size: u64, timestamp: Duration) {
 #[cfg(test)]
 pub fn clear(path: &Path) -> bool {
     let store = store();
-    let had = store.has(&canonical_form(path));
+    let had = store.has(&local_path(path));
     store.apply(&ThumbnailChoiceOp::Set {
         path: key(path),
         frame: None,

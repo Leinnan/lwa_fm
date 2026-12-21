@@ -131,10 +131,11 @@ fn followable(tab: &dirfleet_core::app::TabViewModel) -> Option<CurrentPath> {
 fn adopted(tab: &TabData) -> dirfleet_core::app::AdoptedTab {
     dirfleet_core::app::AdoptedTab {
         tab: tab.id.number(),
-        path: tab
-            .current_path
-            .single_path()
-            .map(|path| path.to_string_lossy().into_owned()),
+        path: tab.current_path.single_path().map(|path| {
+            crate::helper::local_path(&path)
+                .to_string_lossy()
+                .into_owned()
+        }),
     }
 }
 
@@ -471,7 +472,9 @@ impl Workspace {
         let event = match path {
             CurrentPath::One(folder) => Event::Navigate {
                 tab: id.number(),
-                path: folder.to_string_lossy().into_owned(),
+                path: crate::helper::local_path(folder)
+                    .to_string_lossy()
+                    .into_owned(),
             },
             CurrentPath::Trash => Event::OpenTrash { tab: id.number() },
             // Several folders at once (the favorites): read together.
@@ -479,7 +482,11 @@ impl Workspace {
                 tab: id.number(),
                 folders: folders
                     .iter()
-                    .map(|folder| folder.to_string_lossy().into_owned())
+                    .map(|folder| {
+                        crate::helper::local_path(folder)
+                            .to_string_lossy()
+                            .into_owned()
+                    })
                     .collect(),
             },
             CurrentPath::None => return,

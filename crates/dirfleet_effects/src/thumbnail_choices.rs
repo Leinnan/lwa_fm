@@ -34,6 +34,38 @@ static SHARED: Mutex<Vec<(PathBuf, Weak<ThumbnailChoices>)>> = Mutex::new(Vec::n
 static UNKEPT: LazyLock<Arc<ThumbnailChoices>> =
     LazyLock::new(|| Arc::new(ThumbnailChoices::load(None)));
 
+/// Whether two paths name the same file. On Windows `/` and `\\` are both
+/// separators, and a core path and a shell path may each use either.
+fn same_path(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        a.replace('\\', "/") == b.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// The key in `by_path` for `path`, as paths saved earlier may use other
+/// separators.
+fn find_key(by_path: &BTreeMap<String, ChosenFrame>, path: &str) -> Option<String> {
+    if by_path.contains_key(path) {
+        return Some(path.to_owned());
+    }
+    by_path.keys().find(|key| same_path(key, path)).cloned()
+}
+
+/// Stores `frame` for `path`, keeping the key's spelling when it is there.
+fn insert_choice(
+    by_path: &mut BTreeMap<String, ChosenFrame>,
+    path: &str,
+    frame: ChosenFrame,
+) -> bool {
+    let key = find_key(by_path, path).unwrap_or_else(|| path.to_owned());
+    by_path.insert(key, frame) != Some(frame)
+}
+
 impl ThumbnailChoices {
     /// The choices kept in `file`, or none kept when there is no file.
     pub fn load(file: Option<PathBuf>) -> Self {
@@ -107,18 +139,17 @@ impl ThumbnailChoices {
 
     /// Whether a frame was chosen for `path`, for any version of it.
     pub fn has(&self, path: &Path) -> bool {
-        self.by_path
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(path.to_string_lossy().as_ref())
+        let by_path = self.by_path.read().unwrap_or_else(PoisonError::into_inner);
+        find_key(&by_path, path.to_string_lossy().as_ref()).is_some()
     }
 
     /// The frame chosen for `path`, while the file is still the version
     /// (`revision`, `size`) it was chosen for.
     pub fn get(&self, path: &Path, revision: u128, size: u64) -> Option<Duration> {
         let by_path = self.by_path.read().unwrap_or_else(PoisonError::into_inner);
-        by_path
-            .get(path.to_string_lossy().as_ref())
+        let path = path.to_string_lossy();
+        find_key(&by_path, &path)
+            .and_then(|key| by_path.get(&key))
             .filter(|chosen| (chosen.revision, chosen.size) == (revision, size))
             .map(|chosen| Duration::from_millis(chosen.at_ms))
     }
@@ -193,8 +224,8 @@ impl ThumbnailChoices {
         let changed = match op {
             ThumbnailChoiceOp::Load => false,
             ThumbnailChoiceOp::Set { path, frame } => match frame {
-                Some(frame) => by_path.insert(path.clone(), *frame) != Some(*frame),
-                None => by_path.remove(path).is_some(),
+                Some(frame) => insert_choice(&mut by_path, path, *frame),
+                None => find_key(&by_path, path).is_some_and(|key| by_path.remove(&key).is_some()),
             },
             ThumbnailChoiceOp::Rename(pairs) => {
                 let mut changed = false;

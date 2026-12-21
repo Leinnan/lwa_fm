@@ -51,14 +51,15 @@ impl CoreLink {
         let router = EffectRouter::new(Core::<DirFleet>::new(), move |routes: WinRoutes| {
             let handlers = Handlers::new(&routes.router, state_file);
             move |effect| {
-                match handlers.handle(effect) {
-                    None => return,
-                    Some(Effect::Render(request)) => {
-                        routes.inbox.render(request.operation, || {});
-                        // The dispatcher coalesces posts and can retry a failed post.
-                        ui_thread::wake();
+                if let Some(effect) = handlers.handle(effect) {
+                    match effect {
+                        Effect::Render(request) => {
+                            routes.inbox.render(request.operation, || {});
+                            // The dispatcher coalesces posts and can retry a failed post.
+                            ui_thread::wake();
+                        }
+                        effect => routes.inbox.push(effect, ui_thread::wake),
                     }
-                    Some(effect) => routes.inbox.push(effect, ui_thread::wake),
                 }
             }
         });
