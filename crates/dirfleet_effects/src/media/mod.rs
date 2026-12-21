@@ -37,7 +37,26 @@ pub mod kinds;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod process;
+pub mod sprite;
 pub mod video;
+
+#[cfg(target_os = "macos")]
+pub use macos::video_poster as video_poster_native;
+
+/// Whether video animated previews are written as contact-strip JPEG sprite
+/// sheets (`_strip_v1_*.jpg`). Defaults on where shells support GPU UV/layer
+/// stepping (macOS, Linux, and egui). Windows `WinUI` can turn this off if it
+/// needs GIF files directly.
+static SPRITE_VIDEOS: AtomicBool = AtomicBool::new(cfg!(not(windows)));
+
+/// Enables or disables contact-strip JPEG sprite sheets for video previews.
+pub fn set_sprite_sheet_videos(enabled: bool) {
+    SPRITE_VIDEOS.store(enabled, std::sync::atomic::Ordering::Release);
+}
+
+fn sprite_sheet_videos_enabled() -> bool {
+    SPRITE_VIDEOS.load(std::sync::atomic::Ordering::Acquire)
+}
 
 use process::MediaError;
 use video::SourceKey;
@@ -694,6 +713,56 @@ pub fn thumbnail_file_result(
     cache::cached_variant(&file).ok_or_else(not_saved)
 }
 
+/// Fast, zero-decode lookup for an already-cached still thumbnail file.
+/// Used by the two-tier scheduler so warm cache hits never wait behind cold
+/// image/video decodes.
+#[must_use]
+pub fn cached_thumbnail_file(path: &Path, edge: u32, revision: u128, size: u64) -> Option<PathBuf> {
+    let kind = thumbnail_kind(path)?;
+    if revision == 0 {
+        return None;
+    }
+    let edge = edge.min(video::MAX_EDGE);
+    let chosen = if kind == ThumbnailKind::Video {
+        chosen_frame(path, revision, size)
+    } else {
+        None
+    };
+    let source = SourceKey::resolve(path, revision, size);
+    if source.revision == 0 {
+        return None;
+    }
+    let file = match kind {
+        ThumbnailKind::Image => {
+            cache::thumbnail_cache_path(path, edge, source.revision, source.size)
+        }
+        ThumbnailKind::Video => {
+            let cache_path = cache::still_cache_path(path, edge, source.revision, source.size);
+            let stem = cache_path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let chosen_tag = chosen
+                .map(|at| format!("_t{}", at.as_millis()))
+                .unwrap_or_default();
+            cache_path.with_file_name(format!("{stem}_still{chosen_tag}.jpg"))
+        }
+    };
+    if let Some(found) = cache::cached_variant(&file) {
+        cache::touch(&found);
+        return Some(found);
+    }
+    if kind == ThumbnailKind::Video
+        && let Some(found) = made_poster(path, edge, &source, chosen)
+            .into_iter()
+            .find(|candidate| candidate.is_file())
+    {
+        cache::touch(&found);
+        return Some(found);
+    }
+    None
+}
+
 /// A video's or GIF's frames as a looping GIF a shell can play.
 ///
 /// It is fitted to `edge` pixels, made once and kept in the cache like
@@ -735,16 +804,40 @@ pub fn animated_preview_file_result(
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let file = cache_path.with_file_name(format!("{stem}_playing.gif"));
-    if file.is_file() {
-        cache::touch(&file);
-        return Ok(file);
+    let use_sprite = kind == AnimatedSourceKind::Video && sprite_sheet_videos_enabled();
+    let base_path = cache_path.with_file_name(&stem);
+    if use_sprite {
+        if let Some(found) = sprite::find_cached(&base_path, sprite::DEFAULT_DELAY_MS) {
+            cache::touch(&found);
+            return Ok(found);
+        }
+    } else {
+        let file = cache_path.with_file_name(format!("{stem}_playing.gif"));
+        if file.is_file() {
+            cache::touch(&file);
+            return Ok(file);
+        }
     }
     if source.settling() {
         return Err(SourceKey::still_written());
     }
     // Reading frames must not count as the user opening the file.
     let _access_time = crate::access_time::PreserveAccessTime::new(path);
+    // On macOS, extract the entire overview strip in-process using a single
+    // AVAssetImageGenerator (hardware VideoToolbox decode, zero subprocesses,
+    // no FFmpeg download, no PNG/GIF transcode).
+    #[cfg(target_os = "macos")]
+    if use_sprite {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(MediaError::new(
+                process::ErrorKind::Cancelled,
+                "Preview cancelled",
+            ));
+        }
+        if let Some(strip) = macos::video_overview_strip(path, spec.max_edge, &base_path, cancel) {
+            return Ok(strip);
+        }
+    }
     let mut task = video::VideoTask::new(source, spec, kind);
     let animation = loop {
         match task.step(cancel)? {
@@ -752,6 +845,16 @@ pub fn animated_preview_file_result(
             video::PreviewStep::Continue(_) => {}
         }
     };
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(MediaError::new(
+            process::ErrorKind::Cancelled,
+            "Preview cancelled",
+        ));
+    }
+    if use_sprite {
+        return sprite::encode_and_save(&animation, spec.max_edge, &base_path);
+    }
+    let file = cache_path.with_file_name(format!("{stem}_playing.gif"));
     let bytes = encode_animation_gif(&animation)
         .map_err(|why| MediaError::new(process::ErrorKind::InvalidMedia, why))?;
     if cache::atomic_save_bytes(&bytes, &file) {

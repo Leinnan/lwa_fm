@@ -340,7 +340,7 @@ fn disk_poster_at(path: &Path, source: &SourceKey, edge: u32) -> Option<Sample> 
     if checksum(&bytes) != hash {
         return None;
     }
-    let frame = image_from_png(&bytes, edge).ok()?;
+    let frame = decode_encoded_frame(&bytes, edge).ok()?;
     CACHE_HITS.fetch_add(1, Ordering::Relaxed);
     Some(Sample { timestamp, frame })
 }
@@ -1249,7 +1249,15 @@ fn ffmpeg(
     edge: u32,
     selection: Option<&str>,
 ) -> Command {
-    ffmpeg_with_threads(source, info, timestamp, edge, selection, decoder_threads())
+    ffmpeg_with_options(
+        source,
+        info,
+        timestamp,
+        edge,
+        selection,
+        decoder_threads(),
+        false,
+    )
 }
 
 #[doc(hidden)]
@@ -1261,9 +1269,22 @@ pub fn ffmpeg_with_threads(
     selection: Option<&str>,
     threads: u32,
 ) -> Command {
+    ffmpeg_with_options(source, info, timestamp, edge, selection, threads, false)
+}
+
+fn ffmpeg_with_options(
+    source: &SourceKey,
+    info: &ProbeInfo,
+    timestamp: Duration,
+    edge: u32,
+    selection: Option<&str>,
+    threads: u32,
+    fast_keyframe: bool,
+) -> Command {
     let mut command = backend_command(false);
+    // `area` downscales faster than `lanczos` with clean box-averaging and no ringing at thumbnail sizes.
     let mut scale = format!(
-        "scale=w='max(1,trunc(iw*sar*min(1,min({edge}/(iw*sar),{edge}/ih))))':h='max(1,trunc(ih*min(1,min({edge}/(iw*sar),{edge}/ih))))':flags=lanczos,setsar=1"
+        "scale=w='max(1,trunc(iw*sar*min(1,min({edge}/(iw*sar),{edge}/ih))))':h='max(1,trunc(ih*min(1,min({edge}/(iw*sar),{edge}/ih))))':flags=area,setsar=1"
     );
     if info.convert_color {
         let range = match info.range.as_deref() {
@@ -1280,20 +1301,25 @@ pub fn ffmpeg_with_threads(
         }
         scale.push_str(",zscale=transfer=iec61966-2-1:matrix=bt709:range=full,format=rgb24");
     }
+    command.args([
+        "-hide_banner",
+        "-loglevel",
+        "info",
+        "-nostdin",
+        "-max_alloc",
+        "134217728",
+        "-filter_threads",
+        "1",
+        "-threads",
+        &threads.to_string(),
+    ]);
+    if fast_keyframe {
+        // Overview samples don't need frame-exact P/B decode from the previous
+        // keyframe; skipping non-keyframes cuts long-GOP 4K decode drastically.
+        command.args(["-skip_frame", "nokey"]);
+    }
     command
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "info",
-            "-nostdin",
-            "-max_alloc",
-            "134217728",
-            "-filter_threads",
-            "1",
-            "-threads",
-            &threads.to_string(),
-            "-ss",
-        ])
+        .arg("-ss")
         .arg(format!("{:.6}", timestamp.as_secs_f64()))
         .arg("-i")
         .arg(&source.path)
@@ -1314,7 +1340,7 @@ pub fn ffmpeg_with_threads(
     command
 }
 
-fn image_from_png(bytes: &[u8], edge: u32) -> Result<DecodedImage, MediaError> {
+fn decode_encoded_frame(bytes: &[u8], edge: u32) -> Result<DecodedImage, MediaError> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|err| MediaError::new(ErrorKind::InvalidMedia, err.to_string()))?;
@@ -1448,7 +1474,7 @@ pub fn decode_samples_with_transport(
     let frames = match transport {
         FrameTransport::Png => split_pngs(&output.bytes)?
             .into_iter()
-            .map(|png| image_from_png(png, edge))
+            .map(|png| decode_encoded_frame(png, edge))
             .collect::<Result<Vec<_>, _>>()?,
         #[cfg(any(test, feature = "test-support"))]
         FrameTransport::Ppm => ppm_frames(&output.bytes, edge)?,
@@ -1493,7 +1519,42 @@ fn sample_at(
     cancel: &AtomicBool,
     deadline: Instant,
 ) -> Result<Option<Sample>, MediaError> {
-    let mut command = ffmpeg(source, info, timestamp, edge, None);
+    sample_at_mode(source, info, timestamp, edge, cancel, deadline, false)
+}
+
+fn sample_at_fast(
+    source: &SourceKey,
+    info: &ProbeInfo,
+    timestamp: Duration,
+    edge: u32,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<Option<Sample>, MediaError> {
+    if let Some(sample) = sample_at_mode(source, info, timestamp, edge, cancel, deadline, true)? {
+        return Ok(Some(sample));
+    }
+    // Sparse GOP or seek past the final keyframe: retry with accurate decoding.
+    sample_at_mode(source, info, timestamp, edge, cancel, deadline, false)
+}
+
+fn sample_at_mode(
+    source: &SourceKey,
+    info: &ProbeInfo,
+    timestamp: Duration,
+    edge: u32,
+    cancel: &AtomicBool,
+    deadline: Instant,
+    fast_keyframe: bool,
+) -> Result<Option<Sample>, MediaError> {
+    let mut command = ffmpeg_with_options(
+        source,
+        info,
+        timestamp,
+        edge,
+        None,
+        decoder_threads(),
+        fast_keyframe,
+    );
     command.args(["-frames:v", "1"]);
     Ok(decode_samples(
         &mut command,
@@ -1815,7 +1876,7 @@ impl VideoTask {
         }
         let index = self.order[self.next_sample];
         self.next_sample += 1;
-        let mut sample = sample_at(
+        let mut sample = sample_at_fast(
             &self.source,
             info,
             self.times[index],
@@ -2085,7 +2146,7 @@ fn decode_bundle_prefix(
         if checksum(encoded) != hash {
             return Err(error());
         }
-        let frame = image_from_png(encoded, spec.max_edge)?;
+        let frame = decode_encoded_frame(encoded, spec.max_edge)?;
         if frame.width != width as usize || frame.height != height as usize {
             return Err(error());
         }

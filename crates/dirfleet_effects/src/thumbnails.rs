@@ -64,26 +64,47 @@ struct LaneState {
     closed: bool,
 }
 
-/// A queue and the workers taking from it, in the order the core asked
-/// (which is the order things matter in: what plays, the inspector, the
-/// rows in view from the top).
+/// A queue and the workers taking from it.
+///
+/// Cold still and animated lanes run LIFO (so items most recently scrolled
+/// into view or hovered run first) and deduplicate queued keys.
 #[derive(Default)]
 struct Lane {
     state: Mutex<LaneState>,
     ready: Condvar,
+    lifo: bool,
 }
 
 impl Lane {
+    fn lifo() -> Self {
+        Self {
+            state: Mutex::default(),
+            ready: Condvar::new(),
+            lifo: true,
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, LaneState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn push(&self, request: Request<Thumbnail>) {
-        self.lock().queue.push_back(Job {
+    /// Pushes `request`, replacing any already-queued job with the same key
+    /// (returning the superseded job so its caller can be answered).
+    fn push(&self, request: Request<Thumbnail>) -> Option<Job> {
+        let key = key_of(&request.operation);
+        let mut state = self.lock();
+        let replaced = state
+            .queue
+            .iter()
+            .position(|existing| key_of(&existing.request.operation) == key)
+            .and_then(|index| state.queue.remove(index));
+        state.queue.push_back(Job {
             request,
             cancel: Arc::default(),
         });
+        drop(state);
         self.ready.notify_one();
+        replaced
     }
 
     /// The next job, once there is one; `None` once the lane is closed.
@@ -93,7 +114,12 @@ impl Lane {
             if state.closed {
                 return None;
             }
-            if let Some(job) = state.queue.pop_front() {
+            let next = if self.lifo {
+                state.queue.pop_back()
+            } else {
+                state.queue.pop_front()
+            };
+            if let Some(job) = next {
                 let key = key_of(&job.request.operation);
                 state.running.push((key, Arc::clone(&job.cancel)));
                 return Some(job);
@@ -143,6 +169,9 @@ impl Lane {
 type Resolve = dyn Fn(Request<Thumbnail>, ThumbnailOutcome) -> bool + Send + Sync;
 
 pub struct ThumbnailHandler {
+    /// Dedicated fast lane that only checks the disk cache so warm hits never
+    /// wait behind cold PNG or video decodes.
+    cache_probe: Arc<Lane>,
     stills: Arc<Lane>,
     animated: Arc<Lane>,
     resolve: Arc<Resolve>,
@@ -162,16 +191,69 @@ impl ThumbnailHandler {
             true
         });
         let handler = Self {
-            stills: Arc::default(),
-            animated: Arc::default(),
+            cache_probe: Arc::default(),
+            stills: Arc::new(Lane::lifo()),
+            animated: Arc::new(Lane::lifo()),
             resolve,
         };
+        for worker in 0..2 {
+            handler.spawn_probe(format!("dirfleet_thumb_probe_{worker}"));
+        }
         for worker in 0..workers() {
             handler.spawn(&handler.stills, format!("dirfleet_thumbnail_{worker}"));
         }
         // Animated previews are long work, one at a time.
         handler.spawn(&handler.animated, "dirfleet_preview".to_owned());
         handler
+    }
+
+    fn spawn_probe(&self, name: String) {
+        let (probe, stills, resolve) = (
+            Arc::clone(&self.cache_probe),
+            Arc::clone(&self.stills),
+            Arc::clone(&self.resolve),
+        );
+        let spawned = std::thread::Builder::new().name(name).spawn(move || {
+            while let Some(job) = probe.next() {
+                if job.cancel.load(Ordering::Acquire) {
+                    probe.finished(&job);
+                    if !resolve(job.request, ThumbnailOutcome::Retry) {
+                        return;
+                    }
+                    continue;
+                }
+                let hit = {
+                    let Thumbnail {
+                        path,
+                        edge,
+                        revision,
+                        size,
+                        ..
+                    } = &job.request.operation;
+                    media::cached_thumbnail_file(Path::new(path), *edge, *revision, *size)
+                };
+                probe.finished(&job);
+                if let Some(file) = hit {
+                    if !resolve(
+                        job.request,
+                        ThumbnailOutcome::Made(file.to_string_lossy().into_owned()),
+                    ) {
+                        return;
+                    }
+                } else if job.cancel.load(Ordering::Acquire) {
+                    if !resolve(job.request, ThumbnailOutcome::Retry) {
+                        return;
+                    }
+                } else if let Some(replaced) = stills.push(job.request)
+                    && !resolve(replaced.request, ThumbnailOutcome::Retry)
+                {
+                    return;
+                }
+            }
+        });
+        if let Err(error) = spawned {
+            log::warn!("could not start a thumbnail probe worker: {error}");
+        }
     }
 
     fn spawn(&self, lane: &Arc<Lane>, name: String) {
@@ -210,10 +292,13 @@ impl ThumbnailHandler {
     }
 
     pub fn make(&self, request: Request<Thumbnail>) {
-        if request.operation.animated {
-            self.animated.push(request);
+        let replaced = if request.operation.animated {
+            self.animated.push(request)
         } else {
-            self.stills.push(request);
+            self.cache_probe.push(request)
+        };
+        if let Some(old) = replaced {
+            (self.resolve)(old.request, ThumbnailOutcome::Retry);
         }
     }
 
@@ -221,8 +306,12 @@ impl ThumbnailHandler {
     /// at once, running ones when they notice the cancel.
     pub fn forget(&self, keys: &[ThumbnailKey]) {
         let keys: HashSet<ThumbnailKey> = keys.iter().cloned().collect();
-        let dropped = self.stills.forget(&keys);
-        let dropped = dropped.into_iter().chain(self.animated.forget(&keys));
+        let dropped = self
+            .cache_probe
+            .forget(&keys)
+            .into_iter()
+            .chain(self.stills.forget(&keys))
+            .chain(self.animated.forget(&keys));
         for job in dropped {
             (self.resolve)(job.request, ThumbnailOutcome::Retry);
         }
@@ -231,6 +320,7 @@ impl ThumbnailHandler {
 
 impl Drop for ThumbnailHandler {
     fn drop(&mut self) {
+        self.cache_probe.close();
         self.stills.close();
         self.animated.close();
     }

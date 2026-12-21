@@ -504,6 +504,16 @@ impl MyTabViewer<'_> {
                         .max_size(Vec2::new(300.0, 300.0)),
                 );
             }
+            Preview::Sprite(frame) => {
+                let scale = (300.0 / frame.cell_size.x)
+                    .min(300.0 / frame.cell_size.y)
+                    .min(1.0);
+                ui.add(
+                    egui::Image::new(&frame.texture)
+                        .uv(frame.uv)
+                        .fit_to_exact_size(frame.cell_size * scale),
+                );
+            }
             Preview::Pending => {
                 if let Some(texture) = assets.request_entry_texture(entry) {
                     ui.add(

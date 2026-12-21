@@ -27,7 +27,7 @@ use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use lru::LruCache;
 
 use crate::data::files::EntryRef;
-use dirfleet_core::app::{LIST_EDGE, PreviewState};
+use dirfleet_core::app::{LIST_EDGE, PreviewState, SpriteSheet};
 use dirfleet_effects::media::cache;
 use dirfleet_effects::media::decode;
 use dirfleet_effects::media::decode::decoded_from_dynamic;
@@ -127,6 +127,10 @@ impl IconSizeExt for IconSize {
 struct AnimatedPreview {
     frames: Vec<DecodedImage>,
     frame_delays: Vec<Duration>,
+    /// Present when this animation is backed by a single-JPEG contact-strip
+    /// sprite sheet (1 GPU texture, UV-rect stepping, zero re-uploads).
+    sprite: Option<SpriteSheet>,
+    sprite_cell: Option<egui::Vec2>,
     started_at: Instant,
     last_used: Instant,
     byte_len: usize,
@@ -141,12 +145,42 @@ impl AnimatedPreview {
         Self {
             frames: decoded.frames,
             frame_delays: decoded.frame_delays,
+            sprite: None,
+            sprite_cell: None,
             started_at: now,
             last_used: now,
             byte_len,
             texture: None,
             texture_frame: None,
         }
+    }
+
+    fn new_sprite(spec: SpriteSheet, image: &DecodedImage, texture: TextureHandle) -> Self {
+        let now = Instant::now();
+        let byte_len = texture_bytes(&texture);
+        let cell_size = egui::vec2(
+            image.width as f32 / spec.cols.max(1) as f32,
+            image.height as f32 / spec.rows.max(1) as f32,
+        );
+        Self {
+            frames: Vec::new(),
+            frame_delays: vec![
+                Duration::from_millis(u64::from(spec.delay_ms));
+                spec.count as usize
+            ],
+            sprite: Some(spec),
+            sprite_cell: Some(cell_size),
+            started_at: now,
+            last_used: now,
+            byte_len,
+            texture: Some(texture),
+            texture_frame: Some(0),
+        }
+    }
+
+    fn frame_count(&self) -> usize {
+        self.sprite
+            .map_or_else(|| self.frames.len(), |spec| spec.count as usize)
     }
 
     fn current_frame(&mut self) -> (usize, Duration) {
@@ -161,12 +195,13 @@ impl AnimatedPreview {
             .copied()
             .sum::<Duration>()
             .max(Duration::from_millis(1));
+        let count = self.frame_count();
         let mut position = now.duration_since(self.started_at).as_millis() % total.as_millis();
         for (index, delay) in self.frame_delays.iter().copied().enumerate() {
             let delay_ms = delay.as_millis().max(1);
             if position < delay_ms {
                 return (
-                    index.min(self.frames.len().saturating_sub(1)),
+                    index.min(count.saturating_sub(1)),
                     Duration::from_millis((delay_ms - position) as u64),
                 );
             }
@@ -180,6 +215,15 @@ impl AnimatedPreview {
                 .unwrap_or(VIDEO_PREVIEW_FRAME_DELAY),
         )
     }
+}
+
+/// One displayed frame of an animated preview (supports both full-frame GIF
+/// textures and single-texture GPU UV sprite sheets).
+#[derive(Clone)]
+pub struct AnimationFrame {
+    pub texture: TextureHandle,
+    pub uv: egui::Rect,
+    pub cell_size: egui::Vec2,
 }
 
 /// What the core made of one file, for the tabs and the inspector showing it.
@@ -236,6 +280,7 @@ enum Job {
 enum Decoded {
     Image(Option<DecodedImage>),
     Animation(Option<DecodedAnimation>),
+    Sprite(SpriteSheet, Option<DecodedImage>),
 }
 
 #[derive(Default)]
@@ -326,9 +371,27 @@ fn worker(queue: &Queue, results: &Sender<(String, Decoded)>, repaint: &Mutex<Op
 fn decode_job(key: &str, job: Job) -> Decoded {
     match job {
         Job::Still(file) => Decoded::Image(decode::cached_thumbnail(&file, key.to_owned())),
-        Job::Animation(file) => Decoded::Animation(decode_animation(&file)),
+        Job::Animation(file) => SpriteSheet::parse(key).map_or_else(
+            || Decoded::Animation(decode_animation(&file)),
+            |spec| Decoded::Sprite(spec, decode_sprite_image(&file, key.to_owned())),
+        ),
         Job::Icon { lookup_arg, size } => Decoded::Image(load_system_icon_image(&lookup_arg, size)),
     }
+}
+
+/// Decodes a contact-strip sprite sheet JPEG once (dimensions exceed a single
+/// tile edge because `cols × rows` cells are packed together).
+fn decode_sprite_image(file: &Path, name: String) -> Option<DecodedImage> {
+    let bytes = cache::read_bounded(file, MAX_GIF_BYTES).ok()?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_ANIMATION_BYTES as u64);
+    limits.max_image_width = Some(media::MAX_EDGE * 4);
+    limits.max_image_height = Some(media::MAX_EDGE * 3);
+    reader.limits(limits);
+    Some(decoded_from_dynamic(&reader.decode().ok()?, name))
 }
 
 /// The frames of an animated preview the core made, at the size it was made.
@@ -406,6 +469,7 @@ fn texture_bytes(texture: &TextureHandle) -> usize {
 /// What the inspector, Quick Look and tooltips draw of an item.
 pub enum Preview {
     Ready(TextureHandle),
+    Sprite(AnimationFrame),
     Pending,
     /// The core could not make it.
     Unavailable {
@@ -506,7 +570,10 @@ impl AssetManager {
             self.pending.remove(&key);
         }
         for (_, animation) in &mut self.animations {
-            if animation.last_used.elapsed() > Duration::from_secs(2) {
+            // Only drop frame-uploaded GIF textures when idle; sprite sheets
+            // hold one shared texture that costs nothing to keep while cached.
+            if animation.sprite.is_none() && animation.last_used.elapsed() > Duration::from_secs(2)
+            {
                 animation.texture = None;
                 animation.texture_frame = None;
             }
@@ -551,7 +618,15 @@ impl AssetManager {
                     self.failed.remove(&key);
                     self.put_animation(key, AnimatedPreview::new(animation));
                 }
-                Decoded::Image(None) | Decoded::Animation(None) => self.decode_failed(key),
+                Decoded::Sprite(spec, Some(image)) => {
+                    self.failed.remove(&key);
+                    let texture = self.upload_static_texture(ctx, &image);
+                    uploads += 1;
+                    self.put_animation(key, AnimatedPreview::new_sprite(spec, &image, texture));
+                }
+                Decoded::Image(None) | Decoded::Animation(None) | Decoded::Sprite(_, None) => {
+                    self.decode_failed(key);
+                }
             }
             ctx.request_repaint();
         }
@@ -801,7 +876,7 @@ impl AssetManager {
         ctx: &Context,
         path: &Path,
         edge: u32,
-    ) -> Option<TextureHandle> {
+    ) -> Option<AnimationFrame> {
         let media = Arc::clone(&self.core_media);
         let file = *by_fit(&media.get(path)?.animations, edge).first()?;
         self.desired_assets.insert(file.to_owned());
@@ -816,18 +891,32 @@ impl AssetManager {
     }
 
     /// What plays on the entry's grid tile, drawn at `target` size: the
-    /// core's animated preview, while it has one for the tile.
+    /// core's animated preview, while it has one for the tile (with UV rect
+    /// for GPU sprite sheets).
+    pub fn request_animation_frame_for_size(
+        &mut self,
+        ctx: &Context,
+        entry: &EntryRef<'_>,
+        target: egui::Vec2,
+    ) -> Option<AnimationFrame> {
+        if !entry.is_file() {
+            return None;
+        }
+        let edge = edge_of(target, ctx.pixels_per_point());
+        self.animation_texture(ctx, &entry.get_path(), edge)
+    }
+
+    /// What plays on the entry's grid tile, drawn at `target` size: the
+    /// texture handle for callers that do not step UVs.
+    #[cfg(test)]
     pub fn request_animation_for_size(
         &mut self,
         ctx: &Context,
         entry: &EntryRef<'_>,
         target: egui::Vec2,
     ) -> Option<TextureHandle> {
-        if !entry.is_file() {
-            return None;
-        }
-        let edge = edge_of(target, ctx.pixels_per_point());
-        self.animation_texture(ctx, &entry.get_path(), edge)
+        self.request_animation_frame_for_size(ctx, entry, target)
+            .map(|frame| frame.texture)
     }
 
     pub fn request_preview(&mut self, ctx: &Context, entry: &EntryRef<'_>) -> Preview {
@@ -851,9 +940,15 @@ impl AssetManager {
         let edge = edge_of(target, ctx.pixels_per_point());
         let path = entry.get_path();
         if kind.is_animated()
-            && let Some(texture) = self.animation_texture(ctx, &path, edge)
+            && let Some(frame) = self.animation_texture(ctx, &path, edge)
         {
-            return Preview::Ready(texture);
+            return if frame.uv
+                == egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+            {
+                Preview::Ready(frame.texture)
+            } else {
+                Preview::Sprite(frame)
+            };
         }
         if let Some(texture) = self.still_texture(&path, edge) {
             return Preview::Ready(texture);
@@ -871,14 +966,32 @@ impl AssetManager {
     }
 
     /// The frame on screen, without advancing or uploading another.
-    fn held_animated_preview(&mut self, key: &str) -> Option<TextureHandle> {
+    fn held_animated_preview(&mut self, key: &str) -> Option<AnimationFrame> {
         let animation = self.animations.get_mut(key)?;
         // Still in use, so `end_frame` must not release the texture.
         animation.last_used = Instant::now();
-        animation.texture.clone()
+        let texture = animation.texture.clone()?;
+        if let Some(spec) = animation.sprite {
+            let (u0, v0, u1, v1) = spec.uv_rect(animation.texture_frame.unwrap_or(0) as u32);
+            let cell_size = animation
+                .sprite_cell
+                .unwrap_or_else(|| texture.resolution_vec2());
+            Some(AnimationFrame {
+                texture,
+                uv: egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1)),
+                cell_size,
+            })
+        } else {
+            let cell_size = texture.resolution_vec2();
+            Some(AnimationFrame {
+                texture,
+                uv: egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                cell_size,
+            })
+        }
     }
 
-    fn render_animated_preview(&mut self, ctx: &Context, key: &str) -> Option<TextureHandle> {
+    fn render_animated_preview(&mut self, ctx: &Context, key: &str) -> Option<AnimationFrame> {
         let can_upload = self.frame_uploads < MAX_TEXTURES_PER_FRAME
             && (self.frame_uploads == 0 || self.upload_time < UPLOAD_BUDGET);
         let gpu_bytes: usize = self
@@ -889,12 +1002,33 @@ impl AssetManager {
             .sum();
         let animation = self.animations.get_mut(key)?;
         let (index, next_frame) = animation.current_frame();
-        if animation.frames.len() > 1 {
+        if animation.frame_count() > 1 {
             ctx.request_repaint_after(next_frame);
         }
+        // Fast path for GPU contact-strip sprite sheets: zero uploads, just UV math!
+        if let Some(spec) = animation.sprite {
+            let texture = animation.texture.clone()?;
+            animation.texture_frame = Some(index);
+            let (u0, v0, u1, v1) = spec.uv_rect(index as u32);
+            let cell_size = animation
+                .sprite_cell
+                .unwrap_or_else(|| texture.resolution_vec2());
+            return Some(AnimationFrame {
+                texture,
+                uv: egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1)),
+                cell_size,
+            });
+        }
         let frame = animation.frames.get(index)?;
+        let full_uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         if animation.texture_frame == Some(index) {
-            return animation.texture.clone();
+            let texture = animation.texture.clone()?;
+            let cell_size = texture.resolution_vec2();
+            return Some(AnimationFrame {
+                texture,
+                uv: full_uv,
+                cell_size,
+            });
         }
         let old_bytes = animation
             .texture
@@ -904,7 +1038,13 @@ impl AssetManager {
             || gpu_bytes.saturating_sub(old_bytes) + frame.byte_len() > MAX_ANIMATION_GPU_BYTES
         {
             ctx.request_repaint_after(Duration::from_millis(16));
-            return animation.texture.clone();
+            let texture = animation.texture.clone()?;
+            let cell_size = texture.resolution_vec2();
+            return Some(AnimationFrame {
+                texture,
+                uv: full_uv,
+                cell_size,
+            });
         }
         let started = Instant::now();
         let image = ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
@@ -917,7 +1057,13 @@ impl AssetManager {
         self.upload_time += started.elapsed();
         self.frame_uploads += 1;
         self.total_uploads += 1;
-        animation.texture.clone()
+        let texture = animation.texture.clone()?;
+        let cell_size = texture.resolution_vec2();
+        Some(AnimationFrame {
+            texture,
+            uv: full_uv,
+            cell_size,
+        })
     }
 
     fn request_file_icon_texture(
@@ -1331,6 +1477,63 @@ mod tests {
     }
 
     #[test]
+    fn sprite_sheet_plays_from_single_texture_with_uv_rects() {
+        let dir = std::env::temp_dir().join(format!("lwa_fm_sprite_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let sprite = dir.join("clip_strip_v1_2x2n4d250.jpg");
+        image::RgbImage::from_pixel(80, 40, image::Rgb([100, 150, 200]))
+            .save(&sprite)
+            .expect("write sprite");
+        let entry = crate::data::files::DirEntry::test_new("/virtual/clip.mp4");
+        let ctx = Context::default();
+        let mut assets = AssetManager::new();
+        assets.set_core_media(&media_map(
+            &entry.get_path(),
+            CoreMedia {
+                animations: vec![(160, sprite.to_string_lossy().into_owned())],
+                ..CoreMedia::default()
+            },
+        ));
+        let target = egui::Vec2::splat(120.0);
+        assets.begin_frame();
+        assert!(
+            assets
+                .request_animation_frame_for_size(&ctx, &entry.entry_ref(), target)
+                .is_none()
+        );
+        assets.wait_for_idle(&ctx);
+        let first = assets
+            .request_animation_frame_for_size(&ctx, &entry.entry_ref(), target)
+            .expect("sprite frame");
+        assert_eq!(first.cell_size, egui::vec2(40.0, 20.0));
+        assert_eq!(
+            first.uv,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(0.5, 0.5))
+        );
+        let key = sprite.to_string_lossy().into_owned();
+        let held = assets.animations.peek_mut(&key).expect("sprite held");
+        assert!(held.frames.is_empty(), "no per-frame RGBA clones kept");
+        held.started_at = Instant::now()
+            .checked_sub(Duration::from_millis(300))
+            .expect("past");
+        // Even with frame_uploads exhausted, UV stepping keeps playing!
+        assets.frame_uploads = MAX_TEXTURES_PER_FRAME;
+        let second = assets
+            .request_animation_frame_for_size(&ctx, &entry.entry_ref(), target)
+            .expect("second uv frame");
+        assert_eq!(second.texture.id(), first.texture.id());
+        assert_eq!(
+            second.uv,
+            egui::Rect::from_min_max(egui::pos2(0.5, 0.0), egui::pos2(1.0, 0.5))
+        );
+        assert!(matches!(
+            assets.request_preview_at_size(&ctx, &entry.entry_ref(), target),
+            Preview::Sprite(_)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_inspector_says_when_the_core_could_not_make_a_preview() {
         let entry = crate::data::files::DirEntry::test_new("/virtual/broken.png");
         let ctx = Context::default();
@@ -1467,7 +1670,7 @@ mod tests {
         let deferred = assets
             .render_animated_preview(&ctx, "preview")
             .expect("must retain visible frame");
-        assert_eq!(first.id(), deferred.id());
+        assert_eq!(first.texture.id(), deferred.texture.id());
         assert_eq!(
             assets
                 .animations
@@ -1480,7 +1683,7 @@ mod tests {
         let next = assets
             .render_animated_preview(&ctx, "preview")
             .expect("next frame");
-        assert_eq!(first.id(), next.id());
+        assert_eq!(first.texture.id(), next.texture.id());
         assert_eq!(
             assets
                 .animations

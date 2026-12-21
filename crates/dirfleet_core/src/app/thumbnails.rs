@@ -29,7 +29,9 @@ use crate::listing::kinds::{MediaKind, media_kind};
 use crate::listing::{DirEntryMetaData, EntryType};
 
 /// Still thumbnails asked for and not answered yet, at most.
-const IN_FLIGHT: usize = 8;
+/// Paired with the fast cache-hit lane and LIFO cold lane in `dirfleet_effects`,
+/// warm folders clear in fewer round-trips while cold decodes stay bounded.
+const IN_FLIGHT: usize = 24;
 /// Animated previews asked for and not answered yet, at most: each is long
 /// work, and must not hold up the stills of the rows in view.
 const IN_FLIGHT_ANIMATED: usize = 1;
@@ -47,6 +49,82 @@ const SCALE: u32 = 2;
 const GRID_TIERS: [u32; 4] = [160, 240, 360, 480];
 /// How long the pointer rests on a tile before it plays, as egui's.
 pub const HOVER_MILLIS: u64 = 250;
+
+/// Layout of a packed video overview sprite sheet encoded in its filename
+/// (`_strip_v1_{cols}x{rows}n{count}d{delay_ms}.jpg`).
+///
+/// Carrying the grid geometry in the filename keeps the cache file a plain
+/// JPEG with no extra sidecar and no FFI schema break: every shell can decode
+/// it once and step UV / layer rects purely on the GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpriteSheet {
+    pub cols: u32,
+    pub rows: u32,
+    pub count: u32,
+    pub delay_ms: u32,
+}
+
+impl SpriteSheet {
+    /// Grid dimensions (`cols`, `rows`) for `count` overview frames.
+    #[must_use]
+    pub const fn grid_for_count(count: u32) -> (u32, u32) {
+        match count {
+            0..=1 => (1, 1),
+            2..=4 => (2, 2),
+            5..=6 => (3, 2),
+            7..=9 => (3, 3),
+            _ => (4, 3),
+        }
+    }
+
+    /// Parses a sprite sheet layout from its file path or name.
+    #[must_use]
+    pub fn parse(path: &str) -> Option<Self> {
+        let stem = path
+            .strip_suffix(".jpg")
+            .or_else(|| path.strip_suffix(".JPG"))?;
+        let (_, spec) = stem.rsplit_once("_strip_v1_")?;
+        let (grid, rest) = spec.split_once('n')?;
+        let (cols_text, rows_text) = grid.split_once('x')?;
+        let (count_text, delay_text) = rest.split_once('d')?;
+        let cols: u32 = cols_text.parse().ok()?;
+        let rows: u32 = rows_text.parse().ok()?;
+        let count: u32 = count_text.parse().ok()?;
+        let delay_ms: u32 = delay_text.parse().ok()?;
+        (cols > 0 && rows > 0 && count > 0 && count <= cols.saturating_mul(rows) && delay_ms > 0)
+            .then_some(Self {
+                cols,
+                rows,
+                count,
+                delay_ms,
+            })
+    }
+
+    /// Normalized top-left-origin UV rectangle `(u0, v0, u1, v1)` for `index`.
+    #[must_use]
+    pub fn uv_rect(self, index: u32) -> (f32, f32, f32, f32) {
+        let clamped = index.min(self.count.saturating_sub(1));
+        let col = clamped % self.cols;
+        let row = clamped / self.cols;
+        let cols = self.cols as f32;
+        let rows = self.rows as f32;
+        (
+            col as f32 / cols,
+            row as f32 / rows,
+            (col + 1) as f32 / cols,
+            (row + 1) as f32 / rows,
+        )
+    }
+
+    /// Filename suffix carrying this layout.
+    #[must_use]
+    pub fn suffix(self) -> String {
+        format!(
+            "strip_v1_{}x{}n{}d{}.jpg",
+            self.cols, self.rows, self.count, self.delay_ms
+        )
+    }
+}
 
 /// Makes (or finds in the cache) the thumbnail of `path`, fitted to `edge`
 /// pixels.

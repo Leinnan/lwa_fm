@@ -7019,9 +7019,9 @@ fn only_a_few_thumbnails_are_made_at_once() {
     let app = DirFleet;
     let mut model = Model::default();
     let tab = window(&app, &mut model);
-    let entries: Vec<DirEntry> = (0..20).map(|i| media(&format!("{i:02}.png"), 1)).collect();
+    let entries: Vec<DirEntry> = (0..30).map(|i| media(&format!("{i:02}.png"), 1)).collect();
     let mut asked = open_media(&app, &mut model, tab, "/x", &entries);
-    assert_eq!(asked.requests.len(), 8);
+    assert_eq!(asked.requests.len(), 24);
     assert_eq!(
         asked.requests[0].operation.path, "/x/00.png",
         "from the top"
@@ -7029,7 +7029,7 @@ fn only_a_few_thumbnails_are_made_at_once() {
     let next = asked.answer(&app, &mut model, "/x/00.png", Some("/cache/00.png"));
     assert_eq!(
         next.paths(),
-        [("/x/08.png".to_owned(), thumbnails::LIST_EDGE)]
+        [("/x/24.png".to_owned(), thumbnails::LIST_EDGE)]
     );
 }
 

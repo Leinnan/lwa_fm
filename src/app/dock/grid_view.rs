@@ -450,32 +450,41 @@ impl MyTabViewer<'_> {
         let animated = entry_has_animated_preview(entry)
             .then(|| {
                 self.assets
-                    .request_animation_for_size(ui.ctx(), entry, area.size())
+                    .request_animation_frame_for_size(ui.ctx(), entry, area.size())
             })
-            .flatten()
-            .map(|texture| (texture, true));
-        let texture = animated.or_else(|| {
-            self.assets.request_entry_texture_for_size(
+            .flatten();
+        let (texture, uv, size, is_thumbnail) = if let Some(frame) = animated {
+            (frame.texture, frame.uv, frame.cell_size, true)
+        } else {
+            let Some((texture, is_thumbnail)) = self.assets.request_entry_texture_for_size(
                 entry,
                 area.size(),
                 ui.ctx().pixels_per_point(),
+            ) else {
+                // Not loaded yet: a quiet placeholder instead of a gap that pops.
+                if !ui.is_rect_visible(area) {
+                    return;
+                }
+                let side = area.width().min(area.height()) * 0.6;
+                let placeholder = egui::Rect::from_min_size(
+                    egui::pos2(area.center().x - side / 2.0, area.bottom() - side),
+                    Vec2::splat(side),
+                );
+                ui.painter()
+                    .rect_filled(placeholder, 6.0, ui.visuals().faint_bg_color);
+                return;
+            };
+            let size = texture.resolution_vec2();
+            (
+                texture,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                size,
+                is_thumbnail,
             )
-        });
+        };
         if !ui.is_rect_visible(area) {
             return;
         }
-        let Some((texture, is_thumbnail)) = texture else {
-            // Not loaded yet: a quiet placeholder instead of a gap that pops.
-            let side = area.width().min(area.height()) * 0.6;
-            let placeholder = egui::Rect::from_min_size(
-                egui::pos2(area.center().x - side / 2.0, area.bottom() - side),
-                Vec2::splat(side),
-            );
-            ui.painter()
-                .rect_filled(placeholder, 6.0, ui.visuals().faint_bg_color);
-            return;
-        };
-        let size = texture.resolution_vec2();
         let scale = (area.width() / size.x).min(area.height() / size.y);
         let shown = size * scale;
         let rect = egui::Rect::from_min_size(
@@ -485,6 +494,7 @@ impl MyTabViewer<'_> {
         if is_thumbnail {
             // Pictures get a frame so light ones don't melt into the background.
             egui::Image::new(&texture)
+                .uv(uv)
                 .corner_radius(4.0)
                 .paint_at(ui, rect);
             ui.painter().rect_stroke(

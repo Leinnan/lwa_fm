@@ -155,8 +155,8 @@ pub use tags::{
     ListTagged, TagColor, TagDef, TagDraftView, TagOp, TagPlaceView, TagView, Tagged, TaggedListing,
 };
 pub use thumbnails::{
-    ForgetThumbnails, LIST_EDGE, MediaNotice, MediaNotices, PREVIEW_EDGE, PreviewState, Thumbnail,
-    ThumbnailKey, ThumbnailOutcome, grid_edge_for,
+    ForgetThumbnails, LIST_EDGE, MediaNotice, MediaNotices, PREVIEW_EDGE, PreviewState,
+    SpriteSheet, Thumbnail, ThumbnailKey, ThumbnailOutcome, grid_edge_for,
 };
 pub use toasts::{ToastKind, ToastView};
 pub use trash::{ListTrash, TRASH_VIEW, TrashDone, TrashInfo, TrashOp};

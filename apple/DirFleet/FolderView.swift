@@ -197,36 +197,265 @@ private struct FolderRows: NSViewRepresentable {
     }
 }
 
-/// A video's or GIF's frames as an animated GIF the core made, playing on a
-/// loop; SwiftUI's `Image` shows only the first frame.
-struct AnimatedImage: NSViewRepresentable {
-    let file: String
+/// Layout of a contact-strip JPEG sprite sheet encoded in its filename
+/// (`_strip_v1_{cols}x{rows}n{count}d{delay}.jpg`).
+struct SpriteSpec: Equatable {
+    let cols: Int
+    let rows: Int
+    let count: Int
+    let delayMs: Int
 
-    func makeNSView(context _: Context) -> NSImageView {
-        let view = NSImageView()
-        view.animates = true
-        view.imageScaling = .scaleProportionallyUpOrDown
-        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-        return view
+    static func parse(_ path: String) -> SpriteSpec? {
+        let lower = path.lowercased()
+        let stem: Substring
+        if lower.hasSuffix(".jpg") {
+            stem = path.dropLast(4)
+        } else {
+            return nil
+        }
+        guard let range = stem.range(of: "_strip_v1_", options: .backwards) else { return nil }
+        let spec = stem[range.upperBound...]
+        guard let nIdx = spec.firstIndex(of: "n"),
+              let xIdx = spec[..<nIdx].firstIndex(of: "x"),
+              let dIdx = spec[spec.index(after: nIdx)...].firstIndex(of: "d"),
+              let cols = Int(spec[..<xIdx]),
+              let rows = Int(spec[spec.index(after: xIdx)..<nIdx]),
+              let count = Int(spec[spec.index(after: nIdx)..<dIdx]),
+              let delayMs = Int(spec[spec.index(after: dIdx)...]),
+              cols > 0, rows > 0, count > 0, count <= cols * rows, delayMs > 0
+        else { return nil }
+        return SpriteSpec(cols: cols, rows: rows, count: count, delayMs: delayMs)
     }
 
-    func updateNSView(_ view: NSImageView, context: Context) {
-        guard context.coordinator.file != file else { return }
-        context.coordinator.file = file
-        let file = file
-        // Read off the main thread; the frames decode as they play.
-        Task {
-            let data = await Task.detached(priority: .userInitiated) { try? Data(contentsOf: URL(fileURLWithPath: file)) }.value
-            if context.coordinator.file == file, let data {
-                view.image = NSImage(data: data)
+    /// `CALayer.contentsRect` for `index` on macOS (bottom-left unit origin,
+    /// matching JPEGs whose row 0 is at the top).
+    func contentsRect(for index: Int) -> CGRect {
+        let clamped = max(0, min(index, count - 1))
+        let col = clamped % cols
+        let row = clamped / cols
+        let w = 1.0 / CGFloat(cols)
+        let h = 1.0 / CGFloat(rows)
+        return CGRect(x: CGFloat(col) * w, y: CGFloat(rows - 1 - row) * h, width: w, height: h)
+    }
+
+    /// Aspect ratio (`width / height`) of one cell inside `image`.
+    func cellAspect(of image: CGImage) -> CGFloat {
+        let cw = CGFloat(image.width) / CGFloat(cols)
+        let ch = CGFloat(image.height) / CGFloat(rows)
+        return ch > 0 ? cw / ch : 1
+    }
+}
+
+/// Plays either a GPU contact-strip JPEG sprite sheet (zero CPU stepping via
+/// `CALayer.contentsRect`, cached in `ThumbnailLoader.shared`, supports live
+/// horizontal hover scrubbing) or falls back to `NSImageView` for GIFs.
+@MainActor
+final class PreviewPlayerView: NSView {
+    private static let gifCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 32
+        return cache
+    }()
+
+    private let spriteLayer = CALayer()
+    private let gifView = NSImageView()
+    private var file: String?
+    private var spec: SpriteSpec?
+    private var image: CGImage?
+    private var ticket: ThumbnailLoader.Ticket?
+    private var timer: Timer?
+    private var frameIndex = 0
+    private var scrubIndex: Int?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        spriteLayer.contentsGravity = .resize
+        spriteLayer.masksToBounds = true
+        spriteLayer.isHidden = true
+        layer?.addSublayer(spriteLayer)
+
+        gifView.animates = true
+        gifView.imageScaling = .scaleProportionallyUpOrDown
+        gifView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        gifView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        gifView.isHidden = true
+        addSubview(gifView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) { fatalError("made in code") }
+
+    override func layout() {
+        super.layout()
+        gifView.frame = bounds
+        layoutSpriteLayer()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            stopTimer()
+        } else if spec != nil, image != nil, scrubIndex == nil {
+            startTimer()
+        }
+    }
+
+    func show(file newFile: String?) {
+        guard file != newFile else { return }
+        stop()
+        file = newFile
+        guard let newFile, !newFile.isEmpty else { return }
+        if let parsed = SpriteSpec.parse(newFile) {
+            spec = parsed
+            frameIndex = 0
+            if let cached = ThumbnailLoader.shared.cached(newFile) {
+                displaySprite(cached)
+            } else {
+                ticket = ThumbnailLoader.shared.load(newFile) { [weak self] loaded in
+                    guard let self, self.file == newFile, let loaded else { return }
+                    self.displaySprite(loaded)
+                }
+            }
+        } else if let cached = Self.gifCache.object(forKey: newFile as NSString) {
+            gifView.image = cached
+            gifView.isHidden = false
+        } else {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let data = try? Data(contentsOf: URL(fileURLWithPath: newFile)),
+                      let image = NSImage(data: data) else { return }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        Self.gifCache.setObject(image, forKey: newFile as NSString)
+                        guard let self, self.file == newFile else { return }
+                        self.gifView.image = image
+                        self.gifView.isHidden = false
+                    }
+                }
             }
         }
     }
 
+    /// Scrubs the playing sprite sheet to normalized `[0..1]` horizontal position.
+    /// Pass `nil` to resume timed overview playback.
+    func setScrubProgress(_ progress: CGFloat?) {
+        guard let spec, image != nil else { return }
+        guard let progress else {
+            if scrubIndex != nil {
+                scrubIndex = nil
+                startTimer()
+            }
+            return
+        }
+        let clamped = max(0, min(progress, 0.9999))
+        let target = Int(clamped * CGFloat(spec.count))
+        guard scrubIndex != target else { return }
+        scrubIndex = target
+        stopTimer()
+        frameIndex = target
+        applyFrame()
+    }
+
+    func stop() {
+        stopTimer()
+        if let ticket { ThumbnailLoader.shared.cancel(ticket) }
+        ticket = nil
+        file = nil
+        spec = nil
+        image = nil
+        scrubIndex = nil
+        frameIndex = 0
+        spriteLayer.contents = nil
+        spriteLayer.isHidden = true
+        gifView.image = nil
+        gifView.isHidden = true
+    }
+
+    private func displaySprite(_ loaded: CGImage) {
+        image = loaded
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        spriteLayer.contents = loaded
+        spriteLayer.isHidden = false
+        layoutSpriteLayer()
+        applyFrame()
+        CATransaction.commit()
+        if scrubIndex == nil, window != nil {
+            startTimer()
+        }
+    }
+
+    private func layoutSpriteLayer() {
+        guard let spec, let image, bounds.width > 0, bounds.height > 0 else {
+            spriteLayer.frame = bounds
+            return
+        }
+        let aspect = spec.cellAspect(of: image)
+        var w = bounds.width
+        var h = w / aspect
+        if h > bounds.height {
+            h = bounds.height
+            w = h * aspect
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        spriteLayer.frame = CGRect(
+            x: (bounds.width - w) / 2,
+            y: (bounds.height - h) / 2,
+            width: w,
+            height: h
+        )
+        CATransaction.commit()
+    }
+
+    private func applyFrame() {
+        guard let spec else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        spriteLayer.contentsRect = spec.contentsRect(for: frameIndex)
+        CATransaction.commit()
+    }
+
+    private func startTimer() {
+        stopTimer()
+        guard let spec, spec.count > 1 else { return }
+        let interval = Double(spec.delayMs) / 1000.0
+        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let spec = self.spec else { return }
+                self.frameIndex = (self.frameIndex + 1) % spec.count
+                self.applyFrame()
+            }
+        }
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+}
+
+/// A video's or GIF's preview: GPU contact-strip sprite sheet for videos,
+/// or animated GIF fallback, playing on a loop.
+struct AnimatedImage: NSViewRepresentable {
+    let file: String
+
+    func makeNSView(context _: Context) -> PreviewPlayerView {
+        PreviewPlayerView()
+    }
+
+    func updateNSView(_ view: PreviewPlayerView, context: Context) {
+        guard context.coordinator.file != file else { return }
+        context.coordinator.file = file
+        view.show(file: file)
+    }
+
+    static func dismantleNSView(_ view: PreviewPlayerView, coordinator _: Shown) {
+        view.stop()
+    }
+
     func makeCoordinator() -> Shown { Shown() }
 
-    /// The file the view shows, so it is read only when it changes.
     final class Shown {
         var file: String?
     }

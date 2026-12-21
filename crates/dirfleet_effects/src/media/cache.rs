@@ -13,7 +13,7 @@ use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 static RECENCY: LazyLock<Mutex<LruCache<PathBuf, SystemTime>>> = LazyLock::new(|| {
@@ -35,9 +35,10 @@ const MAINTENANCE_AFTER_BYTES: u64 = 16 * 1024 * 1024;
 /// Entries used this recently are never evicted: a shell may still be
 /// drawing them from the path it was given.
 const IN_USE: Duration = Duration::from_mins(15);
-/// The generation in entry names, and the overview bundles' own.
+/// The generation in entry names, the overview bundles', and sprite sheets'.
 const GENERATION: &str = "v8";
 const OVERVIEW_GENERATION: &str = "overview_v9";
+const SPRITE_GENERATION: &str = "strip_v1_";
 
 fn recency() -> std::sync::MutexGuard<'static, LruCache<PathBuf, SystemTime>> {
     RECENCY.lock().unwrap_or_else(PoisonError::into_inner)
@@ -162,7 +163,14 @@ fn current_entry(name: &str) -> Option<(&str, &str)> {
         .is_some_and(|rest| rest.starts_with(['.', '_']))
         || generation
             .strip_prefix(OVERVIEW_GENERATION)
-            .is_some_and(|rest| rest.starts_with('.'));
+            .is_some_and(|rest| rest.starts_with('.'))
+        || generation
+            .strip_prefix(SPRITE_GENERATION)
+            .is_some_and(|rest| {
+                Path::new(rest)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg"))
+            });
     (separators && hex(source) && hex(version) && hex(entry) && generation_ok)
         .then_some((source, version))
 }
@@ -307,16 +315,24 @@ fn evict(
 /// Create a cache shard directory at most once per process instead of a
 /// `create_dir_all` per thumbnail request.
 pub fn ensure_shard(prefix: &str) -> PathBuf {
-    static CREATED: LazyLock<Mutex<std::collections::HashSet<String>>> =
-        LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+    static CREATED: LazyLock<RwLock<std::collections::HashSet<String>>> =
+        LazyLock::new(|| RwLock::new(std::collections::HashSet::new()));
     let shard_name = &prefix[..2];
     let shard = thumbnail_cache_dir().join(shard_name);
-    let mut created = CREATED.lock().unwrap_or_else(PoisonError::into_inner);
+    if CREATED
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(shard_name)
+    {
+        return shard;
+    }
+    let mut created = CREATED.write().unwrap_or_else(PoisonError::into_inner);
     // Only success is remembered, so a cache folder deleted while the app
     // runs is created again on the next write.
     if !created.contains(shard_name) && fs::create_dir_all(&shard).is_ok() {
         created.insert(shard_name.to_owned());
     }
+    drop(created);
     shard
 }
 
@@ -458,9 +474,15 @@ pub fn thumbnail_cache_base_dir() -> PathBuf {
     super::dirs().cache
 }
 
-/// Whether any pixel is not fully opaque.
+/// Whether any pixel is not fully opaque (in-place without cloning buffers).
 pub fn has_transparency(image: &image::DynamicImage) -> bool {
-    image.color().has_alpha() && image.to_rgba8().pixels().any(|pixel| pixel.0[3] < u8::MAX)
+    match image {
+        image::DynamicImage::ImageRgba8(buf) => buf.pixels().any(|pixel| pixel.0[3] < u8::MAX),
+        image::DynamicImage::ImageLumaA8(buf) => buf.pixels().any(|pixel| pixel.0[1] < u8::MAX),
+        image::DynamicImage::ImageRgba16(buf) => buf.pixels().any(|pixel| pixel.0[3] < u16::MAX),
+        image::DynamicImage::ImageLumaA16(buf) => buf.pixels().any(|pixel| pixel.0[1] < u16::MAX),
+        other => other.color().has_alpha() && other.to_rgba8().pixels().any(|p| p.0[3] < u8::MAX),
+    }
 }
 
 /// Encodes a thumbnail for the cache: JPEG when fully opaque (small, fast),
@@ -678,6 +700,7 @@ mod tests {
             "v8.shell.jpg",
             "v8_still_t10.jpg",
             "v8_playing.gif",
+            "strip_v1_4x3n12d250.jpg",
             "overview_v9.bin",
         ] {
             assert!(

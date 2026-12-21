@@ -541,4 +541,21 @@ final class ThumbnailLoaderTests: XCTestCase {
         XCTAssertNil(loader.cached("dropped"))
         XCTAssertEqual(loader.outstanding, 0)
     }
+
+    func testSpriteSpecParsesAndComputesTopLeftRowMajorContentsRect() {
+        let spec = SpriteSpec.parse("/cache/ab/abc_123_def_strip_v1_4x3n12d250.jpg")
+        XCTAssertEqual(spec, SpriteSpec(cols: 4, rows: 3, count: 12, delayMs: 250))
+        XCTAssertNil(SpriteSpec.parse("/cache/ab/plain.jpg"))
+        XCTAssertNil(SpriteSpec.parse("/cache/ab/anim_playing.gif"))
+        if let spec {
+            let first = spec.contentsRect(for: 0)
+            XCTAssertEqual(first.origin.x, 0.0, accuracy: 0.0001)
+            XCTAssertEqual(first.origin.y, 2.0 / 3.0, accuracy: 0.0001)
+            XCTAssertEqual(first.width, 0.25, accuracy: 0.0001)
+            XCTAssertEqual(first.height, 1.0 / 3.0, accuracy: 0.0001)
+            let last = spec.contentsRect(for: 11)
+            XCTAssertEqual(last.origin.x, 0.75, accuracy: 0.0001)
+            XCTAssertEqual(last.origin.y, 0.0, accuracy: 0.0001)
+        }
+    }
 }

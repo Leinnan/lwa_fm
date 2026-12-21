@@ -216,6 +216,16 @@ pub(super) fn render_preview(
                     .max_size(target),
             );
         }
+        Preview::Sprite(frame) => {
+            let scale = (target.x / frame.cell_size.x)
+                .min(target.y / frame.cell_size.y)
+                .min(1.0);
+            ui.add(
+                egui::Image::new(&frame.texture)
+                    .uv(frame.uv)
+                    .fit_to_exact_size(frame.cell_size * scale),
+            );
+        }
         Preview::Pending => {
             ui.spinner();
             ui.weak("Loading preview…");

@@ -57,9 +57,10 @@ final class FileGridView: NSView, NSDraggingSource, NSViewToolTipOwner, NSUserIn
     private var pressed: (index: UInt32?, point: NSPoint, waiting: Bool, dragged: Bool)?
     /// The folder tile a drop would go into.
     private var dropRow: UInt32?
-    /// Plays the one tile whose preview plays.
-    private let player = NSImageView()
+    /// Plays the one tile whose preview plays (GPU sprite sheet or GIF fallback).
+    private let player = PreviewPlayerView()
     private var playing: String?
+    private var playingRow: UInt32?
     /// The group headings drawn, by group.
     private var headingLabels: [Int: NSTextField] = [:]
 
@@ -67,8 +68,6 @@ final class FileGridView: NSView, NSDraggingSource, NSViewToolTipOwner, NSUserIn
         self.owner = owner
         super.init(frame: .zero)
         registerForDraggedTypes([.fileURL])
-        player.animates = true
-        player.imageScaling = .scaleProportionallyUpOrDown
         player.isHidden = true
         addSubview(player)
     }
@@ -267,27 +266,20 @@ final class FileGridView: NSView, NSDraggingSource, NSViewToolTipOwner, NSUserIn
         guard let file else {
             if !player.isHidden {
                 player.isHidden = true
-                player.image = nil
+                player.stop()
                 playing = nil
+                playingRow = nil
             }
             return
         }
         let origin = placement.origin(of: at)
         let frame = NSRect(x: origin.x + (placement.tile.width - icon) / 2, y: origin.y + TileView.top, width: icon, height: icon)
         if player.frame != frame { player.frame = frame }
+        player.isHidden = false
+        playingRow = at
         guard playing != file else { return }
         playing = file
-        // Read off the main thread; the frames decode as they play.
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let data = try? Data(contentsOf: URL(fileURLWithPath: file))
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    guard let self, self.playing == file, let data else { return }
-                    self.player.image = NSImage(data: data)
-                    self.player.isHidden = false
-                }
-            }
-        }
+        player.show(file: file)
     }
 
     fileprivate func nameFrame(of row: UInt32) -> NSRect? {
@@ -332,11 +324,24 @@ final class FileGridView: NSView, NSDraggingSource, NSViewToolTipOwner, NSUserIn
 
     override func mouseMoved(with event: NSEvent) {
         inside = true
-        pointer(at: convert(event.locationInWindow, from: nil))
+        let point = convert(event.locationInWindow, from: nil)
+        pointer(at: point)
+        // Live horizontal hover-scrubbing when moving over a playing sprite sheet!
+        if !player.isHidden, let playingRow, hovered == playingRow, player.frame.width > 0 {
+            let localX = point.x - player.frame.minX
+            if localX >= 0, localX <= player.frame.width {
+                player.setScrubProgress(localX / player.frame.width)
+            } else {
+                player.setScrubProgress(nil)
+            }
+        } else {
+            player.setScrubProgress(nil)
+        }
     }
 
     override func mouseExited(with _: NSEvent) {
         inside = false
+        player.setScrubProgress(nil)
         hover(nil)
     }
 
