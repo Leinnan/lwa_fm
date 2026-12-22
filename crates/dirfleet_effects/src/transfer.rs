@@ -789,6 +789,8 @@ pub fn run(
         undo: None,
         affected_dirs: run.affected,
         created: run.created,
+        deleted: Vec::new(),
+        replaced: Vec::new(),
         trash_changed: false,
         needs_password: None,
     }

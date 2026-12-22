@@ -199,10 +199,7 @@ impl EntryMenu<'_, '_> {
                 .schedule(ui.ctx());
                 ui.close();
             }
-            if self
-                .paths
-                .iter()
-                .any(|path| crate::app::open_history::get(path).is_some())
+            if crate::app::open_history::has_any(self.paths)
                 && ui.button("Remove from open history").clicked()
             {
                 crate::app::open_history::forget(ui.ctx(), self.paths.iter().map(PathBuf::as_path));

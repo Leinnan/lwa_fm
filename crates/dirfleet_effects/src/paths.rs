@@ -91,6 +91,55 @@ pub fn canonical_string(path: &Path) -> String {
     canonical_form(path).to_string_lossy().into_owned()
 }
 
+/// On macOS `/var`, `/tmp` and `/etc` are links into `/private`: a folder
+/// opened by one name is listed by the other.
+#[must_use]
+pub fn without_private(form: String) -> String {
+    for linked in ["/var", "/tmp", "/etc"] {
+        if let Some(rest) = form.strip_prefix("/private").filter(|rest| {
+            rest.strip_prefix(linked)
+                .is_some_and(|after| after.is_empty() || after.starts_with('/'))
+        }) {
+            return rest.to_owned();
+        }
+    }
+    form
+}
+
+/// A path written one way, to tell whether two spellings name one item:
+/// as listings write folders, and without regard to case where disks have
+/// none. Syscall-free for local paths.
+#[must_use]
+pub fn normalized_key(path: &str) -> String {
+    if dirfleet_core::location::Location::parse(path)
+        .as_local()
+        .is_none()
+    {
+        return path.to_owned();
+    }
+    // The long-path prefix is no part of the path.
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let form = canonical_string(Path::new(path));
+    if cfg!(windows) {
+        form.to_lowercase()
+    } else if cfg!(target_os = "macos") {
+        without_private(form)
+    } else {
+        form
+    }
+}
+
+/// A single path component (file or folder name) normalized for lookup
+/// matching [`normalized_key`].
+#[must_use]
+pub fn normalized_name(name: &str) -> String {
+    if cfg!(windows) {
+        name.to_lowercase()
+    } else {
+        name.to_owned()
+    }
+}
+
 /// The form the shells keep a path in: [`canonical_form`], except that on
 /// Windows a path with no drive or UNC prefix is left as written (a virtual
 /// root a test made, or a path relative to the current folder).

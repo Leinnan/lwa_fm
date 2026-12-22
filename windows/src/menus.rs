@@ -278,8 +278,13 @@ impl Context<'_> {
             self.command(CommandId::SelectSameExtension),
             self.command(CommandId::ShowInFinder),
             self.command(CommandId::GetInfo),
-            Self::send("Remove from Open History", Event::ForgetOpened { tab }),
         ]);
+        if !self.tab.in_trash && self.tab.rows.iter().any(|row| row.selected && !row.is_dir) {
+            entries.push(Self::send(
+                "Remove from Open History",
+                Event::ForgetOpened { tab },
+            ));
+        }
         if !self.tab.plugin_actions.is_empty() {
             entries.push(Entry::Separator);
             entries.extend(self.tab.plugin_actions.iter().map(|action| {

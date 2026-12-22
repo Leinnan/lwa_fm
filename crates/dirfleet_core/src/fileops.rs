@@ -350,6 +350,10 @@ pub struct Outcome {
     pub affected_dirs: Vec<PathBuf>,
     /// New items, e.g. the folder made by "New folder" or pasted copies.
     pub created: Vec<PathBuf>,
+    /// Items permanently deleted.
+    pub deleted: Vec<PathBuf>,
+    /// Moves that replaced an existing target, as `(from, to)`.
+    pub replaced: Vec<(PathBuf, PathBuf)>,
     /// The Recycle Bin's contents may have changed.
     pub trash_changed: bool,
     /// Every file it copied was read back and found the same as its

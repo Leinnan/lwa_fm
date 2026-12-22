@@ -148,6 +148,9 @@ pub struct Ordered {
     pub order: Vec<u32>,
     /// The view the order is for.
     pub view: ListView,
+    /// `(times opened, last opened)` per entry from the open history;
+    /// empty when nothing was ever opened.
+    pub opened: Arc<Vec<(u32, u32)>>,
 }
 
 /// Orders compare by the listing they belong to, which is shared, never rebuilt equal.

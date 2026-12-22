@@ -799,7 +799,7 @@ impl App {
     /// Keeps a finished operation for the Activity list, and moves what
     /// egui keeps by path along with what it renamed or moved. The core
     /// says how it went, reads the folders again and selects what it made.
-    fn finish_file_op(&mut self, ctx: &egui::Context, outcome: &Outcome) {
+    fn finish_file_op(&mut self, _ctx: &egui::Context, outcome: &Outcome) {
         self.file_ops.finished.push_back(FinishedOp {
             message: outcome.description.clone(),
             errors: outcome.errors.clone(),
@@ -810,14 +810,13 @@ impl App {
             self.file_ops.finished.pop_front();
         }
         match &outcome.undo {
-            // The undo renames back: from the new name to the old one.
+            // The core already moves open history for renames/moves on the
+            // shared OpenHistory; only thumbnail choices need updating here.
             Some(crate::fileops::Undo::Rename { from, to }) => {
-                crate::app::open_history::rename(ctx, to, from);
                 crate::app::thumbnail_choice::rename(to, from);
             }
             Some(crate::fileops::Undo::Moves(pairs)) => {
                 for (now, was) in pairs {
-                    crate::app::open_history::rename(ctx, was, now);
                     crate::app::thumbnail_choice::rename(was, now);
                 }
             }

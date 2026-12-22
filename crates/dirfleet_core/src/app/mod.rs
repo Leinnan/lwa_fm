@@ -439,10 +439,11 @@ impl Tab {
         }
     }
 
-    /// Listed, and sorted by when items were last opened or filtered by it.
+    /// Listed, and sorted by when items were last opened (or times opened,
+    /// which breaks ties by recency) or filtered by it.
     fn shows_by_opening(&self) -> bool {
         self.generation != 0
-            && (self.view.sort == Sort::Accessed
+            && (matches!(self.view.sort, Sort::Accessed | Sort::MostOpened)
                 || self.search.as_ref().is_some_and(|search| {
                     search
                         .effective_chips()
@@ -1388,6 +1389,7 @@ impl DirFleet {
             return Command::done();
         }
         let kept = state.keep_selection();
+        state.opened = output.opened;
         state.set_order(output.order, now);
         state.restore_selection(&kept);
         // The view or search changed again while this order was made.

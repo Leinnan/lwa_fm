@@ -1565,22 +1565,34 @@ impl DirFleet {
         )
     }
 
-    /// Open counts and chosen thumbnails follow renamed and moved items, as
-    /// egui's do; before the folders are read again.
-    fn follow_renames(model: &Model, outcome: &Outcome) -> Command<Effect, Event> {
+    /// Open counts and chosen thumbnails follow renamed, moved, replaced,
+    /// and permanently deleted items.
+    pub(super) fn follow_renames(model: &Model, outcome: &Outcome) -> Command<Effect, Event> {
         let text = |path: &Path| path.to_string_lossy().into_owned();
-        let renamed: Vec<(String, String)> = match &outcome.undo {
+        let mut renamed: Vec<(String, String)> = match &outcome.undo {
             // The undo renames back: from the new name to the old one.
             Some(Undo::Rename { from, to }) => vec![(text(to), text(from))],
             Some(Undo::Moves(pairs)) => pairs
                 .iter()
                 .map(|(now, was)| (text(was), text(now)))
                 .collect(),
-            _ => return Command::done(),
+            _ => Vec::new(),
         };
-        Self::history(OpenHistoryOp::Rename(renamed.clone()))
-            .and(Self::rename_tagged(model, renamed.clone()))
-            .and(Self::rename_choices(renamed))
+        for (from, to) in &outcome.replaced {
+            renamed.push((text(from), text(to)));
+        }
+        let mut command = Command::done();
+        if !renamed.is_empty() {
+            command = command
+                .and(Self::history(OpenHistoryOp::Rename(renamed.clone())))
+                .and(Self::rename_tagged(model, renamed.clone()))
+                .and(Self::rename_choices(renamed));
+        }
+        if !outcome.deleted.is_empty() {
+            let deleted: Vec<String> = outcome.deleted.iter().map(|p| text(p)).collect();
+            command = command.and(Self::history(OpenHistoryOp::Forget(deleted)));
+        }
+        command
     }
 }
 
@@ -1629,11 +1641,14 @@ impl DirFleet {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
         {
-            return Command::request_from_shell(super::SystemOp::OpenWith {
-                app: dst.to_string_lossy().into_owned(),
+            return Self::system_opening(
+                model,
+                super::SystemOp::OpenWith {
+                    app: dst.to_string_lossy().into_owned(),
+                    paths: paths.clone(),
+                },
                 paths,
-            })
-            .then_send(|done| Event::SystemDone { done });
+            );
         }
         let srcs: Vec<PathBuf> = paths
             .into_iter()

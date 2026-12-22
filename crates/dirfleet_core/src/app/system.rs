@@ -203,6 +203,19 @@ impl DirFleet {
         Command::request_from_shell(op).then_send(|done| Event::SystemDone { done })
     }
 
+    /// Runs a file-opening `SystemOp`, recording `paths` in open history
+    /// only after the launch succeeds.
+    pub(super) fn system_opening(
+        model: &Model,
+        op: SystemOp,
+        paths: Vec<String>,
+    ) -> Command<Effect, Event> {
+        if !model.settings.track_open_history || paths.is_empty() {
+            return Self::system(op);
+        }
+        Command::request_from_shell(op).then_send(move |done| Event::OpenDone { paths, done })
+    }
+
     /// Opens the row: a folder is browsed into, anything else (packages
     /// too) opens in its app.
     pub(super) fn open_row(model: &Model, tab: u32, row: u32) -> Command<Effect, Event> {
@@ -212,8 +225,9 @@ impl DirFleet {
         match state.opening(row as usize, model.settings.browse_archives) {
             None => Command::done(),
             Some(Opening::Browse(path)) => Command::event(Event::Navigate { tab, path }),
-            Some(Opening::Open(path)) => Self::system(state.file_open_op(vec![path.clone()]))
-                .and(Self::record_opens(model, tab, vec![path])),
+            Some(Opening::Open(path)) => {
+                Self::system_opening(model, state.file_open_op(vec![path.clone()]), vec![path])
+            }
             Some(Opening::OpenElsewhere(location)) => Self::open_elsewhere(location),
         }
     }
@@ -239,8 +253,7 @@ impl DirFleet {
         let open_files = if files.is_empty() {
             Command::done()
         } else {
-            Self::system(state.file_open_op(files.clone()))
-                .and(Self::record_opens(model, tab, files))
+            Self::system_opening(model, state.file_open_op(files.clone()), files)
         };
         let open_files = open_files.and(Command::all(
             elsewhere.into_iter().map(Self::open_elsewhere),
@@ -266,17 +279,95 @@ impl DirFleet {
         open_files.and(browse)
     }
 
+    /// Runs an open-history operation in order on the shell's worker and
+    /// reorders affected tabs once it finishes (no disk re-read or re-scan).
     pub(super) fn history(op: OpenHistoryOp) -> Command<Effect, Event> {
-        Command::notify_shell(op).into()
+        let affected = match &op {
+            OpenHistoryOp::Record(paths) | OpenHistoryOp::Forget(paths) => Some(paths.clone()),
+            OpenHistoryOp::Rename(pairs) => Some(
+                pairs
+                    .iter()
+                    .flat_map(|(from, to)| [from.clone(), to.clone()])
+                    .collect(),
+            ),
+            OpenHistoryOp::Clear => None,
+        };
+        Command::request_from_shell(op).then_send(move |()| Event::HistoryChanged { affected })
     }
 
-    /// Counts the opens, when the settings say to, and reads the tab again
-    /// so its Opened and Opens columns follow.
-    fn record_opens(model: &Model, tab: u32, paths: Vec<String>) -> Command<Effect, Event> {
-        if !model.settings.track_open_history {
+    /// Counts the opens when the settings say to.
+    fn record_opens(model: &Model, paths: Vec<String>) -> Command<Effect, Event> {
+        if !model.settings.track_open_history || paths.is_empty() {
             return Command::done();
         }
-        Self::history(OpenHistoryOp::Record(paths)).and(Command::event(Event::Refresh { tab }))
+        Self::history(OpenHistoryOp::Record(paths))
+    }
+
+    /// Reorders loaded tabs affected by an open-history mutation without
+    /// flashing a loading spinner or re-running folder reads/scans.
+    fn reorder_for_history(model: &Model, affected: Option<&[String]>) -> Command<Effect, Event> {
+        let norm = |path: &str| {
+            let p = path.strip_prefix(r"\\?\").unwrap_or(path);
+            let p = if cfg!(target_os = "macos") {
+                ["/var", "/tmp", "/etc"]
+                    .iter()
+                    .find_map(|linked| {
+                        p.strip_prefix("/private").filter(|rest| {
+                            rest.strip_prefix(linked)
+                                .is_some_and(|after| after.is_empty() || after.starts_with('/'))
+                        })
+                    })
+                    .unwrap_or(p)
+            } else {
+                p
+            };
+            if cfg!(windows) {
+                p.to_lowercase()
+            } else {
+                p.to_owned()
+            }
+        };
+        let affected_keys: Option<Vec<String>> =
+            affected.map(|paths| paths.iter().map(|p| norm(p)).collect());
+        let parent_keys: Option<Vec<String>> = affected.map(|paths| {
+            paths
+                .iter()
+                .filter_map(|p| Path::new(p).parent())
+                .map(|parent| norm(&parent.to_string_lossy()))
+                .collect()
+        });
+        let commands: Vec<_> = model
+            .tabs
+            .iter()
+            .filter(|(_, tab)| {
+                if tab.generation == 0 || tab.trash || tab.listing.is_empty() || tab.reading {
+                    return false;
+                }
+                let (Some(keys), Some(parents)) = (&affected_keys, &parent_keys) else {
+                    return true;
+                };
+                tab.listing.dirs().iter().any(|dir| {
+                    let dir_key = norm(dir.as_ref());
+                    let dir_path = Path::new(&dir_key);
+                    parents.iter().any(|parent| parent == &dir_key)
+                        || keys
+                            .iter()
+                            .any(|key| dir_path.starts_with(Path::new(key)))
+                })
+            })
+            .map(|(id, tab)| {
+                let tab_num = id.number();
+                Command::request_from_shell(super::OrderListing {
+                    listing: std::sync::Arc::clone(&tab.listing),
+                    view: tab.list_view(),
+                })
+                .then_send(move |output| Event::Ordered {
+                    tab: tab_num,
+                    output,
+                })
+            })
+            .collect();
+        Command::all(commands)
     }
 
     /// The events that hand things to the system.
@@ -342,7 +433,14 @@ impl DirFleet {
             Event::AppPicked {
                 paths,
                 output: PickFolderOutput::Picked(app),
-            } => Self::system(SystemOp::OpenWith { app, paths }),
+            } => Self::system_opening(
+                model,
+                SystemOp::OpenWith {
+                    app,
+                    paths: paths.clone(),
+                },
+                paths,
+            ),
             Event::RevealPath { path } => Self::system(SystemOp::Reveal(vec![path])),
             Event::OpenInFileManager { path } => Self::system(SystemOp::OpenFolder(path)),
             Event::OpenTerminalAt { path } => Self::system(SystemOp::Terminal {
@@ -359,17 +457,18 @@ impl DirFleet {
                     return Command::done();
                 }
                 Self::history(OpenHistoryOp::Forget(paths))
-                    .and(Command::event(Event::Refresh { tab }))
             }
-            Event::ClearOpenHistory => {
-                // Tabs restored but not shown yet are read when shown.
-                let refreshes: Vec<_> = model
-                    .tabs
-                    .iter()
-                    .filter(|(_, tab)| tab.generation != 0)
-                    .map(|(id, _)| Command::event(Event::Refresh { tab: id.number() }))
-                    .collect();
-                Self::history(OpenHistoryOp::Clear).and(Command::all(refreshes))
+            Event::ClearOpenHistory => Self::history(OpenHistoryOp::Clear),
+            Event::OpenDone {
+                paths,
+                done: SystemDone(Ok(())),
+            } => Self::record_opens(model, paths),
+            Event::OpenDone {
+                done: SystemDone(Err(error)),
+                ..
+            } => Self::toast(model, ToastKind::Error, error),
+            Event::HistoryChanged { affected } => {
+                Self::reorder_for_history(model, affected.as_deref())
             }
             Event::SystemDone {
                 done: SystemDone(Err(error)),

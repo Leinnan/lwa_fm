@@ -92,7 +92,12 @@ fn extension(name: &str) -> String {
 impl Tab {
     /// The rows `pattern` matches, written as a search is: `*.jpg`,
     /// `ext:png`, `kind:image size:>1mb`, a word of the name.
-    fn rows_matching(&self, pattern: &str, now: u64, tags: &super::tags::Tags) -> Vec<usize> {
+    pub(super) fn rows_matching(
+        &self,
+        pattern: &str,
+        now: u64,
+        tags: &super::tags::Tags,
+    ) -> Vec<usize> {
         let search = Search {
             value: pattern.to_owned(),
             depth: 1,
@@ -103,7 +108,9 @@ impl Tab {
         };
         let folded = query.needs_folded.then(|| self.listing.folded_names());
         let opened: Vec<u32> = if query.needs_opened {
-            self.opened.iter().map(|&(_, last)| last).collect()
+            (0..self.listing.len())
+                .map(|entry| *self.last_opened(entry))
+                .collect()
         } else {
             Vec::new()
         };

@@ -86,7 +86,7 @@ pub struct Handlers {
     list: list::ListHandler,
     watch: watch::WatchHandler,
     walk: searching::WalkHandler,
-    history: Arc<open_history::OpenHistory>,
+    history_jobs: std::sync::mpsc::Sender<crux_core::Request<OpenHistoryOp>>,
     files: file_jobs::FileJobs,
     hashes: hashing::HashHandler,
     sizes: sizes::SizeHandler,
@@ -131,6 +131,7 @@ pub trait Sinks:
     + ResolveSink<UserFolders>
     + ResolveSink<WatchDrives>
     + ResolveSink<Eject>
+    + ResolveSink<OpenHistoryOp>
     + ResolveSink<SystemOp>
     + ResolveSink<RunFileOp>
     + ResolveSink<FindConflicts>
@@ -180,6 +181,7 @@ impl<T> Sinks for T where
         + ResolveSink<UserFolders>
         + ResolveSink<WatchDrives>
         + ResolveSink<Eject>
+        + ResolveSink<OpenHistoryOp>
         + ResolveSink<SystemOp>
         + ResolveSink<RunFileOp>
         + ResolveSink<FindConflicts>
@@ -270,6 +272,38 @@ impl Handlers {
                 .as_ref()
                 .map(|file| file.with_file_name("open_history.json")),
         );
+        let (history_jobs, history_rx) =
+            std::sync::mpsc::channel::<crux_core::Request<OpenHistoryOp>>();
+        {
+            let history = Arc::clone(&history);
+            let sink = sink.clone();
+            let spawned = std::thread::Builder::new()
+                .name("dirfleet_open_history".into())
+                .spawn(move || {
+                    let paths =
+                        |paths: &[String]| paths.iter().map(PathBuf::from).collect::<Vec<_>>();
+                    while let Ok(mut request) = history_rx.recv() {
+                        match &request.operation {
+                            OpenHistoryOp::Record(list) => history.record(&paths(list)),
+                            OpenHistoryOp::Forget(list) => history.forget(&paths(list)),
+                            OpenHistoryOp::Rename(pairs) => {
+                                let pairs: Vec<_> = pairs
+                                    .iter()
+                                    .map(|(from, to)| (PathBuf::from(from), PathBuf::from(to)))
+                                    .collect();
+                                history.rename(&pairs);
+                            }
+                            OpenHistoryOp::Clear => history.clear(),
+                        }
+                        if let Some(sink) = sink.upgrade() {
+                            let _ = sink.resolve_request(&mut request, ());
+                        }
+                    }
+                });
+            if let Err(error) = spawned {
+                log::error!("could not start the open history thread: {error}");
+            }
+        }
         let choices = thumbnail_choices::ThumbnailChoices::shared(
             state_file
                 .as_ref()
@@ -315,7 +349,7 @@ impl Handlers {
             still_there: on_thread(sink, duplicates::still_there),
             compare: compare::CompareHandler::new(sink.clone(), Arc::clone(&history)),
             recompare: on_thread(sink, compare::recompare),
-            history,
+            history_jobs,
             files: file_jobs::FileJobs::new(sink.clone(), Arc::clone(&vfs)),
             vfs: Arc::clone(&vfs),
             hashes: hashing::HashHandler::new(sink.clone()),
@@ -447,23 +481,9 @@ impl Handlers {
             Effect::StopWalk(request) => self.walk.stop(request.operation.id),
             Effect::Delay(request) => (self.delay)(request),
             Effect::OpenHistory(request) => {
-                let history = Arc::clone(&self.history);
-                std::thread::spawn(move || {
-                    let paths =
-                        |paths: &[String]| paths.iter().map(PathBuf::from).collect::<Vec<_>>();
-                    match &request.operation {
-                        OpenHistoryOp::Record(list) => history.record(&paths(list)),
-                        OpenHistoryOp::Forget(list) => history.forget(&paths(list)),
-                        OpenHistoryOp::Rename(pairs) => {
-                            let pairs: Vec<_> = pairs
-                                .iter()
-                                .map(|(from, to)| (PathBuf::from(from), PathBuf::from(to)))
-                                .collect();
-                            history.rename(&pairs);
-                        }
-                        OpenHistoryOp::Clear => history.clear(),
-                    }
-                });
+                if self.history_jobs.send(request).is_err() {
+                    log::warn!("open history thread stopped");
+                }
             }
             Effect::HashFile(request) => self.hashes.start(request),
             Effect::FolderSize(request) => self.sizes.start(request),

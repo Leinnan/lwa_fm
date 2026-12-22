@@ -1471,6 +1471,21 @@ pub enum Event {
         kind: super::ToastKind,
         text: String,
     },
+    /// A file-opening request finished, so open history records only
+    /// openings that succeeded.
+    #[serde(skip)]
+    #[facet(skip)]
+    OpenDone {
+        paths: Vec<String>,
+        done: SystemDone,
+    },
+    /// Open history finished applying a mutation in memory; affected tabs
+    /// reorder with the updated counts/timestamps without re-reading disk.
+    #[serde(skip)]
+    #[facet(skip)]
+    HistoryChanged {
+        affected: Option<Vec<String>>,
+    },
 }
 
 impl Event {
@@ -1829,6 +1844,8 @@ impl Event {
                 | Self::ClearOpenHistory
                 | Self::AppPicked { .. }
                 | Self::SystemDone { .. }
+                | Self::OpenDone { .. }
+                | Self::HistoryChanged { .. }
                 | Self::Materialized { .. }
         )
     }

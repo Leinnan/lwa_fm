@@ -977,12 +977,28 @@ fn saved_windows_come_back_with_only_their_visible_tabs_listed() {
         "restoring changes nothing worth saving"
     );
     let mut cmd = app.update(Event::ClearOpenHistory, &mut model);
+    let mut clear_req = cmd
+        .effects()
+        .find_map(|effect| match effect {
+            Effect::OpenHistory(request) => Some(request),
+            _ => None,
+        })
+        .expect("clear history");
+    clear_req.resolve(()).expect("resolves");
+    let event = cmd.events().next().expect("history changed");
+    let mut changed = app.update(event, &mut model);
     assert_eq!(
-        cmd.events()
+        changed
+            .events()
             .filter(|event| matches!(event, Event::Refresh { .. }))
             .count(),
-        2,
-        "clearing the open history doesn't read hidden tabs either"
+        0,
+        "clearing the open history never triggers full re-reads"
+    );
+    assert_eq!(
+        reorders(&mut changed).len(),
+        0,
+        "hidden or still-reading tabs are not reordered"
     );
 }
 
@@ -1141,6 +1157,7 @@ fn sorting_reorders_the_listing_without_reading_it_again() {
             listing,
             order: vec![1, 0],
             view,
+            opened: Arc::default(),
         })
         .expect("order resolves");
     let event = cmd.events().next().expect("the order comes back");
@@ -1249,6 +1266,7 @@ fn an_order_for_a_replaced_listing_is_dropped() {
             listing: stale,
             order: vec![1, 0],
             view,
+            opened: Arc::default(),
         })
         .expect("order resolves");
     let event = cmd.events().next().expect("the stale order comes back");
@@ -1594,6 +1612,7 @@ fn the_selection_tells_apart_files_of_one_name_in_different_folders() {
             listing: read,
             order: vec![1, 0],
             view,
+            opened: Arc::default(),
         })
         .expect("order resolves");
     let event = cmd.events().next().expect("the order comes back");
@@ -1633,6 +1652,7 @@ fn the_selection_stays_on_its_entries_when_rows_move() {
             listing: read,
             order: vec![2, 1, 0],
             view,
+            opened: Arc::default(),
         })
         .expect("order resolves");
     let event = cmd.events().next().expect("the order comes back");
@@ -1808,6 +1828,7 @@ fn a_view_changed_while_an_order_was_made_is_ordered_again() {
             listing,
             order: vec![0, 1],
             view,
+            opened: Arc::default(),
         })
         .expect("order resolves");
     let event = first.events().next().expect("the order comes back");
@@ -2647,6 +2668,7 @@ fn typing_filters_the_listing_without_reading_it_again() {
             listing,
             order: vec![0],
             view,
+            opened: Arc::default(),
         })
         .expect("resolves");
     let event = cmd.events().next().expect("the order comes back");
@@ -2684,6 +2706,7 @@ fn an_order_for_an_older_query_is_made_again() {
             listing,
             order: vec![0],
             view,
+            opened: Arc::default(),
         })
         .expect("resolves");
     let event = first.events().next().expect("the order comes back");
@@ -3713,6 +3736,8 @@ fn outcome(op_id: u64, origin: crate::fileops::Origin) -> crate::fileops::Outcom
         undo: None,
         affected_dirs: vec![PathBuf::from("/x")],
         created: Vec::new(),
+        deleted: Vec::new(),
+        replaced: Vec::new(),
         trash_changed: false,
         verified: false,
         needs_password: None,
@@ -6444,14 +6469,75 @@ fn opened_files_are_counted_shown_and_forgotten() {
     assert_eq!((item.opens, item.opened.as_str()), (3, "2025-11-08 14:03"));
 
     let mut cmd = app.update(Event::OpenRow { tab, row: 1 }, &mut model);
+    let mut sys = None;
+    let mut ops = Vec::new();
+    for effect in cmd.effects() {
+        match effect {
+            Effect::System(request) => sys = Some(request),
+            Effect::OpenHistory(request) => ops.push(request.operation),
+            _ => {}
+        }
+    }
+    assert!(ops.is_empty(), "not counted until launch succeeds");
+    let mut sys = sys.expect("system open");
+    // A failed launch never records an open.
+    let mut failed_sys = app
+        .update(Event::OpenRow { tab, row: 1 }, &mut model)
+        .effects()
+        .find_map(|effect| match effect {
+            Effect::System(request) => Some(request),
+            _ => None,
+        })
+        .expect("system open");
+    failed_sys
+        .resolve(SystemDone(Err("missing app".into())))
+        .expect("resolves");
+    sys.resolve(SystemDone(Ok(()))).expect("resolves");
+    let open_done = cmd.events().next().expect("open done");
+    let mut cmd = app.update(open_done, &mut model);
     assert_eq!(
         history_ops(&mut cmd),
         vec![OpenHistoryOp::Record(vec![path("/x/b.txt")])]
     );
-    assert!(
-        cmd.events().any(|e| e == Event::Refresh { tab }),
-        "the counts are read again"
+    let mut record_req = app
+        .update(
+            Event::OpenDone {
+                paths: vec![path("/x/b.txt")],
+                done: SystemDone(Ok(())),
+            },
+            &mut model,
+        )
+        .effects()
+        .find_map(|effect| match effect {
+            Effect::OpenHistory(request) => Some(request),
+            _ => None,
+        })
+        .expect("history request");
+    record_req.resolve(()).expect("resolves");
+    let mut cmd = app.update(
+        Event::HistoryChanged {
+            affected: Some(vec![path("/x/b.txt")]),
+        },
+        &mut model,
     );
+    assert!(
+        !cmd.events().any(|e| matches!(e, Event::Refresh { .. })),
+        "does not trigger full re-read/re-scan"
+    );
+    let mut order_req = reorders(&mut cmd).remove(0);
+    let listing = Arc::clone(&order_req.operation.listing);
+    let view = order_req.operation.view.clone();
+    order_req
+        .resolve(Ordered {
+            listing,
+            order: vec![0, 1],
+            view,
+            opened: Arc::new(vec![(3, 1_762_610_580), (1, 1_762_610_900)]),
+        })
+        .expect("order resolves");
+    let ordered_event = cmd.events().next().expect("ordered event");
+    let _ = app.update(ordered_event, &mut model);
+    assert_eq!(shown(&app, &model).rows[1].cells[opens], "1");
 
     let mut cmd = app.update(Event::ForgetOpened { tab }, &mut model);
     assert_eq!(
@@ -6467,11 +6553,163 @@ fn opened_files_are_counted_shown_and_forgotten() {
     };
     let _ = app.update(Event::ChangeSettings { settings }, &mut model);
     let mut cmd = app.update(Event::OpenRow { tab, row: 1 }, &mut model);
+    let mut disabled_sys = cmd
+        .effects()
+        .find_map(|effect| match effect {
+            Effect::System(request) => Some(request),
+            _ => None,
+        })
+        .expect("system open");
+    disabled_sys.resolve(SystemDone(Ok(()))).expect("resolves");
+    let done_event = cmd.events().next().expect("system done");
+    let mut cmd = app.update(done_event, &mut model);
     assert_eq!(
         history_ops(&mut cmd),
         Vec::new(),
         "not counted when turned off"
     );
+}
+
+#[test]
+fn open_with_and_drop_on_app_record_opens_and_delete_or_replace_updates_history() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    open(
+        &app,
+        &mut model,
+        tab,
+        "/x",
+        &[entry("a.txt", false), entry("b.txt", false)],
+    );
+
+    // Open With records after launch succeeds.
+    let mut cmd = app.update(
+        Event::AppPicked {
+            paths: vec![path("/x/a.txt")],
+            output: PickFolderOutput::Picked("/Applications/Editor.app".into()),
+        },
+        &mut model,
+    );
+    let mut sys = None;
+    let mut ops = Vec::new();
+    for effect in cmd.effects() {
+        match effect {
+            Effect::System(request) => sys = Some(request),
+            Effect::OpenHistory(request) => ops.push(request.operation),
+            _ => {}
+        }
+    }
+    assert!(ops.is_empty());
+    let mut sys = sys.expect("open with system op");
+    sys.resolve(SystemDone(Ok(()))).expect("resolves");
+    let event = cmd.events().next().expect("open done");
+    let mut cmd = app.update(event, &mut model);
+    assert_eq!(
+        history_ops(&mut cmd),
+        vec![OpenHistoryOp::Record(vec![path("/x/a.txt")])]
+    );
+
+    // Drop onto .app records after launch succeeds.
+    let mut cmd = app.update(
+        Event::DropItems {
+            tab,
+            paths: vec![path("/x/b.txt")],
+            target: Some("/Applications/Viewer.app".into()),
+            copy: false,
+            force_move: false,
+        },
+        &mut model,
+    );
+    let mut sys = cmd
+        .effects()
+        .find_map(|effect| match effect {
+            Effect::System(request) => Some(request),
+            _ => None,
+        })
+        .expect("drop open with");
+    sys.resolve(SystemDone(Ok(()))).expect("resolves");
+    let event = cmd.events().next().expect("open done");
+    let mut cmd = app.update(event, &mut model);
+    assert_eq!(
+        history_ops(&mut cmd),
+        vec![OpenHistoryOp::Record(vec![path("/x/b.txt")])]
+    );
+
+    // Permanent delete forgets deleted paths; replace renames (from, to).
+    let outcome = crate::fileops::Outcome {
+        deleted: vec![PathBuf::from("/x/a.txt")],
+        replaced: vec![(PathBuf::from("/y/c.txt"), PathBuf::from("/x/b.txt"))],
+        ..outcome(99, crate::fileops::Origin::User)
+    };
+    let mut cmd = DirFleet::follow_renames(&model, &outcome);
+    assert_eq!(
+        history_ops(&mut cmd),
+        vec![
+            OpenHistoryOp::Rename(vec![(path("/y/c.txt"), path("/x/b.txt"))]),
+            OpenHistoryOp::Forget(vec![path("/x/a.txt")]),
+        ]
+    );
+}
+
+#[test]
+fn select_pattern_opened_falls_back_to_access_time_when_history_is_empty() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let now = 1_762_610_580_u64;
+    model.now = now;
+    let tab = window(&app, &mut model);
+    let mut recent = entry("recent.txt", false);
+    recent.meta.accessed_at = TimestampSeconds::from_unix(u32::try_from(now - 60).expect("fits"));
+    let old = entry("old.txt", false);
+    open(&app, &mut model, tab, "/x", &[recent, old]);
+    let tab_state = model.tabs.get(&tab_id(tab).expect("tab")).expect("state");
+    let matched = tab_state.rows_matching("opened:today", now, &model.tags);
+    assert_eq!(matched, vec![0]);
+}
+
+#[test]
+fn shows_by_opening_includes_most_opened_and_history_change_reorders_other_tabs() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let first = window(&app, &mut model);
+    open(&app, &mut model, first, "/x", &[entry("a.txt", false)]);
+    let _ = app.update(
+        Event::SortBy {
+            tab: first,
+            sort: Sort::MostOpened,
+        },
+        &mut model,
+    );
+    assert!(
+        model
+            .tabs
+            .get(&tab_id(first).expect("tab"))
+            .expect("state")
+            .shows_by_opening()
+    );
+    let second_cmd = app.update(
+        Event::NewTab {
+            window: 1,
+            path: Some("/x".into()),
+        },
+        &mut model,
+    );
+    let _ = second_cmd;
+    let second = model
+        .tabs
+        .keys()
+        .find(|id| id.number() != first)
+        .expect("second tab")
+        .number();
+    open(&app, &mut model, second, "/x", &[entry("a.txt", false)]);
+    let mut cmd = app.update(
+        Event::HistoryChanged {
+            affected: Some(vec![path("/x/a.txt")]),
+        },
+        &mut model,
+    );
+    assert_eq!(reorders(&mut cmd).len(), 2, "both tabs showing /x reorder");
 }
 
 #[cfg_attr(windows, allow(dead_code))]
@@ -8181,6 +8419,7 @@ fn nothing_found_in_the_folder_offers_subfolders_and_favorites() {
             listing,
             order: Vec::new(),
             view,
+            opened: Arc::default(),
         })
         .expect("resolves");
     let event = cmd
@@ -11661,6 +11900,7 @@ fn answer_order(app: &DirFleet, model: &mut Model, mut cmd: Command<Effect, Even
         listing,
         order,
         view,
+        opened: Arc::default(),
     })
     .expect("resolves");
     let event = cmd.events().next().expect("the order comes back");

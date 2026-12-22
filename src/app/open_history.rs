@@ -99,6 +99,13 @@ pub fn history() -> Arc<OpenHistory> {
 
 pub fn generation(ctx: &egui::Context) -> u64 {
     ctx.data(|data| data.get_temp::<u64>(generation_id()).unwrap_or(0))
+        .wrapping_add(HISTORY.version())
+}
+
+/// Syscall-free check for whether any of `paths` has an open history record.
+#[must_use]
+pub fn has_any(paths: &[PathBuf]) -> bool {
+    HISTORY.has_any(paths)
 }
 
 /// Notes that the user opened `path`, when it is a file and `tracking`
@@ -145,13 +152,9 @@ pub fn forget<'a>(ctx: &egui::Context, paths: impl IntoIterator<Item = &'a Path>
 }
 
 /// Moves the record of `from` (a file, or every file below a folder) to `to`.
+#[cfg(test)]
 pub fn rename(ctx: &egui::Context, from: &Path, to: &Path) {
     HISTORY.rename(&[(from.to_path_buf(), to.to_path_buf())]);
-    changed(ctx);
-}
-
-pub fn clear(ctx: &egui::Context) {
-    HISTORY.clear();
     changed(ctx);
 }
 

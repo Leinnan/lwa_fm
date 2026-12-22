@@ -183,7 +183,9 @@ impl App {
         let focused = ctx.input(|input| input.viewport().focused.unwrap_or(true));
         if focused && !self.window_focused {
             for tab in self.tabs.tabs() {
-                if tab.folder_view.sort == Sort::Accessed || tab.filters_by_opening() {
+                if matches!(tab.folder_view.sort, Sort::Accessed | Sort::MostOpened)
+                    || tab.filters_by_opening()
+                {
                     TabAction::ForceRefresh.schedule_tab(ctx, tab.id);
                 }
             }

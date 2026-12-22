@@ -28,33 +28,7 @@ pub struct TagStore {
 /// as listings write folders, and without regard to case where disks have
 /// none.
 fn one_form(path: &str) -> String {
-    if Location::parse(path).as_local().is_none() {
-        return path.to_owned();
-    }
-    // The long-path prefix is no part of the path.
-    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
-    let form = crate::paths::canonical_string(Path::new(path));
-    if cfg!(windows) {
-        form.to_lowercase()
-    } else if cfg!(target_os = "macos") {
-        without_private(form)
-    } else {
-        form
-    }
-}
-
-/// On macOS `/var`, `/tmp` and `/etc` are links into `/private`: a folder
-/// opened by one name is listed by the other.
-fn without_private(form: String) -> String {
-    for linked in ["/var", "/tmp", "/etc"] {
-        if let Some(rest) = form.strip_prefix("/private").filter(|rest| {
-            rest.strip_prefix(linked)
-                .is_some_and(|after| after.is_empty() || after.starts_with('/'))
-        }) {
-            return rest.to_owned();
-        }
-    }
-    form
+    crate::paths::normalized_key(path)
 }
 
 impl TagStore {

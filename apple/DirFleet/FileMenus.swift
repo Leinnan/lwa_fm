@@ -91,6 +91,7 @@ enum FileMenus {
                 entries.append(.item("Reset Thumbnail") { core.update(.resetThumbnail(tab: id, row: video.index)) })
             }
         }
+        let hasFiles = tab.rows.contains { $0.selected && !$0.isDir }
         entries += [
             .item(caps.trash ? "Move to \(core.view.trash.label)" : "Delete…", enabled: caps.writable) {
                 core.trashSelection(tab: id)
@@ -106,7 +107,9 @@ enum FileMenus {
             .separator,
             .item("Show in Finder", enabled: caps.realPaths) { core.update(.revealSelection(tab: id)) },
             .item("Get Info", enabled: caps.realPaths) { core.update(.getInfo(tab: id)) },
-            .item("Remove from Open History") { core.update(.forgetOpened(tab: id)) },
+            .item("Remove from Open History", enabled: caps.realPaths && !tab.inTrash && hasFiles) {
+                core.update(.forgetOpened(tab: id))
+            },
         ]
         if !tab.pluginActions.isEmpty {
             entries.append(.separator)

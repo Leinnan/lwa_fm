@@ -196,8 +196,8 @@ final class FileList: NSObject, FileSurface, NSTableViewDataSource, NSTableViewD
     private func syncSort(_ tab: TabViewModel) {
         let sort = tab.view.sort
         var key = sorts.first { $0.value == sort }?.key
-        // Random has no column, and most opened may have none shown.
-        if key == nil, sort == .mostOpened, sorts["opened"] != nil { key = "opened" }
+        // Random has no column; when most opened is active with Opens hidden,
+        // leave the header arrow empty instead of misleadingly marking Opened.
         if key == nil, sort == .name || sort == .random { key = "name" }
         let wanted = key.map { [NSSortDescriptor(key: $0, ascending: !tab.view.invert)] } ?? []
         if table.sortDescriptors != wanted { table.sortDescriptors = wanted }

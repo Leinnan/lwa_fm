@@ -30,18 +30,28 @@ impl OpeningHistory for AccessTimes {
     }
 }
 
-/// Folders first in both directions, like the other sorts.
+/// Folders first in both directions, like the other sorts; ties break by
+/// name ascending so entries with identical counts/timestamps never jump.
 fn sort_by_opening(
     order: &mut [u32],
+    listing: &Listing,
     keys: &[(u32, u32)],
     is_file: &(impl Fn(u32) -> bool + Sync),
     invert: bool,
 ) {
-    if invert {
-        order.par_sort_unstable_by_key(|&i| (is_file(i), Reverse(keys[i as usize])));
-    } else {
-        order.par_sort_unstable_by_key(|&i| (is_file(i), keys[i as usize]));
-    }
+    let names = listing.sort_keys();
+    order.par_sort_unstable_by(|a, b| {
+        let (a, b) = (*a, *b);
+        let key_cmp = if invert {
+            keys[b as usize].cmp(&keys[a as usize])
+        } else {
+            keys[a as usize].cmp(&keys[b as usize])
+        };
+        is_file(a)
+            .cmp(&is_file(b))
+            .then(key_cmp)
+            .then_with(|| names.get(a as usize).cmp(names.get(b as usize)))
+    });
 }
 
 /// The display order (indices into `listing`) for `sort`, reversed when
@@ -84,11 +94,11 @@ pub fn sort_order(
                 .into_iter()
                 .map(|(_, last)| (0, last))
                 .collect();
-            sort_by_opening(&mut order, &opened, &is_file, invert);
+            sort_by_opening(&mut order, listing, &opened, &is_file, invert);
         }
         (Sort::MostOpened, invert) => {
-            // Ties (most files: never opened here) fall back to recency.
-            sort_by_opening(&mut order, &history.keys(listing), &is_file, invert);
+            // Ties (most files: never opened here) fall back to recency, then name.
+            sort_by_opening(&mut order, listing, &history.keys(listing), &is_file, invert);
         }
         (Sort::Size, false) => {
             order.par_sort_unstable_by_key(|&i| (is_file(i), meta(i).size));
@@ -117,4 +127,41 @@ pub fn sort_order(
         }
     }
     order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dirfleet_core::listing::{DirEntry, EntryType, TimestampSeconds};
+
+    fn file(name: &str, accessed: u32) -> DirEntry {
+        let mut entry = DirEntry::test_new(&format!("/tie/{name}"));
+        entry.meta.entry_type = EntryType::File;
+        entry.meta.accessed_at = TimestampSeconds::from_unix(accessed);
+        entry
+    }
+
+    #[test]
+    fn accessed_and_most_opened_break_ties_by_name_deterministically() {
+        let listing = Listing::from_entries(&[
+            file("delta.txt", 10),
+            file("alpha.txt", 10),
+            file("charlie.txt", 10),
+            file("bravo.txt", 10),
+        ]);
+        for sort in [Sort::Accessed, Sort::MostOpened] {
+            for invert in [false, true] {
+                let order = sort_order(&listing, sort, invert, &AccessTimes);
+                let names: Vec<_> = order
+                    .iter()
+                    .map(|&i| listing.name(i as usize))
+                    .collect();
+                assert_eq!(
+                    names,
+                    ["alpha.txt", "bravo.txt", "charlie.txt", "delta.txt"],
+                    "{sort:?} invert={invert}"
+                );
+            }
+        }
+    }
 }

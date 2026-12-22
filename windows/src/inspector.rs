@@ -145,11 +145,14 @@ fn one(core: &CoreLink, tab: u32, item: &ItemInfo, on_command: &Callback<Command
         fact("Created", small(&item.created)),
         fact("Modified", small(&item.modified)),
     ]);
-    if !item.opened.is_empty() {
-        lines.push(fact("Opened", small(&item.opened)));
-    }
+    lines.push(fact("Opened", small(&item.opened)));
     if item.opens > 0 {
-        lines.push(fact("Opens", small(&item.opens.to_string())));
+        let count = if item.opens == 1 {
+            "Once".to_owned()
+        } else {
+            format!("{} times", item.opens)
+        };
+        lines.push(fact("Opened here", small(&count)));
     }
     if let Some(sums) = &item.checksums {
         lines.extend(checksums(core, &item.path, sums));

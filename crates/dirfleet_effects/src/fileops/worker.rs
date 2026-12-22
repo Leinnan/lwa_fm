@@ -202,6 +202,8 @@ pub fn execute(
         errors: Vec::new(),
         affected: BTreeSet::new(),
         created: Vec::new(),
+        deleted: Vec::new(),
+        replaced: Vec::new(),
     };
     let trash_changed = op.changes_trash();
     let undo = run.op(op);
@@ -216,6 +218,8 @@ pub fn execute(
         undo,
         affected_dirs: run.affected.into_iter().collect(),
         created: run.created,
+        deleted: run.deleted,
+        replaced: run.replaced,
         trash_changed,
     }
 }
@@ -243,6 +247,8 @@ struct Run<'a> {
     errors: Vec<String>,
     affected: BTreeSet<PathBuf>,
     created: Vec<PathBuf>,
+    deleted: Vec<PathBuf>,
+    replaced: Vec<(PathBuf, PathBuf)>,
 }
 
 fn interrupted() -> io::Error {
@@ -503,8 +509,11 @@ impl Run<'_> {
             match result {
                 Ok(()) if moving => {
                     self.done += 1;
-                    // A merge into an existing item can't be moved back cleanly.
-                    if !replacing {
+                    // A merge into an existing item can't be moved back cleanly,
+                    // though open history should still follow the replacement.
+                    if replacing {
+                        self.replaced.push((src.clone(), target.clone()));
+                    } else {
                         moved.push((target.clone(), src.clone()));
                     }
                 }
@@ -757,8 +766,9 @@ impl Run<'_> {
                 break;
             }
             self.touch_parent(path);
-            if let Err(error) = remove_any(path) {
-                self.fail(path, &error);
+            match remove_any(path) {
+                Ok(()) => self.deleted.push(path.clone()),
+                Err(error) => self.fail(path, &error),
             }
             self.done += 1;
             self.progress(path, false);

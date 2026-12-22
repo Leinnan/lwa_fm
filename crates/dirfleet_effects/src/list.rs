@@ -107,6 +107,7 @@ impl ListHandler {
                                     history.as_ref(),
                                 ),
                                 view: operation.view.clone(),
+                                opened: Arc::new(history.keys_if_any(&operation.listing)),
                             };
                             sink.resolve_request(&mut request, output)
                         }

@@ -153,6 +153,8 @@ pub fn run(
         undo: None,
         affected_dirs: Vec::new(),
         created: Vec::new(),
+        deleted: Vec::new(),
+        replaced: Vec::new(),
         trash_changed: false,
         verified: false,
         needs_password: None,

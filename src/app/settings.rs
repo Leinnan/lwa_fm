@@ -565,7 +565,10 @@ impl ApplicationSettings {
                 };
                 if ui.button(label).clicked() {
                     if armed {
-                        crate::app::open_history::clear(ui.ctx());
+                        crate::app::commands::ActionToPerform::CoreEvent(Box::new(
+                            dirfleet_core::app::Event::ClearOpenHistory,
+                        ))
+                        .schedule(ui.ctx());
                         self.clear_history_armed = None;
                         crate::app::commands::show_toast(
                             ui.ctx(),
