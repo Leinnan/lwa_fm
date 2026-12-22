@@ -112,6 +112,18 @@ pub struct Settings {
     /// Add up the folders in view, for the Size column. Off by default:
     /// every folder shown is read through to its last file.
     pub folder_sizes: bool,
+    /// Default subfolder depth for new single-folder searches (`1` = flat,
+    /// `2..` = levels including root, `UNLIMITED_DEPTH_U32` = unlimited).
+    pub search_default_depth: u32,
+    /// Default subfolder depth when switching to Favorites or custom folders.
+    pub search_favorites_depth: u32,
+    /// Last deep-search depth chosen by the user, restored when toggling
+    /// "Include subfolders" on or pressing `Ctrl+Shift+F`.
+    pub search_last_deep_depth: u32,
+    /// Default `.gitignore` skip behavior for deep searches.
+    pub search_default_skip_ignored: bool,
+    /// Default case-sensitivity for new searches.
+    pub search_default_case_sensitive: bool,
 }
 
 impl Default for Settings {
@@ -140,6 +152,11 @@ impl Default for Settings {
             verify_copies: false,
             browse_archives: true,
             folder_sizes: false,
+            search_default_depth: 1,
+            search_favorites_depth: crate::search::UNLIMITED_DEPTH_U32,
+            search_last_deep_depth: 4,
+            search_default_skip_ignored: false,
+            search_default_case_sensitive: false,
         }
     }
 }

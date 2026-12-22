@@ -139,6 +139,9 @@ pub enum TabAction {
     ForceRefresh,
     /// `SearchInFavorites`
     SearchInFavorites(bool),
+    /// Passive path sync from core (e.g., search scope changed) — updates
+    /// egui's path & breadcrumbs without bouncing `Event::Refresh` back.
+    SyncPathFromCore(CurrentPath),
 }
 
 impl TabAction {
@@ -290,6 +293,7 @@ impl From<&ActionToPerform> for Cow<'static, str> {
                         Cow::Borrowed("Search")
                     }
                 }
+                TabAction::SyncPathFromCore(_) => Cow::Borrowed("Sync path"),
             },
             ActionToPerform::AddToFavorites(_) => Cow::Borrowed("Add to favorites"),
             ActionToPerform::RemoveFromFavorites(_) => Cow::Borrowed("Remove from favorites"),

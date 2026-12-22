@@ -96,12 +96,15 @@ fn the_favorites_and_a_search_s_other_folders_are_read_by_the_core() {
         shows(app, id, &["here.txt"])
     });
 
-    // "Search favorites": every favorite's files, read together.
+    // "Search favorites" with no query awaits input instead of dumping every
+    // favorite directory's contents.
     act(&mut app, &ctx, id, TabAction::SearchInFavorites(true));
-    run(&mut app, &ctx, "showed the favorites", &|app| {
-        shows(app, id, &["fav.txt", "other.txt"])
+    run(&mut app, &ctx, "awaited query in favorites", &|app| {
+        app.tabs
+            .shown_in_core(id)
+            .and_then(|t| t.search.as_ref())
+            .is_some_and(|s| s.awaiting_query)
     });
-    assert!(from_the_core(&mut app, id));
     assert!(
         app.tabs
             .get_tab_by_id(id)
@@ -109,6 +112,30 @@ fn the_favorites_and_a_search_s_other_folders_are_read_by_the_core() {
             .current_path
             .multiple_paths()
     );
+
+    // Entering a query searches every favorite's files together.
+    app.tabs.edit_search(
+        id,
+        Some(&Search {
+            value: "txt".into(),
+            ..Search::default()
+        }),
+        true,
+    );
+    run(&mut app, &ctx, "showed the favorites", &|app| {
+        shows(app, id, &["fav.txt", "other.txt"])
+    });
+    assert!(from_the_core(&mut app, id));
+
+    // Clearing the query in Favorites returns to awaiting_query (no dump!).
+    app.tabs.edit_search(id, Some(&Search::default()), true);
+    run(&mut app, &ctx, "cleared favorites query without dumping", &|app| {
+        app.tabs
+            .shown_in_core(id)
+            .and_then(|t| t.search.as_ref())
+            .is_some_and(|s| s.awaiting_query)
+            && shows(app, id, &[])
+    });
 
     // ... and back to the folder the tab was in.
     act(&mut app, &ctx, id, TabAction::SearchInFavorites(false));

@@ -100,6 +100,8 @@ pub struct ViewModel {
     pub eject_confirm: Option<EjectConfirmView>,
     /// The search syntax, for the search bar's help.
     pub search_help: Vec<SearchHelpRow>,
+    /// Recent search queries, newest first.
+    pub recent_searches: Vec<super::RecentSearchView>,
     /// Full Disk Access, the terminal check and About, for the banner and
     /// Settings.
     pub access: AccessView,

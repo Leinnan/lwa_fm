@@ -16,15 +16,36 @@ const MAX_ENTRIES: usize = 100;
 pub struct HistoryEntry {
     pub path: CurrentPath,
     pub search: Option<Search>,
+    /// Optional multi-folder search scope (Favorites or custom folders), kept
+    /// separately from `path` so Back/Forward restores both the scope and the
+    /// origin folder that closing search returns to.
+    pub scope: Option<Vec<String>>,
 }
 
 impl HistoryEntry {
     pub const fn new(path: CurrentPath, search: Option<Search>) -> Self {
-        Self { path, search }
+        Self {
+            path,
+            search,
+            scope: None,
+        }
+    }
+
+    pub const fn new_scoped(
+        path: CurrentPath,
+        search: Option<Search>,
+        scope: Option<Vec<String>>,
+    ) -> Self {
+        Self {
+            path,
+            search,
+            scope,
+        }
     }
 
     fn same_place(&self, other: &Self) -> bool {
         self.path == other.path
+            && self.scope == other.scope
             && match (&self.search, &other.search) {
                 (None, None) => true,
                 (Some(a), Some(b)) => a.same_query(b),

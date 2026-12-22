@@ -162,7 +162,7 @@ impl MyTabViewer<'_> {
         let Some(header) = Self::begin_view(ui, tab) else {
             return;
         };
-        self.show_full_paths = tab.is_searching() || tab.deep_or_multiple_paths();
+        self.show_full_paths = tab.deep_or_multiple_paths();
         let entries_len = tab.rows.order.len();
         let row_count = layout.as_ref().map_or_else(
             || entries_len.div_ceil(columns),

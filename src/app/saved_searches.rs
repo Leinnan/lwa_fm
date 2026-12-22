@@ -96,18 +96,44 @@ impl App {
     /// Opens the dialog that saves the active tab's search.
     pub(crate) fn open_save_dialog(&mut self, _ctx: &Context) {
         let saved = saved_list(&self.tabs);
-        let Some(tab) = self.tabs.get_current_tab() else {
+        let Some((tab_id, search, is_favorites_scope)) = self.tabs.get_current_tab().map(|tab| {
+            (
+                tab.id,
+                tab.search.clone(),
+                tab.search_view
+                    .as_ref()
+                    .is_some_and(|sv| sv.scope == dirfleet_core::app::SearchScope::Favorites),
+            )
+        }) else {
             return;
         };
-        let Some(search) = tab.search.clone() else {
+        let Some(search) = search else {
             self.toast(
                 dirfleet_core::app::ToastKind::Info,
                 "Start a search to save it.".to_owned(),
             );
             return;
         };
-        let scope = if tab.current_path.multiple_paths() {
-            SavedScope::Favorites
+        let scope = if is_favorites_scope {
+            let core_scope = self
+                .tabs
+                .shown_in_core(tab_id)
+                .map(|ct| ct.scope.clone())
+                .unwrap_or_default();
+            let favs: Vec<String> = self
+                .tabs
+                .core_view()
+                .favorites
+                .iter()
+                .map(|f| f.path.clone())
+                .collect();
+            if !favs.is_empty() && core_scope == favs {
+                SavedScope::Favorites
+            } else if !core_scope.is_empty() {
+                SavedScope::Folders(core_scope.iter().map(PathBuf::from).collect())
+            } else {
+                SavedScope::Favorites
+            }
         } else {
             SavedScope::CurrentFolder
         };
@@ -122,7 +148,7 @@ impl App {
             },
             scope,
             new_folder: String::new(),
-            attach_to_tab: Some(tab.id),
+            attach_to_tab: Some(tab_id),
             focused: false,
         });
         self.display_modal = Some(ModalWindow::EditSavedSearch);
@@ -324,7 +350,28 @@ impl App {
                     ui.checkbox(&mut editor.query.case_sensitive, "Match case");
                     let mut deep = editor.query.depth > 1;
                     if ui.checkbox(&mut deep, "Include subfolders").changed() {
-                        editor.query.depth = if deep { 4 } else { 1 };
+                        let last = self
+                            .tabs
+                            .core_view()
+                            .settings
+                            .search_last_deep_depth
+                            .max(2) as usize;
+                        editor.query.depth = if deep { last } else { 1 };
+                    }
+                    if deep {
+                        let selected = super::search::depth_label(editor.query.depth);
+                        egui::ComboBox::from_id_salt("saved_search_depth")
+                            .selected_text(selected)
+                            .show_ui(ui, |ui| {
+                                for depth in [2, 3, 4, 6, 10, super::search::UNLIMITED_DEPTH] {
+                                    ui.selectable_value(
+                                        &mut editor.query.depth,
+                                        depth,
+                                        super::search::depth_label(depth),
+                                    );
+                                }
+                            });
+                        ui.checkbox(&mut editor.query.skip_ignored, "Skip .gitignore");
                     }
                 });
 
@@ -378,9 +425,17 @@ impl App {
                             .add(
                                 ui::text_field(ui, &mut editor.new_folder)
                                     .hint_text("Folder path")
-                                    .desired_width((ui.available_width() - 40.0).max(120.0)),
+                                    .desired_width((ui.available_width() - 110.0).max(120.0)),
                             )
                             .accessible_name("Folder path");
+                        #[cfg(any(windows, target_os = "macos"))]
+                        if ui.button("Browse…").clicked() {
+                            if let Some(folder) = crate::shell::pick_folder(None)
+                                && !folders.contains(&folder)
+                            {
+                                folders.push(folder);
+                            }
+                        }
                         let path = PathBuf::from(editor.new_folder.trim());
                         let valid = path.is_dir() && !folders.contains(&path);
                         let add = ui
@@ -395,6 +450,20 @@ impl App {
                             editor.new_folder.clear();
                         }
                     });
+                    let favs = Locations::favorites(ctx);
+                    if !favs.locations.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.weak("Quick add:");
+                            for fav in &favs.locations {
+                                let p = PathBuf::from(fav.path.as_ref());
+                                if !folders.contains(&p)
+                                    && ui.small_button(fav.name.as_ref()).clicked()
+                                {
+                                    folders.push(p);
+                                }
+                            }
+                        });
+                    }
                 }
 
                 ui.add_space(6.0);

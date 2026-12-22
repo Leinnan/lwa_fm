@@ -296,6 +296,19 @@ pub struct PersistedState {
     /// is brought in twice.
     #[serde(default)]
     pub imported: super::Imported,
+    /// Recent search queries, newest first.
+    #[serde(default)]
+    pub recent_searches: Vec<PersistedRecentSearch>,
+}
+
+/// A recent search query remembered between launches.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct PersistedRecentSearch {
+    pub query: String,
+    #[serde(default)]
+    pub favorites: bool,
+    #[serde(default)]
+    pub depth: u32,
 }
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]

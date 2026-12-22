@@ -13,7 +13,7 @@
 //! the pill back as it was; a new pill left blank is dropped.
 
 use crate::app::search::filter::pattern_error;
-use crate::app::search::query::{chip_label, chip_parts, chip_token, cmp_words, parse_filter};
+use crate::app::search::query::{chip_label, chip_parts, chip_token, cmp_words};
 use crate::app::search::{Age, Chip, Cmp, FileKind, Search, SearchTermType};
 use crate::app::ui::{self, Palette};
 use egui::text::{CharIndex, LayoutJob, TextFormat, TextWrapping};
@@ -41,6 +41,36 @@ pub struct ChipInputOutput {
     pub submitted: bool,
     /// The text box, for focus handling by the caller.
     pub text: Option<Response>,
+    /// Character index of the caret inside the text box, if available.
+    pub cursor_char: usize,
+    /// The whole outer frame rect (for anchoring popups cleanly).
+    pub rect: Option<Rect>,
+}
+
+/// Optional slots and key interception for the unified search bar.
+pub struct ChipInputOptions<'a> {
+    /// Drawn inside the left edge of the field, before the chips (e.g. scope pill).
+    pub leading: Option<Box<dyn FnOnce(&mut Ui, &mut Search) + 'a>>,
+    /// Drawn inside the right edge of the field, after clear `×` (e.g. `⚙`, `✕`).
+    pub trailing: Option<Box<dyn FnOnce(&mut Ui, &mut Search) + 'a>>,
+    /// When `true`, an autocomplete popup owns Up/Down/Tab/Enter.
+    pub suppress_nav_keys: bool,
+    /// Use a thinner `Search` icon when leading widget already communicates search.
+    pub show_search_icon: bool,
+    /// Lock the middle chips/input area to one line (for fixed-height toolbars).
+    pub single_line: bool,
+}
+
+impl Default for ChipInputOptions<'_> {
+    fn default() -> Self {
+        Self {
+            leading: None,
+            trailing: None,
+            suppress_nav_keys: false,
+            show_search_icon: true,
+            single_line: false,
+        }
+    }
 }
 
 /// Suggestions for the pill editors.
@@ -62,8 +92,11 @@ struct Editing {
     is_new: bool,
     /// Focus the editor's first field on the next frame.
     focus: bool,
-    /// The extension or folder text as typed, which may not parse yet.
+    /// The extension, folder, or content text as typed (deferred for
+    /// expensive disk-backed filters like `in:` and `content:`).
     text: String,
+    /// Content search regex/plain toggle, buffered until applied.
+    content_kind: SearchTermType,
     /// The size as shown: a number and its unit in bytes.
     size_number: f64,
     size_unit: u64,
@@ -75,10 +108,11 @@ const GB: u64 = 1 << 30;
 
 impl Editing {
     fn new(index: usize, chip: &Chip, is_new: bool) -> Self {
-        let text = match chip {
-            Chip::Ext(exts) => exts.join(", "),
-            Chip::In(path) => path.display().to_string(),
-            _ => String::new(),
+        let (text, content_kind) = match chip {
+            Chip::Ext(exts) => (exts.join(", "), SearchTermType::Plain),
+            Chip::In(path) => (path.display().to_string(), SearchTermType::Plain),
+            Chip::Content { pattern, kind } => (pattern.clone(), *kind),
+            _ => (String::new(), SearchTermType::Plain),
         };
         let (size_number, size_unit) = match chip {
             Chip::Size { bytes, .. } => {
@@ -96,6 +130,7 @@ impl Editing {
             is_new,
             focus: true,
             text,
+            content_kind,
             size_number,
             size_unit,
         }
@@ -220,7 +255,9 @@ fn draw_chip(ui: &mut Ui, id: Id, chip: &Chip, selected: bool) -> Pill {
     let palette = Palette::of(ui);
     let height = pill_height(ui);
     let invalid = match chip {
-        Chip::Name { pattern, kind, .. } => pattern_error(pattern, *kind),
+        Chip::Name { pattern, kind, .. } | Chip::Content { pattern, kind } => {
+            pattern_error(pattern, *kind)
+        }
         _ => None,
     };
     let galley = pill_text(ui, chip);
@@ -465,8 +502,10 @@ fn chip_editor(
             false
         }
         Chip::Ext(exts) => extension_editor(ui, exts, editing, context.extensions),
-        Chip::In(path) => folder_editor(ui, path, editing, context.folders),
-        Chip::Content { pattern, kind } => content_editor(ui, pattern, kind, &mut editing.focus),
+        // `in:` and `content:` are buffered inside `editing` so typing never
+        // triggers a disk walk or full-tree content scan on every keystroke.
+        Chip::In(_) => folder_editor_deferred(ui, editing, context.folders),
+        Chip::Content { .. } => content_editor_deferred(ui, editing),
         Chip::Tag(name) => {
             let (_, enter) = editor_field(ui, "Tag", name, "Tag name", &mut editing.focus);
             ui.weak("Items with this tag; the name's case does not count.");
@@ -526,30 +565,32 @@ fn name_editor(
     enter
 }
 
-/// Editor for what files must contain: text or a regular expression.
-fn content_editor(
-    ui: &mut Ui,
-    pattern: &mut String,
-    kind: &mut SearchTermType,
-    focus: &mut bool,
-) -> bool {
-    let hint = match kind {
+/// Editor for what files must contain: buffered until Done/Enter so typing
+/// never triggers a disk content scan on every keystroke.
+fn content_editor_deferred(ui: &mut Ui, editing: &mut Editing) -> bool {
+    let hint = match editing.content_kind {
         SearchTermType::Regex => "e.g. TODO\\(\\w+\\)",
         SearchTermType::Plain | SearchTermType::Glob => "Text in the file",
     };
-    let (_, enter) = editor_field(ui, "File contains", pattern, hint, focus);
+    let (_, enter) = editor_field(
+        ui,
+        "File contains",
+        &mut editing.text,
+        hint,
+        &mut editing.focus,
+    );
     ui.horizontal(|ui| {
         for (value, label) in [
             (SearchTermType::Plain, "Text"),
             (SearchTermType::Regex, "Regex"),
         ] {
-            ui.selectable_value(kind, value, label);
+            ui.selectable_value(&mut editing.content_kind, value, label);
         }
     });
-    if let Some(error) = pattern_error(pattern, *kind) {
+    if let Some(error) = pattern_error(&editing.text, editing.content_kind) {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
-    ui.weak("Matching lines show in the Match column.");
+    ui.weak("Applies when you press Enter or Done. Matching lines show in the Match column.");
     enter
 }
 
@@ -638,24 +679,17 @@ fn extension_editor(
     enter
 }
 
-/// Editor for an extra folder: a path, quick picks and (on Windows) the
-/// system folder picker. Returns whether Enter was pressed.
-fn folder_editor(
-    ui: &mut Ui,
-    path: &mut PathBuf,
-    editing: &mut Editing,
-    folders: &[(String, PathBuf)],
-) -> bool {
-    let (changed, enter) = editor_field(
+/// Editor for an extra folder: buffered until Done/Enter so typing a path
+/// never launches walks on intermediate prefixes like `/U`, `/Us`, `/Use`.
+fn folder_editor_deferred(ui: &mut Ui, editing: &mut Editing, folders: &[(String, PathBuf)]) -> bool {
+    let (_, enter) = editor_field(
         ui,
         "Folder path",
         &mut editing.text,
         "Folder path",
         &mut editing.focus,
     );
-    if changed {
-        *path = PathBuf::from(editing.text.trim());
-    }
+    let path = PathBuf::from(editing.text.trim());
     if !path.as_os_str().is_empty() && !path.is_dir() {
         ui.colored_label(ui.visuals().warn_fg_color, "Folder not found");
     }
@@ -666,7 +700,6 @@ fn folder_editor(
                 .on_hover_text(folder.display().to_string())
                 .clicked()
             {
-                path.clone_from(folder);
                 editing.text = folder.display().to_string();
             }
         }
@@ -675,44 +708,25 @@ fn folder_editor(
             let start = Some(path.as_path()).filter(|p| p.is_dir());
             if let Some(folder) = crate::shell::pick_folder(start) {
                 editing.text = folder.display().to_string();
-                *path = folder;
             }
         }
     });
     enter
 }
 
-/// Moves every complete `key:value` token (one followed by whitespace) out
-/// of the text and into chips. Returns the tokens that became chips.
+/// Moves every complete `key:value` token (respecting double quotes with
+/// spaces) out of the text and into chips. Returns the tokens that became chips.
 fn extract_filters(search: &mut Search) -> Vec<String> {
-    let text = search.value.clone();
-    let mut kept = String::new();
-    let mut moved = Vec::new();
-    let mut rest = text.as_str();
-    while let Some(start) = rest.find(|c: char| !c.is_whitespace()) {
-        kept.push_str(&rest[..start]);
-        rest = &rest[start..];
-        let end = rest.find(char::is_whitespace);
-        let token = &rest[..end.unwrap_or(rest.len())];
-        match (end, parse_filter(token)) {
-            (Some(_), Some(chip)) if !token.starts_with('"') => {
-                moved.push(chip_token(&chip));
-                search.add_chip(chip);
-            }
-            _ => kept.push_str(token),
-        }
-        rest = &rest[token.len()..];
+    let (kept, chips) = crate::app::search::query::extract_complete_tokens(&search.value);
+    if chips.is_empty() {
+        return Vec::new();
     }
-    kept.push_str(rest);
-    if !moved.is_empty() {
-        // Collapse the gaps left by removed tokens, keeping a trailing space
-        // so typing continues naturally.
-        let mut tidy = kept.split_whitespace().collect::<Vec<_>>().join(" ");
-        if text.ends_with(char::is_whitespace) && !tidy.is_empty() {
-            tidy.push(' ');
-        }
-        search.value = tidy;
+    let mut moved = Vec::with_capacity(chips.len());
+    for chip in chips {
+        moved.push(chip_token(&chip));
+        search.add_chip(chip);
     }
+    search.value = kept;
     moved
 }
 
@@ -726,6 +740,19 @@ fn finish_editing(
 ) {
     let index = editing.index;
     output.preview = true;
+    // Commit deferred drafts for `in:` and `content:` only when applying.
+    if *close == Close::Apply {
+        match &mut search.chips[index] {
+            Chip::In(path) => {
+                *path = PathBuf::from(editing.text.trim());
+            }
+            Chip::Content { pattern, kind } => {
+                pattern.clone_from(&editing.text);
+                *kind = editing.content_kind;
+            }
+            _ => {}
+        }
+    }
     let remove = *close == Close::Remove || search.chips[index].is_blank();
     if *close == Close::Revert {
         if editing.is_new {
@@ -828,13 +855,26 @@ fn pill_menu(ui: &mut Ui, chip: &Chip, index: usize, count: usize) -> Option<Act
 }
 
 /// The chip input. `id` must be stable per tab.
-#[allow(clippy::too_many_lines)]
 pub fn chip_input(
     ui: &mut Ui,
     id: Id,
     search: &mut Search,
     hint: &str,
     context: &ChipContext<'_>,
+) -> ChipInputOutput {
+    chip_input_ext(ui, id, search, hint, context, ChipInputOptions::default())
+}
+
+/// The unified chip input with optional leading (scope pill) and trailing
+/// (settings, close) controls inside the same rounded field frame.
+#[allow(clippy::too_many_lines)]
+pub fn chip_input_ext(
+    ui: &mut Ui,
+    id: Id,
+    search: &mut Search,
+    hint: &str,
+    context: &ChipContext<'_>,
+    options: ChipInputOptions<'_>,
 ) -> ChipInputOutput {
     let mut output = ChipInputOutput::default();
     let ctx = ui.ctx().clone();
@@ -860,7 +900,7 @@ pub fn chip_input(
 
     let text_focused = ui.memory(|m| m.has_focus(id));
     let mut action = None;
-    if text_focused && editing.is_none() && count > 0 {
+    if text_focused && editing.is_none() && count > 0 && !options.suppress_nav_keys {
         action = pill_keys(ui, id, &search.value, count, &mut selected);
     } else if !text_focused && editing.is_none() {
         selected = None;
@@ -869,102 +909,216 @@ pub fn chip_input(
     let palette = Palette::of(ui);
     let height = pill_height(ui);
     let mut pill_rects = Vec::with_capacity(count);
+    let has_trailing = options.trailing.is_some();
+    let single_line = options.single_line;
+    let hint_text = if selected.is_some() {
+        "Delete to remove · Enter to edit"
+    } else if count > 0 {
+        "Add words or filters"
+    } else {
+        hint
+    };
     let field = egui::Frame::new()
         .fill(ui.visuals().text_edit_bg_color())
         .corner_radius(ui::control_radius(ui))
         // Two points above and below the pills: the field is as tall as the
         // other controls.
         .inner_margin(egui::Margin {
-            left: 8,
+            left: if options.leading.is_some() { 4 } else { 8 },
             right: 2,
             top: 2,
             bottom: 2,
         })
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                ui.add_sized(
-                    vec2(18.0, height),
-                    egui::Label::new(ui::glyph(Icon::Search).size(14.0).color(palette.text_weak))
-                        .selectable(false),
-                );
-                for (index, chip) in search.chips.iter().enumerate() {
-                    let pill =
-                        draw_chip(ui, id.with(("chip", index)), chip, selected == Some(index));
-                    if pill.remove.clicked()
-                        || pill.body.middle_clicked()
-                        || pill.remove.middle_clicked()
-                    {
-                        action = Some(Action::Remove(index));
-                    } else if pill.body.clicked() {
-                        action = Some(Action::Edit(index));
-                    }
-                    pill.body.context_menu(|ui| {
-                        if let Some(chosen) = pill_menu(ui, chip, index, count) {
-                            action = Some(chosen);
-                        }
+            let total_w = ui.available_width();
+            ui.set_width(total_w);
+            let mut draw_middle = |ui: &mut Ui,
+                                   middle_w: f32,
+                                   search: &mut Search,
+                                   action: &mut Option<Action>| {
+                if single_line {
+                    egui::ScrollArea::horizontal()
+                        .id_salt(id.with("hscroll"))
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .max_width(middle_w)
+                        .show(ui, |ui| {
+                            ui.set_min_height(height);
+                            ui.set_max_height(height);
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                                for (index, chip) in search.chips.iter().enumerate() {
+                                    let pill = draw_chip(
+                                        ui,
+                                        id.with(("chip", index)),
+                                        chip,
+                                        selected == Some(index),
+                                    );
+                                    if pill.remove.clicked()
+                                        || pill.body.middle_clicked()
+                                        || pill.remove.middle_clicked()
+                                    {
+                                        *action = Some(Action::Remove(index));
+                                    } else if pill.body.clicked() {
+                                        *action = Some(Action::Edit(index));
+                                    }
+                                    pill.body.context_menu(|ui| {
+                                        if let Some(chosen) = pill_menu(ui, chip, index, count) {
+                                            *action = Some(chosen);
+                                        }
+                                    });
+                                    pill_rects.push(pill.body.rect.union(pill.remove.rect));
+                                }
+                                let rem = (middle_w - ui.cursor().min.x + ui.max_rect().min.x).max(80.0);
+                                let text = ui.add(
+                                    egui::TextEdit::singleline(&mut search.value)
+                                        .id(id)
+                                        .frame(egui::Frame::NONE)
+                                        .min_size(vec2(80.0, height))
+                                        .align(egui::Align2::LEFT_CENTER)
+                                        .hint_text(hint_text)
+                                        .desired_width(rem),
+                                );
+                                output.cursor_char = egui::text_edit::TextEditState::load(&ctx, id)
+                                    .and_then(|state| state.cursor.char_range())
+                                    .map_or_else(|| search.value.chars().count(), |r| r.primary.index.0);
+                                text.widget_info(|| {
+                                    let mut info = WidgetInfo::text_edit(
+                                        ui.is_enabled(),
+                                        &search.value,
+                                        &search.value,
+                                        hint_text,
+                                    );
+                                    info.label = Some("Search".to_owned());
+                                    info
+                                });
+                                if text.changed() {
+                                    output.text_changed = true;
+                                    selected = None;
+                                    let moved = extract_filters(search);
+                                    if !moved.is_empty() {
+                                        output.chips_changed = Some(format!("add filter {}", moved.join(" ")));
+                                    }
+                                }
+                                if !options.suppress_nav_keys
+                                    && text.lost_focus()
+                                    && ui.input(|i| i.key_pressed(Key::Enter))
+                                {
+                                    if search.commit_text() {
+                                        output.chips_changed = Some("add search term".to_owned());
+                                        text.request_focus();
+                                    } else {
+                                        output.submitted = true;
+                                    }
+                                }
+                                output.text = Some(text);
+                            });
+                        });
+                } else {
+                    ui.scope(|ui| {
+                        ui.set_width(middle_w);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                            for (index, chip) in search.chips.iter().enumerate() {
+                                let pill = draw_chip(
+                                    ui,
+                                    id.with(("chip", index)),
+                                    chip,
+                                    selected == Some(index),
+                                );
+                                if pill.remove.clicked()
+                                    || pill.body.middle_clicked()
+                                    || pill.remove.middle_clicked()
+                                {
+                                    *action = Some(Action::Remove(index));
+                                } else if pill.body.clicked() {
+                                    *action = Some(Action::Edit(index));
+                                }
+                                pill.body.context_menu(|ui| {
+                                    if let Some(chosen) = pill_menu(ui, chip, index, count) {
+                                        *action = Some(chosen);
+                                    }
+                                });
+                                pill_rects.push(pill.body.rect.union(pill.remove.rect));
+                            }
+                            let left = ui.max_rect().right() - ui.cursor().min.x;
+                            let width = if left >= 100.0 {
+                                left
+                            } else {
+                                ui.max_rect().width()
+                            };
+                            let text = ui.add(
+                                egui::TextEdit::singleline(&mut search.value)
+                                    .id(id)
+                                    .frame(egui::Frame::NONE)
+                                    .min_size(vec2(0.0, height))
+                                    .align(egui::Align2::LEFT_CENTER)
+                                    .hint_text(hint_text)
+                                    .desired_width(width.max(40.0)),
+                            );
+                            output.cursor_char = egui::text_edit::TextEditState::load(&ctx, id)
+                                .and_then(|state| state.cursor.char_range())
+                                .map_or_else(|| search.value.chars().count(), |r| r.primary.index.0);
+                            text.widget_info(|| {
+                                let mut info = WidgetInfo::text_edit(
+                                    ui.is_enabled(),
+                                    &search.value,
+                                    &search.value,
+                                    hint_text,
+                                );
+                                info.label = Some("Search".to_owned());
+                                info
+                            });
+                            if text.changed() {
+                                output.text_changed = true;
+                                selected = None;
+                                let moved = extract_filters(search);
+                                if !moved.is_empty() {
+                                    output.chips_changed = Some(format!("add filter {}", moved.join(" ")));
+                                }
+                            }
+                            if !options.suppress_nav_keys
+                                && text.lost_focus()
+                                && ui.input(|i| i.key_pressed(Key::Enter))
+                            {
+                                if search.commit_text() {
+                                    output.chips_changed = Some("add search term".to_owned());
+                                    text.request_focus();
+                                } else {
+                                    output.submitted = true;
+                                }
+                            }
+                            output.text = Some(text);
+                        });
                     });
-                    pill_rects.push(pill.body.rect.union(pill.remove.rect));
                 }
-                // In a wrapping layout `available_width` is the whole row; use
-                // what is left after the pills (less the clear button), and
-                // wrap only when that gets too small.
-                let clear_width = if search.has_query() {
-                    height + 4.0
-                } else {
-                    0.0
-                };
-                let left = ui.max_rect().right() - ui.cursor().min.x - clear_width;
-                let width = if left >= 120.0 {
-                    left
-                } else {
-                    ui.max_rect().width() - clear_width
-                };
-                let hint = if selected.is_some() {
-                    "Delete to remove · Enter to edit"
-                } else if count > 0 {
-                    "Add words or filters"
-                } else {
-                    hint
-                };
-                let text = ui.add(
-                    egui::TextEdit::singleline(&mut search.value)
-                        .id(id)
-                        .frame(egui::Frame::NONE)
-                        .min_size(vec2(0.0, height))
-                        .align(egui::Align2::LEFT_CENTER)
-                        .hint_text(hint)
-                        .desired_width(width.max(40.0)),
-                );
-                // The hint is not a name; screen readers need one.
-                text.widget_info(|| {
-                    let mut info =
-                        WidgetInfo::text_edit(ui.is_enabled(), &search.value, &search.value, hint);
-                    info.label = Some("Search".to_owned());
-                    info
-                });
-                if text.changed() {
-                    output.text_changed = true;
-                    selected = None;
-                    let moved = extract_filters(search);
-                    if !moved.is_empty() {
-                        output.chips_changed = Some(format!("add filter {}", moved.join(" ")));
-                    }
+            };
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                // Left pinned: search icon + optional scope pill.
+                if options.show_search_icon {
+                    ui.add_sized(
+                        vec2(18.0, height),
+                        egui::Label::new(
+                            ui::glyph(Icon::Search).size(14.0).color(palette.text_weak),
+                        )
+                        .selectable(false),
+                    );
                 }
-                if text.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    if search.commit_text() {
-                        output.chips_changed = Some("add search term".to_owned());
-                        text.request_focus();
-                    } else {
-                        output.submitted = true;
-                    }
+                if let Some(leading) = options.leading {
+                    leading(ui, search);
                 }
+                // Reserve space for right-pinned controls (clear × + trailing ⚙ / ✕).
+                let clear_w = if search.has_query() { height + 2.0 } else { 0.0 };
+                let trailing_w = if has_trailing { (height + 4.0) * 2.0 + 4.0 } else { 0.0 };
+                let middle_w = (ui.available_width() - clear_w - trailing_w).max(60.0);
+                draw_middle(ui, middle_w, search, &mut action);
+                // Right pinned: clear × and trailing actions.
                 if search.has_query() {
                     let clear = ui
                         .add(
                             egui::Button::new(
-                                ui::glyph(Icon::X).size(14.0).color(palette.text_weak),
+                                ui::glyph(Icon::X).size(13.0).color(palette.text_weak),
                             )
                             .frame(false)
                             .min_size(Vec2::splat(height)),
@@ -973,13 +1127,25 @@ pub fn chip_input(
                     clear.widget_info(|| {
                         WidgetInfo::labeled(egui::Role::Button, true, "Clear search")
                     });
-                    if clear.on_hover_text("Clear search").clicked() {
+                    if clear.on_hover_text("Clear query (keeps scope open)").clicked() {
                         action = Some(Action::Clear);
                     }
                 }
-                output.text = Some(text);
+                if let Some(trailing) = options.trailing {
+                    // Right-to-left only inside a fixed-height box so it never
+                    // stretches a modal vertically.
+                    ui.allocate_ui_with_layout(
+                        vec2(trailing_w, height),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
+                            trailing(ui, search);
+                        },
+                    );
+                }
             });
         });
+    output.rect = Some(field.response.rect);
 
     // The border shows focus for the whole field, pills included.
     let focused = text_focused || selected.is_some() || editing.is_some();

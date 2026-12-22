@@ -61,9 +61,13 @@ fn child_toward(old: &str, new: &str) -> Option<PathBuf> {
     Some(std::path::Path::new(new).join(rest))
 }
 
-/// The history entry of a folder, searched with `search`.
-pub(super) fn entry(path: &str, search: Option<Search>) -> HistoryEntry {
-    HistoryEntry::new(CurrentPath::One(PathBuf::from(path)), search)
+/// The history entry of a folder with an optional multi-folder search `scope`.
+pub(super) fn entry_scoped(
+    path: &str,
+    search: Option<Search>,
+    scope: Option<Vec<String>>,
+) -> HistoryEntry {
+    HistoryEntry::new_scoped(CurrentPath::One(PathBuf::from(path)), search, scope)
 }
 
 impl DirFleet {
@@ -116,13 +120,13 @@ impl DirFleet {
             state.history.back()
         };
         state.returning_to = state.history.place().cloned();
-        match target.map(|entry| (entry.path, entry.search)) {
-            Some((CurrentPath::One(path), search)) => {
+        match target.map(|entry| (entry.path, entry.search, entry.scope)) {
+            Some((CurrentPath::One(path), search, scope)) => {
                 let path = path.to_string_lossy().into_owned();
                 model.sidebar.visited(&path);
-                Self::go(model, id, path, search)
+                Self::go_scoped(model, id, path, search, scope)
             }
-            Some((CurrentPath::Trash, _)) => Self::go_trash(model, id),
+            Some((CurrentPath::Trash, _, _)) => Self::go_trash(model, id),
             _ => Command::done(),
         }
     }

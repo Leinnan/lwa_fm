@@ -181,6 +181,12 @@ pub struct CoreCells {
 pub struct CoreRow {
     /// The first line of the file the content search matched, or "".
     pub matched: String,
+    /// Line number of `matched` (1-based; 0 when none).
+    pub matched_line: u32,
+    /// Highlight byte ranges within `matched`.
+    pub matched_highlights: Vec<dirfleet_core::app::TextRange>,
+    /// Friendly folder label formatted by the core (e.g. `★ Work / Finance`).
+    pub folder: String,
     /// "1920 × 1080", or "".
     pub dimensions: String,
     /// "3:07", or "".
@@ -591,20 +597,31 @@ impl Workspace {
     }
 
     /// Takes the core's selection into the tabs that show its rows.
-    /// Puts each shown tab's search as the core has it into egui's copy,
-    /// which the search bar's widgets edit and send back.
+    /// Puts each shown tab's search and `SearchView` as the core has them
+    /// into egui's copy, which the search bar's widgets edit and send back.
     fn mirror_searches(&mut self) {
-        let shown: Vec<(TabId, Option<crate::app::Search>)> = self
+        let shown: Vec<(
+            TabId,
+            Option<crate::app::Search>,
+            Option<dirfleet_core::app::SearchView>,
+        )> = self
             .core
             .view()
             .windows
             .iter()
             .flat_map(|window| window.panes.iter().map(|pane| &pane.shown))
-            .filter_map(|tab| Some((tab_id(tab.id)?, tab.query.0.clone())))
+            .filter_map(|tab| {
+                Some((
+                    tab_id(tab.id)?,
+                    tab.query.0.clone(),
+                    tab.search.clone(),
+                ))
+            })
             .collect();
-        for (id, search) in shown {
+        for (id, search, search_view) in shown {
             if let Some(tab) = self.tabs.get_mut(&id) {
                 tab.search = search;
+                tab.search_view = search_view;
             }
         }
     }
@@ -705,6 +722,9 @@ impl Workspace {
                         entry,
                         CoreRow {
                             matched: row.matched.clone(),
+                            matched_line: row.matched_line,
+                            matched_highlights: row.matched_highlights.clone(),
+                            folder: row.folder.clone(),
                             dimensions: cell(row, dimensions),
                             duration: cell(row, duration),
                             tags: row.tags.clone(),

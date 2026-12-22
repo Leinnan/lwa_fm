@@ -12,6 +12,7 @@ use crate::search::saved::{SavedScope, SavedSearch};
 use crate::search::{MatchMode, Search, query};
 
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools, reason = "independent view flags")]
 pub struct SavedSearchView {
     pub id: u64,
     pub name: String,
@@ -24,6 +25,10 @@ pub struct SavedSearchView {
     pub any: bool,
     /// Runs in the favorites rather than the open folder.
     pub favorites: bool,
+    /// Human-readable description of the scope ("the open folder", "favorites", etc.).
+    pub scope_label: String,
+    /// Whether `.gitignore` entries are skipped in deep walks.
+    pub skip_ignored: bool,
 }
 
 /// The saved search a tab's search came from.
@@ -53,18 +58,41 @@ pub(super) fn views(saved: &[SavedSearch]) -> Vec<SavedSearchView> {
             depth: u32::try_from(search.query.depth.max(1)).unwrap_or(u32::MAX),
             any: search.query.match_mode == MatchMode::Any,
             favorites: search.scope == SavedScope::Favorites,
+            scope_label: search.scope.describe(),
+            skip_ignored: search.query.skip_ignored,
         })
         .collect()
 }
 
 impl Tab {
-    pub(super) fn saved_badge(&self, saved: &[SavedSearch]) -> Option<SavedBadge> {
+    /// Current tab's search scope expressed as a [`SavedScope`].
+    pub(super) fn current_saved_scope(&self, favorites: &[String]) -> SavedScope {
+        match &self.scope {
+            None => SavedScope::CurrentFolder,
+            Some(folders) if !favorites.is_empty() && *folders == *favorites => {
+                SavedScope::Favorites
+            }
+            Some(folders) => SavedScope::Folders(
+                folders
+                    .iter()
+                    .map(std::path::PathBuf::from)
+                    .collect(),
+            ),
+        }
+    }
+
+    pub(super) fn saved_badge(
+        &self,
+        saved: &[SavedSearch],
+        favorites: &[String],
+    ) -> Option<SavedBadge> {
         let search = self.search.as_ref()?;
         let found = saved.iter().find(|s| Some(s.id) == search.saved_from)?;
+        let scope = self.current_saved_scope(favorites);
         Some(SavedBadge {
             id: found.id,
             name: found.name.clone(),
-            modified: !found.query.same_query(search),
+            modified: !found.matches_tab(search, &scope),
         })
     }
 }
@@ -110,13 +138,24 @@ impl DirFleet {
         match event {
             Event::SaveSearch { tab, name } => return Self::save_search(model, tab, &name),
             Event::UpdateSavedSearch { tab } => {
-                let Some(search) = tab_id(tab)
+                let favorites: Vec<String> = model
+                    .sidebar
+                    .favorites
+                    .iter()
+                    .map(|f| f.path.clone())
+                    .collect();
+                let Some((search, scope)) = tab_id(tab)
                     .and_then(|id| model.tabs.get(&id))
-                    .and_then(|state| state.search.clone())
+                    .and_then(|state| {
+                        let search = state.search.clone()?;
+                        Some((search, state.current_saved_scope(&favorites)))
+                    })
                 else {
                     return Command::done();
                 };
-                if let Some(saved) = searches
+                if let Some(saved) = model
+                    .saved
+                    .searches
                     .iter_mut()
                     .find(|s| Some(s.id) == search.saved_from)
                 {
@@ -124,6 +163,7 @@ impl DirFleet {
                         saved_from: None,
                         ..search
                     };
+                    saved.scope = scope;
                 }
             }
             Event::RevertSearch { tab } => {
@@ -172,6 +212,12 @@ impl DirFleet {
 
     /// Saves the tab's search under a free name based on `name`.
     fn save_search(model: &mut Model, tab: u32, name: &str) -> Command<Effect, Event> {
+        let favorites: Vec<String> = model
+            .sidebar
+            .favorites
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
         let Some(state) = tab_id(tab).and_then(|id| model.tabs.get_mut(&id)) else {
             return Command::done();
         };
@@ -180,16 +226,13 @@ impl DirFleet {
         };
         let id = model.saved.next_id();
         let name = model.saved.free_name(name);
-        let scope = if state.scope.is_some() {
-            SavedScope::Favorites
-        } else {
-            SavedScope::CurrentFolder
-        };
+        let scope = state.current_saved_scope(&favorites);
         model.saved.searches.push(SavedSearch {
             id,
             name,
             query: Search {
                 saved_from: None,
+                depth: search.depth.max(1),
                 ..search.clone()
             },
             scope,
@@ -307,6 +350,7 @@ impl DirFleet {
             tabs,
             generation,
             files,
+            settings,
             ..
         } = model;
         let Some(tab_key) = tab_id(tab) else {
@@ -325,10 +369,20 @@ impl DirFleet {
                     .collect(),
             ),
         };
+        state.scope_is_favorites = saved.scope == SavedScope::Favorites;
+        let mut query = saved.query;
+        if query.depth == 0 {
+            query.depth = if state.scope.is_some() {
+                settings.search_favorites_depth.max(1) as usize
+            } else {
+                settings.search_default_depth.max(1) as usize
+            };
+        }
         state.set_search(Some(Search {
             saved_from: Some(id),
-            ..saved.query
+            ..query
         }));
+        state.walk_stopped = false;
         Self::record_search(files, tab_key, state.commit_search());
         render().and(Self::refilter(state, tab, generation))
     }

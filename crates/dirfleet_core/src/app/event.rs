@@ -228,10 +228,27 @@ pub enum Event {
     StopSearch {
         tab: u32,
     },
+    /// Restart a stopped search walk.
+    ResumeSearch {
+        tab: u32,
+    },
     /// Search the favorites instead of the tab's folder, or go back to it.
     SetSearchFavorites {
         tab: u32,
         on: bool,
+    },
+    /// Forget all recent search queries.
+    ClearRecentSearches,
+    /// Remove a single recent search query by index.
+    DeleteRecentSearch {
+        index: u32,
+    },
+    /// Update persistent default search settings.
+    SetSearchDefaults {
+        depth: u32,
+        favorites_depth: u32,
+        skip_ignored: bool,
+        case_sensitive: bool,
     },
     AddFavorite {
         path: String,
@@ -1384,6 +1401,20 @@ pub enum Event {
     DiscardPluginResults {
         key: String,
     },
+    /// Open the tab's search with subfolders enabled (e.g. `Ctrl+Shift+F`).
+    #[serde(skip)]
+    #[facet(skip)]
+    OpenDeepSearch {
+        tab: u32,
+    },
+    /// Change the tab's search scope to custom folders (or empty for the
+    /// tab's own folder), automatically applying the user's multi-folder depth.
+    #[serde(skip)]
+    #[facet(skip)]
+    SetSearchScope {
+        tab: u32,
+        folders: Vec<String>,
+    },
     /// Open the tab's search with the options its last one had (subfolders,
     /// match case…), for a shell whose search bar opens before anything is
     /// typed (the egui app).
@@ -1486,9 +1517,15 @@ impl Event {
                 | Self::CloseSearch { .. }
                 | Self::SearchEscape { .. }
                 | Self::StopSearch { .. }
+                | Self::ResumeSearch { .. }
                 | Self::SetSearchFavorites { .. }
+                | Self::SetSearchScope { .. }
+                | Self::ClearRecentSearches
+                | Self::DeleteRecentSearch { .. }
+                | Self::SetSearchDefaults { .. }
                 | Self::SearchPaused { .. }
                 | Self::OpenSearch { .. }
+                | Self::OpenDeepSearch { .. }
                 | Self::EditSearchQuery { .. }
                 | Self::Walked { .. }
         )

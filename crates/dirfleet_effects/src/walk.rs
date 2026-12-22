@@ -301,9 +301,12 @@ impl Walk<'_> {
     }
 }
 
-/// Walks `roots` `depth` levels below each (1 lists the roots' children
-/// only), calling `on_partial` with what was found so far every
-/// [`PARTIAL_INTERVAL`]. Returns an empty listing when `cancel` is set.
+/// Walks `roots` up to `depth` levels.
+///
+/// `0` or `>= UNLIMITED_DEPTH` means unlimited; `1` lists the roots' direct
+/// children only; `2` adds immediate subfolders, etc. Calls `on_partial` with
+/// what was found so far every [`PARTIAL_INTERVAL`], and returns an empty
+/// listing when `cancel` is set.
 pub fn walk(
     roots: &[PathBuf],
     depth: usize,
@@ -328,10 +331,15 @@ pub fn walk(
         .cloned()
         .collect();
 
+    let max_depth = if depth == 0 || depth >= dirfleet_core::search::UNLIMITED_DEPTH {
+        usize::MAX
+    } else {
+        depth
+    };
     let walk = Walk {
-        // `depth` counts levels below the root, matching the former
-        // `walkdir` `max_depth(depth + 1)`.
-        max_depth: depth + 1,
+        // `visit()` starts at depth 1 for the root folder, so `depth = 1`
+        // visits only the root, `depth = 2` adds immediate subfolders, etc.
+        max_depth,
         show_hidden,
         cancel,
         options,

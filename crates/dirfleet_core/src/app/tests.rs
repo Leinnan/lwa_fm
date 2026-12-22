@@ -3279,11 +3279,25 @@ fn the_favorites_can_be_searched_instead_of_the_folder() {
         walk.operation.roots,
         vec!["/f1".to_owned(), "/f2".to_owned()]
     );
-    assert_eq!(walk.operation.depth, 1);
+    // Favorites automatically enables subfolders using search_favorites_depth (Unlimited).
+    assert_eq!(walk.operation.depth, crate::search::UNLIMITED_DEPTH_U32);
     assert_eq!(
         shown(&app, &model).search.expect("open").scope,
         SearchScope::Favorites
     );
+
+    // Clearing the query in Favorites awaits a new query instead of dumping all contents.
+    let mut cmd = app.update(
+        Event::EditSearchQuery {
+            tab,
+            text: String::new(),
+            chips: SharedChips::default(),
+            record: true,
+        },
+        &mut model,
+    );
+    assert!(walks(&mut cmd).is_empty(), "must not walk empty Favorites");
+    assert!(shown(&app, &model).search.expect("open").awaiting_query);
 
     let mut cmd = app.update(Event::CloseSearch { tab }, &mut model);
     assert!(
@@ -3291,6 +3305,97 @@ fn the_favorites_can_be_searched_instead_of_the_folder() {
             .any(|e| matches!(e, Effect::ListDir(r) if r.operation.path == "/x")),
         "closing goes back to the folder"
     );
+}
+
+#[test]
+fn stop_search_clears_loading_and_resume_restarts_walk() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    open(&app, &mut model, tab, "/x", &[entry("a", false)]);
+    let _ = app.update(Event::SetSearchDepth { tab, depth: 3 }, &mut model);
+    let mut cmd = search_text(&app, &mut model, tab, "a");
+    let walk = walks(&mut cmd).pop().expect("walk started");
+    let id = walk.operation.id;
+
+    // Stop BEFORE any partial update arrives: loading must not stay stuck!
+    let mut cmd = app.update(Event::StopSearch { tab }, &mut model);
+    assert!(
+        cmd.effects()
+            .any(|e| matches!(e, Effect::StopWalk(r) if r.operation.id == id))
+    );
+    let view = shown(&app, &model);
+    assert!(!view.loading, "loading must clear on StopSearch");
+    let sv = view.search.expect("search open");
+    assert!(sv.stopped);
+    assert!(!sv.searching);
+
+    // Resume restarts the walk and clears `stopped`.
+    let mut cmd = app.update(Event::ResumeSearch { tab }, &mut model);
+    assert!(walks(&mut cmd).pop().is_some(), "ResumeSearch restarts walk");
+    assert!(!shown(&app, &model).search.expect("open").stopped);
+}
+
+#[test]
+fn history_preserves_favorites_scope_and_update_saved_search_updates_scope() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    open(&app, &mut model, tab, "/origin", &[entry("a", false)]);
+    let _ = app.update(Event::AddFavorite { path: "/fav".into() }, &mut model);
+
+    let _ = app.update(Event::OpenSearch { tab }, &mut model);
+    let _ = app.update(Event::SetSearchText { tab, text: "report".into() }, &mut model);
+    let _ = app.update(Event::CommitSearchText { tab }, &mut model);
+    let _ = app.update(
+        Event::SaveSearch {
+            tab,
+            name: "Reports".into(),
+        },
+        &mut model,
+    );
+    let saved_id = app.view(&model).saved_searches[0].id;
+    assert!(!app.view(&model).saved_searches[0].favorites);
+
+    // Switch to Favorites and commit: badge shows modified, Update persists scope.
+    let _ = app.update(Event::SetSearchFavorites { tab, on: true }, &mut model);
+    assert!(shown(&app, &model).saved.expect("badge").modified);
+    let _ = app.update(Event::UpdateSavedSearch { tab }, &mut model);
+    let updated = &app.view(&model).saved_searches[0];
+    assert_eq!(updated.id, saved_id);
+    assert!(updated.favorites, "UpdateSavedSearch must persist Favorites scope");
+    assert!(!shown(&app, &model).saved.expect("badge").modified);
+
+    // Navigating away and pressing Back restores Favorites scope!
+    open(&app, &mut model, tab, "/other", &[entry("b", false)]);
+    let mut cmd = app.update(Event::Back { tab }, &mut model);
+    let walk = walks(&mut cmd).pop().expect("Back restores Favorites walk");
+    assert_eq!(walk.operation.roots, vec!["/fav".to_owned()]);
+    assert_eq!(
+        shown(&app, &model).search.expect("open").scope,
+        SearchScope::Favorites
+    );
+}
+
+#[test]
+fn open_deep_search_and_recent_searches_work() {
+    let app = DirFleet;
+    let mut model = Model::default();
+    let tab = window(&app, &mut model);
+    open(&app, &mut model, tab, "/x", &[entry("a", false)]);
+
+    let _ = app.update(Event::OpenDeepSearch { tab }, &mut model);
+    let sv = shown(&app, &model).search.expect("open");
+    assert!(sv.depth > 1, "OpenDeepSearch must enable subfolders");
+
+    let _ = app.update(Event::SetSearchText { tab, text: "invoice".into() }, &mut model);
+    let _ = app.update(Event::CommitSearchText { tab }, &mut model);
+    let recent = app.view(&model).recent_searches;
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].query, "invoice");
+
+    let _ = app.update(Event::ClearRecentSearches, &mut model);
+    assert!(app.view(&model).recent_searches.is_empty());
 }
 
 fn system_ops(cmd: &mut Command<Effect, Event>) -> Vec<SystemOp> {
@@ -11063,7 +11168,7 @@ fn file_contents_are_searched_once_the_term_is_committed_and_rows_show_the_match
     assert_eq!(read.chips, std::slice::from_ref(&term));
     assert_eq!(
         (walk.operation.depth, walk.operation.skip_ignored),
-        (0, false)
+        (1, false)
     );
     let view = shown(&app, &model);
     assert!(view.show_match);

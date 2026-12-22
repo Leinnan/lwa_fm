@@ -21,6 +21,16 @@ use crate::search::{Age, Chip, Cmp, FileKind, MatchMode, Search, query};
 
 /// How long typing must pause before it is recorded in history.
 const TYPING_COMMIT_MILLIS: u64 = 700;
+/// Maximum number of recent searches remembered across launches.
+const MAX_RECENT_SEARCHES: usize = 20;
+
+/// A recent search query exposed to shells for autocomplete.
+#[derive(Facet, Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct RecentSearchView {
+    pub query: String,
+    pub favorites: bool,
+    pub depth: u32,
+}
 
 /// Read `roots` and their subfolders `depth` levels deep, handing over what
 /// was found so far, then all of it. Stopped by [`StopWalk`].
@@ -132,6 +142,19 @@ pub struct SearchView {
     pub skip_ignored: bool,
     /// How many files' contents were read, while contents are searched.
     pub scanned: u32,
+    /// Scope is Favorites or custom folders, with no query or filter yet:
+    /// no walk runs until the user enters one.
+    pub awaiting_query: bool,
+    /// The last walk was stopped by the user before completing (`ResumeSearch` restarts it).
+    pub stopped: bool,
+    /// Subfolder recursion has no depth limit.
+    pub unlimited: bool,
+    /// Number of folders searched when in a multi-folder scope.
+    pub folder_count: u32,
+    /// Human-readable label for the active scope ("This folder", "Favorites", "3 folders").
+    pub scope_name: String,
+    /// Name of the folder closing search returns to.
+    pub origin_title: String,
 }
 
 /// How deep "Search subfolders" looks, as egui's.
@@ -305,7 +328,8 @@ impl Tab {
         self.search = search;
     }
 
-    /// What the tab reads now; `None` for the Trash and an empty tab.
+    /// What the tab reads now; `None` for the Trash, an empty tab, or a
+    /// scoped search (Favorites / custom folders) waiting for a query.
     pub(super) fn read_key(&self) -> Option<ReadKey> {
         // Folders shown instead of the tab's own need no folder of its own.
         let path = match (&self.path, &self.scope) {
@@ -313,6 +337,15 @@ impl Tab {
             (None, Some(_)) => String::new(),
             (None, None) => return None,
         };
+        // Never walk Favorites / custom folders with no query or filter.
+        if self.scope.is_some()
+            && self
+                .filter
+                .as_deref()
+                .is_none_or(|search| !search.has_scope_query())
+        {
+            return None;
+        }
         // Inside an archive only the folder shown is searched.
         if !self.is_local() {
             return Some(ReadKey {
@@ -424,14 +457,18 @@ impl Tab {
         }
     }
 
-    /// The history entry of what the tab shows, with its search.
+    /// The history entry of what the tab shows, with its search and scope.
     fn history_entry(&self) -> Option<HistoryEntry> {
         let path = if self.trash {
             CurrentPath::Trash
         } else {
             CurrentPath::One(self.path.clone()?.into())
         };
-        Some(HistoryEntry::new(path, self.search.clone()))
+        Some(HistoryEntry::new_scoped(
+            path,
+            self.search.clone(),
+            self.scope.clone(),
+        ))
     }
 
     /// Records the search in history, unless it is what was recorded last,
@@ -466,12 +503,30 @@ impl Tab {
     /// to search the favorites.
     pub(super) fn search_view(&self, has_favorites: bool) -> Option<SearchView> {
         let search = self.search.as_ref()?;
+        let awaiting_query = self.scope.is_some() && !search.has_scope_query();
         // As egui's: nothing matched in this folder alone, so offer more.
-        let nothing_here = search.has_query()
+        let nothing_here = !awaiting_query
+            && search.has_scope_query()
             && self.walk.is_none()
             && !self.loading
             && self.order.is_empty()
             && search.depth <= 1;
+        let folder_count = self
+            .scope
+            .as_ref()
+            .map_or(1, |folders| u32::try_from(folders.len()).unwrap_or(u32::MAX));
+        let scope_name = match &self.scope {
+            None => "This folder".to_owned(),
+            Some(_) if self.scope_is_favorites => format!("Favorites ({folder_count})"),
+            Some(folders) if folders.len() == 1 => {
+                Location::parse(&folders[0]).title()
+            }
+            Some(_) => format!("{folder_count} folders"),
+        };
+        let origin_title = self
+            .path
+            .as_deref()
+            .map_or_else(String::new, |p| Location::parse(p).title());
         Some(SearchView {
             offer_subfolders: nothing_here,
             offer_favorites: nothing_here && has_favorites && self.scope.is_none(),
@@ -513,6 +568,12 @@ impl Tab {
             } else {
                 0
             },
+            awaiting_query,
+            stopped: self.walk_stopped,
+            unlimited: search.is_unlimited(),
+            folder_count,
+            scope_name,
+            origin_title,
         })
     }
 
@@ -609,8 +670,20 @@ impl DirFleet {
                 .and(tab.stop_watching_search())
                 .and(Self::scan(tab, number));
         }
+        tab.walk_stopped = false;
         let Some(key) = tab.read_key() else {
-            return stop.and(tab.stop_watching_search());
+            // A scoped search with no query yet waits cleanly without walking.
+            tab.read = None;
+            tab.loading = false;
+            tab.reading = false;
+            tab.rewalk = false;
+            tab.error = None;
+            tab.listing = Arc::default();
+            tab.order = Vec::new();
+            tab.groups = Vec::new();
+            tab.matched = Arc::default();
+            tab.scanned = 0;
+            return stop.and(tab.stop_watching_search()).and(render());
         };
         tab.read = Some(key.clone());
         let stop = stop.and(Self::watch_search(tab, number, &key));
@@ -626,13 +699,7 @@ impl DirFleet {
         let walk = Command::stream_from_shell(SearchWalk {
             id: generation,
             roots: key.roots,
-            // A walk reads one level more than it is told (as egui's did):
-            // contents searched in the folder alone are its own files'.
-            depth: if key.content.is_some() && key.depth <= 1 {
-                0
-            } else {
-                u32::try_from(key.depth).unwrap_or(u32::MAX)
-            },
+            depth: u32::try_from(key.depth).unwrap_or(crate::search::UNLIMITED_DEPTH_U32),
             view: tab.list_view(),
             content: key.content,
             skip_ignored: key.skip_ignored,
@@ -762,8 +829,13 @@ impl DirFleet {
         matches!(
             event,
             Event::SetScope { .. }
+                | Event::SetSearchScope { .. }
                 | Event::OpenSearch { .. }
+                | Event::OpenDeepSearch { .. }
                 | Event::EditSearchQuery { .. }
+                | Event::ClearRecentSearches
+                | Event::DeleteRecentSearch { .. }
+                | Event::SetSearchDefaults { .. }
                 | Event::Walked { .. }
         )
     }
@@ -773,13 +845,42 @@ impl DirFleet {
     fn other_search_event(model: &mut Model, event: Event) -> Command<Effect, Event> {
         match event {
             Event::SetScope { tab, folders } => Self::set_scope(model, tab, folders),
+            Event::SetSearchScope { tab, folders } => Self::set_search_scope(model, tab, folders),
             Event::OpenSearch { tab } => Self::open_search(model, tab),
+            Event::OpenDeepSearch { tab } => Self::open_deep_search(model, tab),
             Event::EditSearchQuery {
                 tab,
                 text,
                 chips,
                 record,
             } => Self::edit_query(model, tab, text, chips.0, record),
+            Event::ClearRecentSearches => {
+                model.recent_searches.clear();
+                render()
+            }
+            Event::DeleteRecentSearch { index } => {
+                let idx = index as usize;
+                if idx < model.recent_searches.len() {
+                    model.recent_searches.remove(idx);
+                    return render();
+                }
+                Command::done()
+            }
+            Event::SetSearchDefaults {
+                depth,
+                favorites_depth,
+                skip_ignored,
+                case_sensitive,
+            } => {
+                model.settings.search_default_depth = depth.max(1);
+                model.settings.search_favorites_depth = favorites_depth.max(1);
+                if depth > 1 {
+                    model.settings.search_last_deep_depth = depth;
+                }
+                model.settings.search_default_skip_ignored = skip_ignored;
+                model.settings.search_default_case_sensitive = case_sensitive;
+                render()
+            }
             Event::Walked {
                 tab,
                 generation,
@@ -790,6 +891,7 @@ impl DirFleet {
     }
 
     /// The events that change a tab's search.
+    #[allow(clippy::too_many_lines)]
     pub(super) fn search_event(model: &mut Model, event: Event) -> Command<Effect, Event> {
         if Self::is_other_search_event(&event) {
             return Self::other_search_event(model, event);
@@ -802,6 +904,8 @@ impl DirFleet {
             generation,
             sidebar,
             files,
+            settings,
+            recent_searches,
             ..
         } = model;
         let Some(id) = tab_id(tab) else {
@@ -814,7 +918,10 @@ impl DirFleet {
         // Undo takes back the later edit alone.
         if !matches!(
             event,
-            Event::SetSearchText { .. } | Event::SearchPaused { .. } | Event::StopSearch { .. }
+            Event::SetSearchText { .. }
+                | Event::SearchPaused { .. }
+                | Event::StopSearch { .. }
+                | Event::ResumeSearch { .. }
         ) {
             Self::record_search(files, id, state.commit_search());
         }
@@ -857,31 +964,76 @@ impl DirFleet {
             }
             Event::SetSearchCase { on, .. } => search.case_sensitive = on,
             Event::SetSearchIgnored { on, .. } => search.skip_ignored = on,
-            Event::SetSearchDepth { depth, .. } => search.depth = depth.max(1) as usize,
+            Event::SetSearchDepth { depth, .. } => {
+                let d = depth.max(1);
+                search.depth = d as usize;
+                if d > 1 {
+                    settings.search_last_deep_depth = d;
+                }
+                if state.scope.is_none() {
+                    state.folder_depth = Some(d as usize);
+                }
+            }
             Event::SetSearchAny { any, .. } => {
                 search.match_mode = if any { MatchMode::Any } else { MatchMode::All };
             }
-            Event::StopSearch { .. } => return state.stop_walk().and(render()),
+            Event::StopSearch { .. } => {
+                state.loading = false;
+                state.rewalk = false;
+                state.walk_stopped = true;
+                return state.stop_walk().and(render());
+            }
+            Event::ResumeSearch { .. } => {
+                state.walk_stopped = false;
+                return render().and(Self::reread(state, tab, generation));
+            }
             Event::SetSearchFavorites { on, .. } => {
                 let favorites: Vec<String> =
                     sidebar.favorites.iter().map(|f| f.path.clone()).collect();
-                state.scope = (on && !favorites.is_empty()).then_some(favorites);
+                if on && !favorites.is_empty() {
+                    if state.scope.is_none() {
+                        state.folder_depth = Some(search.depth.max(1));
+                        if search.depth <= 1 {
+                            search.depth = settings.search_favorites_depth.max(1) as usize;
+                        }
+                    }
+                    state.scope = Some(favorites);
+                    state.scope_is_favorites = true;
+                } else {
+                    if state.scope.is_some() {
+                        search.depth = state
+                            .folder_depth
+                            .take()
+                            .unwrap_or_else(|| settings.search_default_depth.max(1) as usize);
+                    }
+                    state.scope = None;
+                    state.scope_is_favorites = false;
+                }
             }
             Event::SearchPaused { typed, .. } => {
                 // Typing went on: a later pause records it.
-                if typed == state.typed {
-                    Self::record_search(files, id, state.commit_search());
+                if typed == state.typed
+                    && let Some(change) = state.commit_search()
+                {
+                    Self::record_recent_search(recent_searches, state);
+                    Self::record_search(files, id, Some(change));
                 }
-                return Command::done();
+                return render();
             }
             _ => {}
         }
         if closed {
             state.scope = None;
+            state.scope_is_favorites = false;
+            state.folder_depth = None;
+            state.walk_stopped = false;
         }
         state.set_search((!closed).then_some(search));
-        if !typed_text {
-            Self::record_search(files, id, state.commit_search());
+        if !typed_text
+            && let Some(change) = state.commit_search()
+        {
+            Self::record_recent_search(recent_searches, state);
+            Self::record_search(files, id, Some(change));
         }
         render()
             .and(Self::refilter(state, tab, generation))
@@ -890,18 +1042,77 @@ impl DirFleet {
 }
 
 impl DirFleet {
-    /// Opens the tab's search, empty, with the options of the last one.
+    /// Records the tab's committed query in `recent_searches`.
+    pub(super) fn record_recent_search(
+        recent: &mut Vec<super::ops::PersistedRecentSearch>,
+        state: &Tab,
+    ) {
+        let Some(search) = state.search.as_ref().filter(|s| s.has_scope_query()) else {
+            return;
+        };
+        let text = query::format(search);
+        let text = text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let entry = super::ops::PersistedRecentSearch {
+            query: text,
+            favorites: state.scope_is_favorites,
+            depth: u32::try_from(search.depth.max(1)).unwrap_or(crate::search::UNLIMITED_DEPTH_U32),
+        };
+        recent.retain(|item| item.query != entry.query || item.favorites != entry.favorites);
+        recent.insert(0, entry);
+        recent.truncate(MAX_RECENT_SEARCHES);
+    }
+
+    /// Opens the tab's search, empty, with persistent defaults or its last options.
     fn open_search(model: &mut Model, tab: u32) -> Command<Effect, Event> {
+        let default_search = Search {
+            depth: model.settings.search_default_depth.max(1) as usize,
+            skip_ignored: model.settings.search_default_skip_ignored,
+            case_sensitive: model.settings.search_default_case_sensitive,
+            ..Search::default()
+        };
         let Some(state) = tab_id(tab).and_then(|id| model.tabs.get_mut(&id)) else {
             return Command::done();
         };
         if state.search.is_some() {
             return Command::done();
         }
-        let search = state.closed_search.clone().unwrap_or_default();
+        let search = state.closed_search.clone().unwrap_or(default_search);
         state.set_search(Some(search));
         // Opening is no step of its own: what follows is undone to an open,
         // empty search.
+        let _ = state.commit_search();
+        render().and(Self::refilter(state, tab, &mut model.generation))
+    }
+
+    /// Opens the tab's search with subfolders enabled (`Ctrl+Shift+F`).
+    fn open_deep_search(model: &mut Model, tab: u32) -> Command<Effect, Event> {
+        let deep_depth = model.settings.search_last_deep_depth.max(2) as usize;
+        let fav_depth = model.settings.search_favorites_depth.max(2) as usize;
+        let default_search = Search {
+            depth: deep_depth,
+            skip_ignored: model.settings.search_default_skip_ignored,
+            case_sensitive: model.settings.search_default_case_sensitive,
+            ..Search::default()
+        };
+        let Some(state) = tab_id(tab).and_then(|id| model.tabs.get_mut(&id)) else {
+            return Command::done();
+        };
+        let mut search = state
+            .search
+            .clone()
+            .or_else(|| state.closed_search.clone())
+            .unwrap_or(default_search);
+        if search.depth <= 1 {
+            search.depth = if state.scope.is_some() {
+                fav_depth
+            } else {
+                deep_depth
+            };
+        }
+        state.set_search(Some(search));
         let _ = state.commit_search();
         render().and(Self::refilter(state, tab, &mut model.generation))
     }
@@ -919,6 +1130,7 @@ impl DirFleet {
             tabs,
             generation,
             files,
+            recent_searches,
             ..
         } = model;
         let Some((id, state)) = tab_id(tab).and_then(|id| Some((id, tabs.get_mut(&id)?))) else {
@@ -935,7 +1147,10 @@ impl DirFleet {
         state.set_search(Some(search));
         let mut typing = Command::done();
         if record {
-            Self::record_search(files, id, state.commit_search());
+            if let Some(change) = state.commit_search() {
+                Self::record_recent_search(recent_searches, state);
+                Self::record_search(files, id, Some(change));
+            }
         } else if typed {
             state.typed += 1;
             let typed = state.typed;
@@ -949,6 +1164,46 @@ impl DirFleet {
             .and(typing)
     }
 
+    /// Changes the tab's search scope to custom `folders` (or empty to return
+    /// to the tab's own folder), automatically applying the user's multi-folder
+    /// depth when entering scope.
+    fn set_search_scope(
+        model: &mut Model,
+        tab: u32,
+        folders: Vec<String>,
+    ) -> Command<Effect, Event> {
+        let Model {
+            tabs,
+            generation,
+            settings,
+            ..
+        } = model;
+        let Some(state) = tab_id(tab).and_then(|id| tabs.get_mut(&id)) else {
+            return Command::done();
+        };
+        let mut search = state.search.clone().unwrap_or_default();
+        if folders.is_empty() {
+            if state.scope.is_some() {
+                search.depth = state
+                    .folder_depth
+                    .take()
+                    .unwrap_or_else(|| settings.search_default_depth.max(1) as usize);
+            }
+            state.scope = None;
+        } else {
+            if state.scope.is_none() {
+                state.folder_depth = Some(search.depth.max(1));
+                if search.depth <= 1 {
+                    search.depth = settings.search_favorites_depth.max(1) as usize;
+                }
+            }
+            state.scope = Some(folders);
+        }
+        state.scope_is_favorites = false;
+        state.set_search(Some(search));
+        render().and(Self::refilter(state, tab, generation))
+    }
+
     /// The folders a Rust shell shows in the tab instead of its own.
     fn set_scope(model: &mut Model, tab: u32, folders: Vec<String>) -> Command<Effect, Event> {
         let Some(state) = tab_id(tab).and_then(|id| model.tabs.get_mut(&id)) else {
@@ -959,6 +1214,7 @@ impl DirFleet {
             return Command::done();
         }
         state.scope = scope;
+        state.scope_is_favorites = false;
         render().and(Self::refilter(state, tab, &mut model.generation))
     }
 }
@@ -1006,10 +1262,13 @@ const fn search_tab(event: &Event) -> Option<u32> {
         | Event::SetSearchAny { tab, .. }
         | Event::CloseSearch { tab }
         | Event::StopSearch { tab }
+        | Event::ResumeSearch { tab }
         | Event::SetSearchFavorites { tab, .. }
+        | Event::SetSearchScope { tab, .. }
         | Event::SearchPaused { tab, .. }
         | Event::SearchEscape { tab }
         | Event::OpenSearch { tab }
+        | Event::OpenDeepSearch { tab }
         | Event::EditSearchQuery { tab, .. } => Some(*tab),
         _ => None,
     }

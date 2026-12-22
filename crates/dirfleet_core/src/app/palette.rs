@@ -25,6 +25,7 @@ pub enum CommandId {
     Up,
     Refresh,
     Find,
+    DeepFind,
     GoToFolder,
     Palette,
     Settings,
@@ -79,6 +80,7 @@ impl CommandId {
         matches!(
             self,
             Self::Find
+                | Self::DeepFind
                 | Self::Settings
                 | Self::ToggleSidebar
                 | Self::QuickLook
@@ -173,7 +175,7 @@ impl super::DirFleet {
                 selected: false,
             },
             CommandId::CompareFolders => Event::CompareFolders { window },
-            CommandId::Find
+            CommandId::Find | CommandId::DeepFind
             | CommandId::Settings
             | CommandId::ToggleSidebar
             | CommandId::QuickLook
@@ -187,12 +189,13 @@ impl super::DirFleet {
 }
 
 impl CommandId {
-    pub const ALL: [Self; 48] = [
+    pub const ALL: [Self; 49] = [
         Self::Back,
         Self::Forward,
         Self::Up,
         Self::Refresh,
         Self::Find,
+        Self::DeepFind,
         Self::GoToFolder,
         Self::Palette,
         Self::Settings,
@@ -251,6 +254,7 @@ impl CommandId {
             Self::Up => "Enclosing Folder",
             Self::Refresh => "Refresh",
             Self::Find => "Find",
+            Self::DeepFind => "Find in subfolders",
             Self::GoToFolder => "Go to Folder…",
             Self::Palette => "Commands…",
             Self::Settings => "Settings…",
@@ -320,6 +324,7 @@ impl CommandId {
             Self::Up => "⌘↑",
             Self::Refresh => "⌘R",
             Self::Find => "⌘F",
+            Self::DeepFind => "⇧⌘F",
             Self::GoToFolder => "⇧⌘G",
             Self::Palette => "⇧⌘P",
             Self::Settings => "⌘,",
@@ -375,6 +380,7 @@ impl CommandId {
             Self::Up => "Alt+Up",
             Self::Refresh => "F5",
             Self::Find => "Ctrl+F",
+            Self::DeepFind => "Ctrl+Shift+F",
             Self::GoToFolder => "Ctrl+L",
             Self::Palette => "Ctrl+Shift+P",
             Self::Settings => "Ctrl+,",
@@ -468,7 +474,11 @@ impl CommandId {
             | Self::InvertSelection
             | Self::SelectByPattern
             | Self::SelectSameExtension => "Edit",
-            Self::Find | Self::SaveSearch | Self::FindDuplicates | Self::CompareFolders => {
+            Self::Find
+            | Self::DeepFind
+            | Self::SaveSearch
+            | Self::FindDuplicates
+            | Self::CompareFolders => {
                 "Search and Tools"
             }
             Self::Palette | Self::Settings | Self::ShortcutHelp => "App",

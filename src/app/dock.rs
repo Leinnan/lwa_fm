@@ -248,6 +248,9 @@ pub struct TabData {
     /// The core's search, as of its last view: the search bar's widgets
     /// edit it and send what changed back (`Workspace::edit_search`).
     pub search: Option<Search>,
+    /// The core's read-only view of the active search (scope name, awaiting
+    /// query, stopped state, content scan progress, etc.).
+    pub search_view: Option<dirfleet_core::app::SearchView>,
     /// The address bar is being edited: its text and suggestions.
     pub(crate) path_edit: Option<crate::app::directory_path_info::DirectoryPathInfo>,
     pub load: LoadState,
@@ -586,6 +589,7 @@ impl TabData {
             display_type: DisplayType::default(),
             folder_view: dirfleet_core::app::FolderView::default(),
             search: None,
+            search_view: None,
             path_edit: None,
             load: LoadState::Idle,
             top_display_path,
@@ -715,15 +719,137 @@ impl MyTabViewer<'_> {
         }
     }
 
-    /// The message shown in place of an empty folder.
+    /// The message shown in place of an empty folder, an awaiting-query
+    /// Favorites/custom scope, or a zero-result search with recovery actions.
+    #[allow(clippy::too_many_lines)]
     fn empty_folder_message(ui: &mut Ui, tab: &TabData) {
         let area = ui.available_rect_before_wrap();
-        let rect = egui::Rect::from_center_size(area.center(), egui::vec2(area.width(), 80.0));
+        let rect = egui::Rect::from_center_size(
+            area.center(),
+            egui::vec2(area.width().min(560.0), 220.0),
+        );
         let mut message = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(rect)
                 .layout(egui::Layout::top_down(egui::Align::Center)),
         );
+        let palette = crate::app::ui::Palette::of(&message);
+        if let Some(sv) = &tab.search_view
+            && sv.awaiting_query
+        {
+            message.label(
+                crate::app::ui::glyph(lucide_icons::Icon::Search)
+                    .size(28.0)
+                    .color(palette.text_weak),
+            );
+            message.add_space(6.0);
+            message.strong(format!("Search across {}", sv.scope_name));
+            message.weak("Type a name, add a filter, or pick a quick start below.");
+            message.add_space(10.0);
+            let tab_num = tab.id.number();
+            message.horizontal_wrapped(|ui| {
+                for (label, token) in [
+                    ("Images", "kind:image"),
+                    ("Videos", "kind:video"),
+                    ("Documents", "kind:doc"),
+                    ("Modified today", "modified:today"),
+                    ("Over 100 MB", "size:>100mb"),
+                ] {
+                    if ui.button(label).clicked() {
+                        ActionToPerform::CoreEvent(Box::new(
+                            dirfleet_core::app::Event::ToggleSearchFilter {
+                                tab: tab_num,
+                                token: token.to_owned(),
+                            },
+                        ))
+                        .schedule(ui.ctx());
+                    }
+                }
+            });
+            return;
+        }
+        if tab.is_searching() {
+            let sv = tab.search_view.as_ref();
+            let scope_label = sv.map_or("this folder", |s| s.scope_name.as_str());
+            message.label(
+                crate::app::ui::glyph(lucide_icons::Icon::SearchX)
+                    .size(26.0)
+                    .color(palette.text_weak),
+            );
+            message.add_space(6.0);
+            message.strong(format!("No matches found in {scope_label}"));
+            if sv.is_some_and(|s| s.stopped) {
+                message.weak("Search was stopped before finishing.");
+            } else {
+                message.weak("Try broadening the scope or adjusting your filters.");
+            }
+            message.add_space(10.0);
+            let tab_num = tab.id.number();
+            let has_favorites = !Locations::favorites(ui.ctx()).locations.is_empty();
+            message.horizontal_wrapped(|ui| {
+                if let Some(sv) = sv {
+                    if sv.stopped && ui.button("Resume search").clicked() {
+                        ActionToPerform::CoreEvent(Box::new(
+                            dirfleet_core::app::Event::ResumeSearch { tab: tab_num },
+                        ))
+                        .schedule(ui.ctx());
+                    }
+                    if sv.depth <= 1 && ui.button("Include subfolders").clicked() {
+                        ActionToPerform::CoreEvent(Box::new(
+                            dirfleet_core::app::Event::SetSearchDepth {
+                                tab: tab_num,
+                                depth: 4,
+                            },
+                        ))
+                        .schedule(ui.ctx());
+                    } else if sv.depth > 1 && !sv.unlimited && ui.button("Search all subfolders").clicked() {
+                        ActionToPerform::CoreEvent(Box::new(
+                            dirfleet_core::app::Event::SetSearchDepth {
+                                tab: tab_num,
+                                depth: crate::app::search::UNLIMITED_DEPTH_U32,
+                            },
+                        ))
+                        .schedule(ui.ctx());
+                    }
+                    if has_favorites
+                        && sv.scope == dirfleet_core::app::SearchScope::Folder
+                        && ui.button("Search Favorites").clicked()
+                    {
+                        TabAction::SearchInFavorites(true).schedule_tab(ui.ctx(), tab.id);
+                    }
+                    if sv.case_sensitive && ui.button("Turn off Match case").clicked() {
+                        ActionToPerform::CoreEvent(Box::new(
+                            dirfleet_core::app::Event::SetSearchCase {
+                                tab: tab_num,
+                                on: false,
+                            },
+                        ))
+                        .schedule(ui.ctx());
+                    }
+                    if sv.skip_ignored && ui.button("Include .gitignore'd").clicked() {
+                        ActionToPerform::CoreEvent(Box::new(
+                            dirfleet_core::app::Event::SetSearchIgnored {
+                                tab: tab_num,
+                                on: false,
+                            },
+                        ))
+                        .schedule(ui.ctx());
+                    }
+                }
+                if ui.button("Clear filters").clicked() {
+                    ActionToPerform::CoreEvent(Box::new(
+                        dirfleet_core::app::Event::EditSearchQuery {
+                            tab: tab_num,
+                            text: String::new(),
+                            chips: dirfleet_core::app::SharedChips::default(),
+                            record: true,
+                        },
+                    ))
+                    .schedule(ui.ctx());
+                }
+            });
+            return;
+        }
         if tab.current_path.is_trash() {
             message.weak(format!("The {} is empty", crate::fileops::trash_bin::LABEL));
             return;
@@ -802,7 +928,7 @@ impl MyTabViewer<'_> {
             Id::unique("view_background").with(tab_id),
             egui::Sense::click_and_drag(),
         );
-        if !tab.load.is_loading() && tab.rows.order.is_empty() && !tab.is_searching() {
+        if !tab.load.is_loading() && tab.rows.order.is_empty() {
             Self::empty_folder_message(ui, tab);
         }
         Some(ViewHeader {

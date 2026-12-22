@@ -43,10 +43,17 @@ pub struct SavedSearch {
 }
 
 impl SavedSearch {
+    /// Whether the tab's `search` and `scope` still match this saved search.
+    pub fn matches_tab(&self, search: &Search, scope: &SavedScope) -> bool {
+        self.query.same_query(search) && self.scope == *scope
+    }
+
     /// "report ext:pdf — in the open folder", for tooltips.
     pub fn summary(&self) -> String {
         let text = query::format(&self.query);
-        let depth = if self.query.depth > 1 {
+        let depth = if self.query.depth >= super::UNLIMITED_DEPTH {
+            " and all subfolders"
+        } else if self.query.depth > 1 {
             " and its subfolders"
         } else {
             ""

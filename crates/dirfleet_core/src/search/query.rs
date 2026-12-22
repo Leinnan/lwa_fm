@@ -30,6 +30,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("size:>10mb", "Size; also <, <=, >=, = and kb, mb, gb"),
     ("modified:week", "today, week, month, year"),
     ("opened:week", "Opened today, week, month, year"),
+    ("tag:work", "Items with the \"work\" tag"),
     ("in:\"D:\\Work\"", "Also search this folder"),
     (
         "content:TODO",
@@ -113,6 +114,111 @@ pub fn format_size(bytes: u64) -> String {
         }
     }
     format!("{bytes}b")
+}
+
+/// Splits `input` into remaining text and complete `key:value` filter chips.
+///
+/// Only tokens followed by whitespace are converted, respecting double-quoted
+/// values with spaces such as `in:"/My Folder" `, `tag:"In Progress" `, or
+/// `content:"hello world" `.
+pub fn extract_complete_tokens(input: &str) -> (String, Vec<Chip>) {
+    let mut kept = String::new();
+    let mut chips = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < input.len() {
+        // Preserve leading whitespace so spacing stays natural.
+        let ws_start = i;
+        while i < input.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i > ws_start {
+            kept.push_str(&input[ws_start..i]);
+        }
+        if i >= input.len() {
+            break;
+        }
+        let tok_start = i;
+        let mut quoted = false;
+        while i < input.len() {
+            let Some(ch) = input[i..].chars().next() else {
+                break;
+            };
+            if ch == '"' {
+                quoted = !quoted;
+                i += ch.len_utf8();
+            } else if ch.is_whitespace() && !quoted {
+                break;
+            } else {
+                i += ch.len_utf8();
+            }
+        }
+        let token = &input[tok_start..i];
+        let followed_by_ws = i < input.len()
+            && input[i..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace);
+        if followed_by_ws
+            && !quoted
+            && !token.starts_with('"')
+            && let Some(chip) = parse_filter(token)
+        {
+            chips.push(chip);
+            continue;
+        }
+        kept.push_str(token);
+    }
+    if !chips.is_empty() {
+        let trailing_ws = input.chars().last().is_some_and(char::is_whitespace);
+        let mut tidy = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+        if trailing_ws && !tidy.is_empty() {
+            tidy.push(' ');
+        }
+        kept = tidy;
+    }
+    (kept, chips)
+}
+
+/// Returns `(byte_start, byte_end, slice)` for the token around `cursor_char`
+/// (a character index into `input`), respecting double quotes. Used by live
+/// autocomplete to inspect the token currently being typed.
+pub fn active_token_at(input: &str, cursor_char: usize) -> Option<(usize, usize, &str)> {
+    let cursor_byte = input
+        .char_indices()
+        .nth(cursor_char)
+        .map_or(input.len(), |(idx, _)| idx);
+    let mut i = 0;
+    while i < input.len() {
+        while i < input.len()
+            && input[i..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace)
+        {
+            i += input[i..].chars().next().map_or(1, char::len_utf8);
+        }
+        let start = i;
+        let mut quoted = false;
+        while i < input.len() {
+            let Some(ch) = input[i..].chars().next() else {
+                break;
+            };
+            if ch == '"' {
+                quoted = !quoted;
+                i += ch.len_utf8();
+            } else if ch.is_whitespace() && !quoted {
+                break;
+            } else {
+                i += ch.len_utf8();
+            }
+        }
+        let end = i;
+        if cursor_byte >= start && cursor_byte <= end && end > start {
+            return Some((start, end, &input[start..end]));
+        }
+    }
+    None
 }
 
 /// Turns one `key:value` token into a chip, if it is one.
@@ -434,6 +540,33 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(format(&search), "a OR b OR c kind:video");
+    }
+
+    #[test]
+    fn extract_complete_tokens_respects_quoted_spaces() {
+        let (kept, chips) =
+            super::extract_complete_tokens(r#"report in:"/My Folder" tag:"In Progress" ext:pdf"#);
+        assert_eq!(kept, "report ext:pdf");
+        assert_eq!(
+            chips,
+            vec![
+                Chip::In(PathBuf::from("/My Folder")),
+                Chip::Tag("In Progress".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn active_token_at_finds_token_under_caret() {
+        assert_eq!(
+            super::active_token_at("report ext:pd", 13),
+            Some((7, 13, "ext:pd"))
+        );
+        assert_eq!(
+            super::active_token_at(r#"in:"/My Fold"#, 12),
+            Some((0, 12, r#"in:"/My Fold"#))
+        );
+        assert_eq!(super::active_token_at("report ", 7), None);
     }
 
     #[test]

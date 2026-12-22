@@ -249,6 +249,8 @@ mod tests {
             depth: 3,
             any: false,
             favorites: true,
+            scope_label: "favorites".to_owned(),
+            skip_ignored: false,
         }
     }
 

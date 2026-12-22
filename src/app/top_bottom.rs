@@ -153,6 +153,33 @@ impl App {
                 path_ui.spacing_mut().item_spacing.x = 0.0;
                 super::breadcrumbs::show(&mut path_ui, tab);
             }
+            (None, _) if tab.current_path.multiple_paths() => {
+                let sv = tab.search_view.as_ref();
+                let origin = sv
+                    .map(|s| s.origin_title.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Back");
+                let btn_job = dropdown_job(&path_ui, Some(Icon::ArrowLeft), origin, Palette::of(&path_ui).text, false);
+                if path_ui
+                    .small_button(btn_job)
+                    .on_hover_text("Return to folder (close search)")
+                    .clicked()
+                {
+                    ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::CloseSearch {
+                        tab: tab_id.number(),
+                    }))
+                    .schedule(path_ui.ctx());
+                }
+                path_ui.separator();
+                let label = sv.map_or("Favorites", |s| s.scope_name.as_str());
+                let icon = if sv.is_some_and(|s| s.scope_name.starts_with("Favorites")) {
+                    Icon::Star
+                } else {
+                    Icon::FolderSearch
+                };
+                path_ui.label(ui::glyph(icon).size(13.0).color(Palette::of(&path_ui).accent));
+                path_ui.strong(label);
+            }
             (None, _) => {
                 path_ui.add(egui::Label::new(tab.current_path.get_name_from_path()).truncate());
             }
@@ -183,6 +210,21 @@ impl App {
         // What Undo and Redo would do, as the core words it.
         let undo = self.tabs.core_view().undo.clone();
         let redo = self.tabs.core_view().redo.clone();
+        let has_favorites = !Locations::favorites(ctx).locations.is_empty();
+        let core_settings = self.tabs.core_view().settings.clone();
+        let current_scope_tab = self
+            .tabs
+            .get_current_index()
+            .and_then(|id| self.tabs.shown_in_core(id))
+            .map(|ct| ct.scope.clone())
+            .unwrap_or_default();
+        let core_favorites: Vec<String> = self
+            .tabs
+            .core_view()
+            .favorites
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
         let mut inline_search = false;
         let mut search_out = SearchBarOutput {
             before: self
@@ -190,6 +232,10 @@ impl App {
                 .get_current_tab()
                 .and_then(|tab| tab.search.clone()),
             ..SearchBarOutput::default()
+        };
+        let search_ctx = UnifiedSearchCtx {
+            has_favorites,
+            settings: &core_settings,
         };
         // A fixed height: a resizable panel keeps whatever height it once
         // had in memory, and the bar used to grow and never shrink back.
@@ -254,11 +300,11 @@ impl App {
                     let idle_width = (left * 0.25).clamp(240.0, 320.0);
                     let inline = left - idle_width - gap >= MIN_PATH_WIDTH;
                     let field_width = if tab.search.is_some() {
-                        (left - gap - MIN_SEARCHING_PATH_WIDTH).clamp(idle_width, 520.0)
+                        (left - gap - MIN_SEARCHING_PATH_WIDTH).clamp(idle_width, 580.0)
                     } else {
                         idle_width
                     };
-                    inline_search = inline;
+                    inline_search = inline && (tab.search.is_none() || field_width >= 420.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         more_menu(
                             ui,
@@ -279,7 +325,7 @@ impl App {
                             ui.allocate_ui_with_layout(
                                 Vec2::new(field_width, ui::control_height(ui)),
                                 egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| toolbar_search_field(ui, tab, &mut search_out),
+                                |ui| toolbar_search_field(ui, tab, &search_ctx, &mut search_out),
                             );
                         } else if toolbar_button(
                             ui,
@@ -295,16 +341,31 @@ impl App {
                     });
                 });
             });
-        self.search_panel(root, inline_search, search_out);
+        self.search_panel(
+            root,
+            inline_search,
+            search_out,
+            &current_scope_tab,
+            &core_favorites,
+        );
     }
-    /// The search options under the bar: match case, filters and help, where
-    /// to look, saved-search controls and the result count. The input itself
-    /// sits in the top bar when there is room (`inline`), else first in here;
-    /// `out` carries what the top bar's input did.
+    /// The unified contextual filter strip under the top bar (and the search
+    /// input itself when the top bar had no room). All options live inside the
+    /// search bar's Scope pill and Settings popover (`⚙`).
     #[allow(clippy::too_many_lines)]
-    fn search_panel(&mut self, root: &mut Ui, inline: bool, mut out: SearchBarOutput) {
+    fn search_panel(
+        &mut self,
+        root: &mut Ui,
+        inline: bool,
+        mut out: SearchBarOutput,
+        current_scope: &[String],
+        core_favorites: &[String],
+    ) {
         let ctx = &root.ctx().clone();
         let saved = super::saved_searches::saved_list(&self.tabs);
+        let core_settings = self.tabs.core_view().settings.clone();
+        let recent_searches = self.tabs.core_view().recent_searches.clone();
+        let tags_list = self.tabs.core_view().tags.clone();
         let Some(tab) = self.tabs.get_current_tab() else {
             return;
         };
@@ -313,14 +374,44 @@ impl App {
             return;
         }
         let tab_id = tab.id;
-        let favorites_scope = tab.current_path.multiple_paths();
+        let favorites_scope = tab
+            .search_view
+            .as_ref()
+            .is_some_and(|sv| sv.scope == dirfleet_core::app::SearchScope::Favorites)
+            || tab.current_path.multiple_paths();
         let loading = tab.load.is_loading();
         let result_count = tab.rows.order.len();
         let was_searching = tab.is_searching();
+        let sv = tab.search_view.clone();
+        let awaiting_query = sv.as_ref().is_some_and(|s| s.awaiting_query);
+        let walk_stopped = sv.as_ref().is_some_and(|s| s.stopped);
+        let content_pending = sv.as_ref().is_some_and(|s| s.content_pending);
+        let scanned = sv.as_ref().map_or(0, |s| s.scanned);
         let favorites = Locations::favorites(ctx);
         let has_favorites = !favorites.locations.is_empty();
         let field_id = egui::Id::unique(("search_field", tab_id));
         let (extensions, folders) = search_suggestions(ctx, tab, field_id);
+        let ac_extensions = common_extensions_cached(ctx, tab);
+        let ac_folders = chip_input::folder_choices(
+            tab.current_path.single_path().as_deref(),
+            favorites
+                .locations
+                .iter()
+                .map(|l| (l.name.to_string(), PathBuf::from(l.path.as_ref()))),
+        );
+        let search_ctx = UnifiedSearchCtx {
+            has_favorites,
+            settings: &core_settings,
+        };
+        let tab_saved_scope = if !favorites_scope {
+            super::search::SavedScope::CurrentFolder
+        } else if !core_favorites.is_empty() && current_scope == core_favorites {
+            super::search::SavedScope::Favorites
+        } else if !current_scope.is_empty() {
+            super::search::SavedScope::Folders(current_scope.iter().map(PathBuf::from).collect())
+        } else {
+            super::search::SavedScope::Favorites
+        };
         let search = tab.search.as_mut().expect("search exists");
         egui::Panel::top("search_row")
             .resizable(false)
@@ -331,170 +422,156 @@ impl App {
                             .palette(ctx.global_style().visuals.dark_mode)
                             .toolbar_bg,
                     )
-                    .inner_margin(egui::Margin::symmetric(12, 6)),
+                    .inner_margin(egui::Margin::symmetric(12, 5)),
             )
             .show(root, |ui| {
-                // ── Row 1: what to find, when the top bar had no room ────
+                // ── Row 1: unified search box when the top bar had no room ──
                 if !inline {
-                    ui.horizontal(|ui| {
-                        let input_width = (ui.available_width() - 150.0).max(160.0);
-                        ui.allocate_ui(egui::vec2(input_width, ui::control_height(ui)), |ui| {
-                            search_input(
-                                ui,
-                                tab_id,
-                                search,
-                                "Search by name, or add a filter — e.g. ext:pdf",
-                                (&extensions, &folders),
-                                &mut out,
-                            );
-                        });
-                        search_tools(ui, field_id, search, &mut out);
-                    });
+                    let hint = format!("Search {}", tab.current_path.get_name_from_path());
+                    unified_search_input(
+                        ui,
+                        tab_id,
+                        search,
+                        &hint,
+                        favorites_scope,
+                        false,
+                        (&extensions, &folders),
+                        &search_ctx,
+                        &mut out,
+                    );
+                    ui.add_space(4.0);
                 }
 
-                // ── Row 2: where to look, how to combine, saved searches ─
+                // ── Single calm contextual filter strip ─────────────────────
                 ui.horizontal_wrapped(|ui| {
-                    if inline {
-                        search_tools(ui, field_id, search, &mut out);
-                        ui.separator();
-                    }
-                    ui.weak("Look in");
-                    let favorites_tip = if has_favorites {
-                        "Search every favorite folder"
-                    } else {
-                        "Add a folder to Favorites first"
-                    };
-                    let choice = ui::segmented_text(
-                        ui,
-                        &[
-                            ("This folder", true, "Search the open folder"),
-                            ("Favorites", has_favorites, favorites_tip),
-                        ],
-                        usize::from(favorites_scope),
-                    );
-                    if let Some(index) = choice {
-                        TabAction::SearchInFavorites(index == 1).schedule_tab(ui.ctx(), tab_id);
-                    }
-                    wrap_unless_room(ui, SUBFOLDER_OPTIONS_WIDTH);
-                    let mut subfolders = search.depth > 1;
-                    if ui
-                        .checkbox(&mut subfolders, "Include subfolders")
-                        .on_hover_text("Also search inside subfolders")
-                        .changed()
-                    {
-                        search.depth = if subfolders { 4 } else { 1 };
-                        out.commit = Some("search subfolders".to_owned());
-                    }
-                    if subfolders {
-                        let before = search.depth;
-                        let mut ignored_changed = false;
-                        let selected = format!("{} levels deep", search.depth);
-                        let depth = egui::ComboBox::from_id_salt(("search_depth", tab_id))
-                            .selected_text(&selected)
-                            .show_ui(ui, |ui| {
-                                for depth in 2..=7 {
-                                    ui.selectable_value(
-                                        &mut search.depth,
-                                        depth,
-                                        format!("{depth} levels deep"),
-                                    );
-                                }
-                                ui.separator();
-                                if ui
-                                    .checkbox(&mut search.skip_ignored, "Skip .gitignore'd items")
-                                    .on_hover_text(
-                                        "Leave out what a .gitignore file in the searched \
-                                         folders leaves out",
-                                    )
-                                    .changed()
-                                {
-                                    ignored_changed = true;
-                                }
-                            })
-                            .response
-                            .on_hover_text("How many folder levels to search");
-                        labelled_combo(&depth, "Search depth", &selected);
-                        if ignored_changed {
-                            out.commit = Some("search ignored items".to_owned());
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.menu_button("+ Filter", |ui| {
+                        match filter_menu(ui, search, &tags_list) {
+                            Some(FilterAdded::Changed(label)) => out.commit = Some(label),
+                            Some(FilterAdded::Edit(index, is_new)) => {
+                                chip_input::edit_chip(&ctx, field_id, index, is_new);
+                            }
+                            None => {}
                         }
-                        if before != search.depth {
-                            out.commit = Some("search depth".to_owned());
-                        }
-                    }
-                    if search.name_count() > 1 {
-                        wrap_unless_room(ui, MATCH_MODE_WIDTH);
-                        ui.separator();
-                        let before = search.match_mode;
-                        let selected = match search.match_mode {
-                            MatchMode::All => "Match all words",
-                            MatchMode::Any => "Match any word",
-                        };
-                        let mode = egui::ComboBox::from_id_salt(("match_mode", tab_id))
-                            .selected_text(selected)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut search.match_mode,
-                                    MatchMode::All,
-                                    "Match all words",
-                                )
-                                .on_hover_text("Names must contain every word");
-                                ui.selectable_value(
-                                    &mut search.match_mode,
-                                    MatchMode::Any,
-                                    "Match any word",
-                                )
-                                .on_hover_text("Names may contain any of the words");
-                            })
-                            .response;
-                        labelled_combo(&mode, "Match words", selected);
-                        if before != search.match_mode {
-                            out.commit = Some("match all / any".to_owned());
-                        }
-                    }
+                    })
+                    .response
+                    .on_hover_text("Add a filter for type, date, size, extension, tag, contents or folder");
 
-                    // Too little room left on this line: put the status and
-                    // the saved-search controls on their own line instead of
-                    // over the options.
+                    quick_filter_pills(ui, field_id, search, &tags_list, &mut out);
+
                     wrap_unless_room(ui, SEARCH_STATUS_WIDTH);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        out.close |=
-                            ui::icon_button(ui, Icon::X, "Close search (Esc)", false).clicked();
+                        saved_controls(ui, search, &tab_saved_scope, &saved, &mut out);
+                        ui.separator();
                         if loading {
-                            if ui.button("Stop").on_hover_text("Stop searching").clicked() {
+                            if ui.small_button("Stop").on_hover_text("Stop searching").clicked() {
                                 out.stop = true;
                             }
                             ui.spinner();
+                        } else if walk_stopped && was_searching {
+                            if ui
+                                .small_button("Resume")
+                                .on_hover_text("Restart the stopped search")
+                                .clicked()
+                            {
+                                out.resume = true;
+                            }
                         }
-                        if was_searching {
-                            ui.weak(match result_count {
-                                0 if loading => "Searching…".to_owned(),
-                                0 => "No results".to_owned(),
-                                1 => "1 result".to_owned(),
-                                n => format!("{n} results"),
-                            });
+                        if content_pending {
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                "Press Enter to search file contents",
+                            );
+                        } else if scanned > 0 {
+                            ui.weak(format!("{scanned} files scanned"));
                         }
-                        ui.separator();
-                        saved_controls(ui, search, &saved, &mut out);
+                        if was_searching && !awaiting_query {
+                            let label = if walk_stopped {
+                                format!("Stopped at {result_count}")
+                            } else {
+                                match result_count {
+                                    0 if loading => "Searching…".to_owned(),
+                                    0 => "No results".to_owned(),
+                                    1 => "1 result".to_owned(),
+                                    n => format!("{n} results"),
+                                }
+                            };
+                            ui.weak(label);
+                        }
                     });
                 });
-
-                // When nothing matched, offer to widen the search.
-                if was_searching && !loading && result_count == 0 && search.depth <= 1 {
-                    ui.horizontal(|ui| {
-                        ui.weak("Nothing matched in this folder.");
-                        if ui.button("Search subfolders").clicked() {
-                            search.depth = 4;
-                            out.commit = Some("search subfolders".to_owned());
-                        }
-                        if has_favorites
-                            && !favorites_scope
-                            && ui.button("Search favorites").clicked()
-                        {
-                            TabAction::SearchInFavorites(true).schedule_tab(ui.ctx(), tab_id);
-                        }
-                    });
-                }
             });
+
+        // ── Live autocomplete dropdown anchored beneath the unified field ─
+        if let Some(anchor) = out.ac_anchor
+            && !chip_input::is_editing(ctx, field_id)
+        {
+            let ac_input = crate::app::search::autocomplete::AutocompleteInput {
+                search,
+                cursor_char: out.cursor_char,
+                recent: &recent_searches,
+                saved: &saved.searches,
+                extensions: &ac_extensions,
+                tags: &tags_list,
+                folders: &ac_folders,
+            };
+            if let Some(action) = crate::app::search::autocomplete::show(
+                ctx,
+                field_id,
+                anchor,
+                out.field_focused,
+                out.text_changed,
+                &ac_input,
+            ) {
+                match action {
+                    crate::app::search::autocomplete::AutocompleteAction::InsertPrefix(prefix) => {
+                        replace_active_token_with_prefix(search, out.cursor_char, &prefix);
+                        ctx.memory_mut(|m| m.request_focus(field_id));
+                    }
+                    crate::app::search::autocomplete::AutocompleteAction::AddChip {
+                        replace,
+                        chip,
+                    } => {
+                        let (start, end) = replace;
+                        if start <= end && end <= search.value.len() {
+                            search.value.replace_range(start..end, "");
+                            search.value = search.value.split_whitespace().collect::<Vec<_>>().join(" ");
+                            if !search.value.is_empty() {
+                                search.value.push(' ');
+                            }
+                        }
+                        if let Some(label) = search.add_chip(chip) {
+                            out.commit = Some(label);
+                        }
+                        ctx.memory_mut(|m| m.request_focus(field_id));
+                    }
+                    crate::app::search::autocomplete::AutocompleteAction::RunSaved(id) => {
+                        out.run_saved = Some(id);
+                    }
+                    crate::app::search::autocomplete::AutocompleteAction::RunRecent(recent) => {
+                        let parsed = super::search::query::parse(&recent.query);
+                        search.value.clear();
+                        search.chips = parsed.chips;
+                        if parsed.any {
+                            search.match_mode = MatchMode::Any;
+                        }
+                        if recent.depth > 1 {
+                            search.depth = recent.depth as usize;
+                        }
+                        out.commit = Some("run recent search".to_owned());
+                        if recent.favorites && has_favorites && !favorites_scope {
+                            out.switch_favorites = Some(true);
+                        }
+                    }
+                    crate::app::search::autocomplete::AutocompleteAction::DeleteRecent(idx) => {
+                        out.delete_recent = Some(idx);
+                    }
+                    crate::app::search::autocomplete::AutocompleteAction::ClearRecent => {
+                        out.clear_recent = true;
+                    }
+                }
+            }
+        }
 
         if out.to_results && !tab.rows.order.is_empty() {
             tab.core_events.push(dirfleet_core::app::Event::MoveCursor {
@@ -504,9 +581,17 @@ impl App {
                 shift: false,
             });
         }
-        // What the widgets changed goes to the core, which records it.
+        if out.open_custom_folders
+            && let Some(s) = tab.search.as_mut()
+        {
+            s.chips.push(Chip::In(PathBuf::new()));
+            chip_input::edit_chip(ctx, field_id, s.chips.len() - 1, true);
+        }
+        // Snapshot the edited search and end the borrow of `tab` before
+        // calling methods on `self` / `self.tabs`.
         let edited = tab.search.clone();
         let tab_number = tab_id.number();
+        let _ = tab;
         if out.close {
             self.tabs
                 .send_to_core(dirfleet_core::app::Event::CloseSearch { tab: tab_number });
@@ -517,10 +602,67 @@ impl App {
             self.tabs
                 .edit_search(tab_id, edited.as_ref(), out.commit.is_some());
         }
+        if let Some(on) = out.switch_favorites {
+            TabAction::SearchInFavorites(on).schedule_tab(ctx, tab_id);
+        }
+        if out.save_defaults
+            && let Some(s) = &edited
+        {
+            let fav_depth = if favorites_scope {
+                s.depth.max(1) as u32
+            } else {
+                core_settings.search_favorites_depth.max(1)
+            };
+            let folder_depth = if favorites_scope {
+                core_settings.search_default_depth.max(1)
+            } else {
+                s.depth.max(1) as u32
+            };
+            self.tabs
+                .send_to_core(dirfleet_core::app::Event::SetSearchDefaults {
+                    depth: folder_depth,
+                    favorites_depth: fav_depth,
+                    skip_ignored: s.skip_ignored,
+                    case_sensitive: s.case_sensitive,
+                });
+            self.toast(
+                dirfleet_core::app::ToastKind::Success,
+                "Saved current search options as default".to_owned(),
+            );
+        }
+        if out.reset_defaults {
+            self.tabs
+                .send_to_core(dirfleet_core::app::Event::SetSearchDefaults {
+                    depth: 1,
+                    favorites_depth: super::search::UNLIMITED_DEPTH_U32,
+                    skip_ignored: false,
+                    case_sensitive: false,
+                });
+            self.toast(
+                dirfleet_core::app::ToastKind::Info,
+                "Reset search defaults".to_owned(),
+            );
+        }
         if out.stop {
-            // The core walks the search: it keeps what it found so far.
             self.tabs
                 .send_to_core(dirfleet_core::app::Event::StopSearch { tab: tab_number });
+        }
+        if out.resume {
+            self.tabs
+                .send_to_core(dirfleet_core::app::Event::ResumeSearch { tab: tab_number });
+        }
+        if out.clear_recent {
+            self.tabs
+                .send_to_core(dirfleet_core::app::Event::ClearRecentSearches);
+        }
+        if let Some(idx) = out.delete_recent {
+            self.tabs
+                .send_to_core(dirfleet_core::app::Event::DeleteRecentSearch {
+                    index: u32::try_from(idx).unwrap_or(u32::MAX),
+                });
+        }
+        if let Some(id) = out.run_saved {
+            self.run_saved_search(ctx, id, super::saved_searches::RunTarget::ActiveTab);
         }
         match out.saved_action {
             Some(SavedAction::Save) => self.open_save_dialog(ctx),
@@ -799,9 +941,21 @@ fn more_menu(ui: &mut Ui, tab: &TabData, more: MoreMenu<'_>) {
     });
 }
 
+/// Shared context passed into the unified search field (inline or stacked).
+struct UnifiedSearchCtx<'a> {
+    has_favorites: bool,
+    settings: &'a dirfleet_core::app::Settings,
+}
+
 /// The search field in the top bar. Idle, it looks like the search input and
-/// opens the search as soon as it gets focus; open, it is the input.
-fn toolbar_search_field(ui: &mut Ui, tab: &mut TabData, out: &mut SearchBarOutput) {
+/// opens the search as soon as it gets focus (forwarding any first keystroke
+/// so nothing is dropped); open, it is the unified search bar.
+fn toolbar_search_field(
+    ui: &mut Ui,
+    tab: &mut TabData,
+    search_ctx: &UnifiedSearchCtx<'_>,
+    out: &mut SearchBarOutput,
+) {
     let ctx = ui.ctx().clone();
     let hint = format!("Search {}", tab.current_path.get_name_from_path());
     let field_id = egui::Id::unique(("search_field", tab.id));
@@ -817,14 +971,43 @@ fn toolbar_search_field(ui: &mut Ui, tab: &mut TabData, out: &mut SearchBarOutpu
                 folders: &[],
             },
         );
-        if input.text.is_some_and(|text| text.gained_focus()) {
-            ActionToPerform::RunCommand(Command::FocusSearch).schedule(ui.ctx());
+        if input.text_changed || input.text.is_some_and(|text| text.gained_focus()) {
+            let tab_id = tab.id;
+            ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::OpenSearch {
+                tab: tab_id.number(),
+            }))
+            .schedule(ui.ctx());
+            if !idle.value.is_empty() {
+                ActionToPerform::CoreEvent(Box::new(dirfleet_core::app::Event::EditSearchQuery {
+                    tab: tab_id.number(),
+                    text: idle.value,
+                    chips: dirfleet_core::app::SharedChips::default(),
+                    record: false,
+                }))
+                .schedule(ui.ctx());
+            }
+            ctx.data_mut(|data| data.remove::<bool>(egui::Id::unique(("search_focus", tab_id))));
         }
         return;
     }
+    let favorites_scope = tab
+        .search_view
+        .as_ref()
+        .is_some_and(|sv| sv.scope == dirfleet_core::app::SearchScope::Favorites)
+        || tab.current_path.multiple_paths();
     let (extensions, folders) = search_suggestions(&ctx, tab, field_id);
     let search = tab.search.as_mut().expect("search exists");
-    search_input(ui, tab.id, search, &hint, (&extensions, &folders), out);
+    unified_search_input(
+        ui,
+        tab.id,
+        search,
+        &hint,
+        favorites_scope,
+        true,
+        (&extensions, &folders),
+        search_ctx,
+        out,
+    );
 }
 
 /// Suggestions for the pill editors, gathered only while one is open.
@@ -849,19 +1032,63 @@ fn search_suggestions(
     )
 }
 
-/// The search input with its keys: it takes focus when the search opens,
-/// Esc clears the text, then the pills, then closes, and Down moves into the
-/// results.
-fn search_input(
+/// Cached extension list for autocomplete (recomputed only when listing changes).
+fn common_extensions_cached(ctx: &egui::Context, tab: &TabData) -> Vec<String> {
+    let key = egui::Id::unique(("ac_exts", tab.id));
+    let ptr = std::sync::Arc::as_ptr(&tab.rows.listing) as usize;
+    if let Some((cached_ptr, exts)) = ctx.data(|d| d.get_temp::<(usize, Vec<String>)>(key))
+        && cached_ptr == ptr
+    {
+        return exts;
+    }
+    let exts = common_extensions(tab);
+    ctx.data_mut(|d| d.insert_temp(key, (ptr, exts.clone())));
+    exts
+}
+
+/// Draws the unified search bar: `[Scope ▾] [chips...] [query] [×] [⚙] [✕]`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn unified_search_input(
     ui: &mut Ui,
     tab_id: TabId,
     search: &mut Search,
     hint: &str,
+    favorites_scope: bool,
+    single_line: bool,
     (extensions, folders): (&[String], &[(String, PathBuf)]),
+    search_ctx: &UnifiedSearchCtx<'_>,
     out: &mut SearchBarOutput,
 ) {
     let field_id = egui::Id::unique(("search_field", tab_id));
-    let input = chip_input::chip_input(
+    let ac_has_sel = crate::app::search::autocomplete::has_selection(ui.ctx(), field_id);
+    let scope_label = if favorites_scope {
+        "Favorites".to_owned()
+    } else if search.is_unlimited() {
+        "All".to_owned()
+    } else if search.depth > 1 {
+        super::search::depth_short_label(search.depth)
+    } else {
+        "Folder".to_owned()
+    };
+    let scope_icon = if favorites_scope {
+        Icon::Star
+    } else if search.depth > 1 {
+        Icon::FolderTree
+    } else {
+        Icon::Folder
+    };
+
+    let mut switch_favorites = None;
+    let mut open_custom_folders = false;
+    let mut scope_commit = None;
+    let mut settings_out = crate::app::search::settings_popover::SettingsPopoverOutput::default();
+    let mut close_clicked = false;
+    let has_favorites = search_ctx.has_favorites;
+    let last_deep = search_ctx.settings.search_last_deep_depth.max(2) as usize;
+    let core_settings = search_ctx.settings;
+    let settings_id = egui::Id::unique(("search_settings_pop", tab_id));
+
+    let input = chip_input::chip_input_ext(
         ui,
         field_id,
         search,
@@ -870,13 +1097,141 @@ fn search_input(
             extensions,
             folders,
         },
+        chip_input::ChipInputOptions {
+            show_search_icon: true,
+            suppress_nav_keys: ac_has_sel,
+            single_line,
+            leading: Some(Box::new(|ui: &mut Ui, s: &mut Search| {
+                let palette = Palette::of(ui);
+                let color = if favorites_scope {
+                    palette.accent
+                } else {
+                    palette.text
+                };
+                let pill_text = dropdown_job(ui, Some(scope_icon), &scope_label, color, true);
+                let btn = ui
+                    .menu_button(pill_text, |ui| {
+                        ui.strong("Look in");
+                        if ui
+                            .selectable_label(!favorites_scope && s.depth <= 1, "This folder only")
+                            .clicked()
+                        {
+                            if favorites_scope {
+                                switch_favorites = Some(false);
+                            }
+                            s.depth = 1;
+                            scope_commit = Some("search this folder only".to_owned());
+                            ui.close();
+                        }
+                        if ui
+                            .selectable_label(
+                                !favorites_scope && s.depth > 1,
+                                format!("Include subfolders ({})", super::search::depth_short_label(last_deep)),
+                            )
+                            .clicked()
+                        {
+                            if favorites_scope {
+                                switch_favorites = Some(false);
+                            }
+                            s.depth = last_deep;
+                            scope_commit = Some("search subfolders".to_owned());
+                            ui.close();
+                        }
+                        ui.add_enabled_ui(has_favorites, |ui| {
+                            if ui
+                                .selectable_label(favorites_scope, "Favorites (with subfolders)")
+                                .on_hover_text(if has_favorites {
+                                    "Search all favorite folders"
+                                } else {
+                                    "Add a folder to Favorites first"
+                                })
+                                .clicked()
+                            {
+                                switch_favorites = Some(true);
+                                ui.close();
+                            }
+                        });
+                        ui.separator();
+                        if ui.button("Also search a folder…").clicked() {
+                            open_custom_folders = true;
+                            ui.close();
+                        }
+                    })
+                    .response;
+                btn.on_hover_text("Change where to search");
+            })),
+            trailing: Some(Box::new(|ui: &mut Ui, s: &mut Search| {
+                // Note: right-to-left layout — Close goes outermost right, then Settings.
+                let side = ui::control_height(ui) - 4.0;
+                let close_btn = ui
+                    .add_sized(
+                        [side, side],
+                        egui::Button::new(ui::glyph(Icon::X).size(13.0)).frame(false),
+                    )
+                    .on_hover_text("Close search (Esc)");
+                close_btn.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, "Close search (Esc)")
+                });
+                close_clicked = close_btn.clicked();
+                let gear_active = s.case_sensitive
+                    || s.match_mode == MatchMode::Any
+                    || s.skip_ignored
+                    || s.depth > 1;
+                let gear = ui
+                    .add_sized(
+                        [side, side],
+                        egui::Button::new(ui::glyph(Icon::SlidersHorizontal).size(13.0))
+                            .selected(gear_active)
+                            .frame(gear_active),
+                    )
+                    .on_hover_text("Search settings (case, depth, .gitignore, syntax)");
+                gear.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::Role::Button,
+                        true,
+                        gear_active,
+                        "Search settings",
+                    )
+                });
+                egui::Popup::menu(&gear).show(|ui| {
+                    settings_out = crate::app::search::settings_popover::show(
+                        ui,
+                        settings_id,
+                        s,
+                        core_settings,
+                        favorites_scope,
+                        has_favorites,
+                    );
+                });
+            })),
+        },
     );
-    if let Some(label) = input.chips_changed {
+
+    if let Some(on) = switch_favorites.or(settings_out.switch_favorites) {
+        out.switch_favorites = Some(on);
+    }
+    if open_custom_folders || settings_out.open_custom_folders {
+        out.open_custom_folders = true;
+    }
+    if settings_out.save_defaults {
+        out.save_defaults = true;
+    }
+    if settings_out.reset_defaults {
+        out.reset_defaults = true;
+    }
+    if let Some(label) = scope_commit.or(settings_out.commit).or(input.chips_changed) {
         out.commit = Some(label);
+    }
+    if close_clicked {
+        out.close = true;
     }
     if input.submitted {
         out.to_results = true;
     }
+    out.text_changed |= input.text_changed;
+    out.cursor_char = input.cursor_char;
+    out.ac_anchor = input.rect;
+
     let Some(response) = &input.text else {
         return;
     };
@@ -889,8 +1244,10 @@ fn search_input(
         response.request_focus();
         ctx.data_mut(|data| data.insert_temp(flag, true));
     }
-    // Esc clears the text, then the pills, then closes: the core does it.
-    if response.lost_focus()
+    out.field_focused = response.has_focus();
+    // Esc clears text, then pills, then closes (when autocomplete didn't consume it).
+    if !ac_has_sel
+        && response.lost_focus()
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
         out.escape = true;
@@ -898,7 +1255,9 @@ fn search_input(
             response.request_focus();
         }
     }
-    if response.has_focus()
+    let ac_open = crate::app::search::autocomplete::is_open(ui.ctx(), field_id);
+    if !ac_open
+        && response.has_focus()
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
     {
         response.surrender_focus();
@@ -906,54 +1265,197 @@ fn search_input(
     }
 }
 
-/// Match case, "+ Filter" and the syntax help.
-fn search_tools(ui: &mut Ui, field_id: egui::Id, search: &mut Search, out: &mut SearchBarOutput) {
-    let ctx = ui.ctx().clone();
-    if ui::icon_button(
-        ui,
-        Icon::CaseSensitive,
-        &keymap::tooltip(&ctx, Command::MatchCase),
-        search.case_sensitive,
-    )
-    .clicked()
+/// Replaces the token at `cursor_char` (or appends) with `prefix` (e.g. `ext:`).
+fn replace_active_token_with_prefix(search: &mut Search, cursor_char: usize, prefix: &str) {
+    if let Some((start, end, _)) = super::search::query::active_token_at(&search.value, cursor_char)
     {
-        search.case_sensitive = !search.case_sensitive;
-        out.commit = Some("match case".to_owned());
-    }
-    ui.menu_button("+ Filter", |ui| match filter_menu(ui, search) {
-        Some(FilterAdded::Changed(label)) => out.commit = Some(label),
-        Some(FilterAdded::Edit(index, is_new)) => {
-            chip_input::edit_chip(&ctx, field_id, index, is_new);
+        search.value.replace_range(start..end, prefix);
+    } else {
+        if !search.value.is_empty() && !search.value.ends_with(char::is_whitespace) {
+            search.value.push(' ');
         }
-        None => {}
-    })
-    .response
-    .on_hover_text("Add a filter for type, size, date or folder");
-    let help = ui::icon_button(ui, Icon::CircleHelp, "Search help", false);
-    egui::Popup::menu(&help).show(search_help);
+        search.value.push_str(prefix);
+    }
 }
 
-/// Room the search options need on a line: "Include subfolders" with its
-/// depth, the match mode, and the status (count, Save, Close).
-const SUBFOLDER_OPTIONS_WIDTH: f32 = 260.0;
-const MATCH_MODE_WIDTH: f32 = 160.0;
+/// Builds a `LayoutJob` combining an optional Lucide icon, label text, and
+/// an optional trailing Lucide chevron (so no non-ASCII arrow glyphs are needed).
+fn dropdown_job(
+    ui: &Ui,
+    icon: Option<Icon>,
+    text: &str,
+    color: egui::Color32,
+    chevron: bool,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let lucide = egui::FontFamily::Name("lucide".into());
+    let has_lucide = ui.fonts_mut(|f| f.families().contains(&lucide));
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    if let Some(icon) = icon
+        && has_lucide
+    {
+        job.append(
+            &char::from(icon).to_string(),
+            0.0,
+            egui::TextFormat::simple(egui::FontId::new(12.0, lucide.clone()), color),
+        );
+        job.append(text, 4.0, egui::TextFormat::simple(font, color));
+    } else {
+        job.append(text, 0.0, egui::TextFormat::simple(font, color));
+    }
+    if chevron && has_lucide {
+        job.append(
+            &char::from(Icon::ChevronDown).to_string(),
+            3.0,
+            egui::TextFormat::simple(egui::FontId::new(11.0, lucide), color),
+        );
+    }
+    job
+}
+
+/// Compact one-click filter chips shown in the calm filter strip.
+fn quick_filter_pills(
+    ui: &mut Ui,
+    field_id: egui::Id,
+    search: &mut Search,
+    tags: &[dirfleet_core::app::TagView],
+    out: &mut SearchBarOutput,
+) {
+    let ctx = ui.ctx().clone();
+    let has_kind = search.chips.iter().any(|c| matches!(c, Chip::Kind(_)));
+    let has_mod = search.chips.iter().any(|c| matches!(c, Chip::Modified(_)));
+    let has_size = search.chips.iter().any(|c| matches!(c, Chip::Size { .. }));
+    let has_tag = search.chips.iter().any(|c| matches!(c, Chip::Tag(_)));
+    let has_content = search.chips.iter().any(|c| matches!(c, Chip::Content { .. }));
+
+    let palette = Palette::of(ui);
+    let pill = |ui: &Ui, label: &str, active: bool| -> egui::text::LayoutJob {
+        let color = if active { palette.accent } else { palette.text };
+        dropdown_job(ui, None, label, color, true)
+    };
+
+    let type_label = pill(ui, "Type", has_kind);
+    ui.menu_button(type_label, |ui| {
+        let kinds: Vec<FileKind> = search
+            .chips
+            .iter()
+            .find_map(|c| match c {
+                Chip::Kind(k) => Some(k.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        for kind in FileKind::ALL {
+            let mut on = kinds.contains(&kind);
+            if ui.checkbox(&mut on, kind.label()).clicked() {
+                out.commit = Some(search.toggle_kind(kind));
+            }
+        }
+    });
+
+    let mod_label = pill(ui, "Modified", has_mod);
+    ui.menu_button(mod_label, |ui| {
+        let current = Age::ALL
+            .into_iter()
+            .find(|&age| search.chips.contains(&Chip::Modified(age)));
+        for value in Age::ALL {
+            if ui
+                .add(egui::Button::selectable(current == Some(value), value.label()))
+                .clicked()
+            {
+                let chip = Chip::Modified(value);
+                if current == Some(value) {
+                    search.chips.retain(|c| *c != chip);
+                    out.commit = Some("remove modified filter".to_owned());
+                } else {
+                    out.commit = search.add_chip(chip);
+                }
+                ui.close();
+            }
+        }
+    });
+
+    let size_label = pill(ui, "Size", has_size);
+    ui.menu_button(size_label, |ui| {
+        for (label, cmp, bytes) in [
+            ("Under 1 MB", Cmp::Less, 1 << 20),
+            ("Over 10 MB", Cmp::Greater, 10 << 20),
+            ("Over 100 MB", Cmp::Greater, 100 << 20),
+            ("Over 1 GB", Cmp::Greater, 1 << 30),
+        ] {
+            let chip = Chip::Size { cmp, bytes };
+            let on = search.chips.contains(&chip);
+            if ui.add(egui::Button::selectable(on, label)).clicked() {
+                if on {
+                    search.chips.retain(|c| *c != chip);
+                    out.commit = Some("remove size filter".to_owned());
+                } else {
+                    out.commit = search.add_chip(chip);
+                }
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button("Custom size…").clicked() {
+            search.chips.push(Chip::Size {
+                cmp: Cmp::Greater,
+                bytes: 10 << 20,
+            });
+            chip_input::edit_chip(&ctx, field_id, search.chips.len() - 1, true);
+            ui.close();
+        }
+    });
+
+    if !tags.is_empty() {
+        let tag_label = pill(ui, "Tag", has_tag);
+        ui.menu_button(tag_label, |ui| {
+            for tag in tags {
+                let on = search.chips.iter().any(|c| match c {
+                    Chip::Tag(n) => n.eq_ignore_ascii_case(&tag.name),
+                    _ => false,
+                });
+                let text = egui::RichText::new(&tag.name)
+                    .color(crate::app::tags_ui::tag_color(tag.color));
+                if ui.add(egui::Button::selectable(on, text)).clicked() {
+                    out.commit = Some(search.toggle_tag(&tag.name));
+                    ui.close();
+                }
+            }
+        });
+    }
+
+    let contains_label = egui::RichText::new("Contains…")
+        .small()
+        .color(if has_content { palette.accent } else { palette.text });
+    if ui
+        .add(egui::Button::new(contains_label).frame(has_content))
+        .on_hover_text("Search inside text files (content:)")
+        .clicked()
+    {
+        let existing = search
+            .chips
+            .iter()
+            .position(|c| matches!(c, Chip::Content { .. }));
+        match existing {
+            Some(index) => chip_input::edit_chip(&ctx, field_id, index, false),
+            None => {
+                search.chips.push(Chip::Content {
+                    pattern: String::new(),
+                    kind: SearchTermType::Plain,
+                });
+                chip_input::edit_chip(&ctx, field_id, search.chips.len() - 1, true);
+            }
+        }
+    }
+}
+
+/// Room the status group (count, Stop/Resume, Save) wants on the right.
 const SEARCH_STATUS_WIDTH: f32 = 260.0;
 
 /// Starts a new line of a wrapping row unless `width` is left on this one.
-/// Widgets such as combo boxes do not wrap by themselves.
 fn wrap_unless_room(ui: &mut Ui, width: f32) {
     if ui.max_rect().right() - ui.cursor().left() < width {
         ui.end_row();
     }
-}
-
-/// Names a combo box for screen readers, which otherwise only hear its value.
-fn labelled_combo(response: &egui::Response, label: &str, selected: &str) {
-    response.widget_info(|| {
-        let mut info = egui::WidgetInfo::labeled(egui::Role::ComboBox, true, label);
-        info.current_text_value = Some(selected.to_owned());
-        info
-    });
 }
 
 /// What the search bar asks the app to do after drawing.
@@ -969,8 +1471,20 @@ struct SearchBarOutput {
     /// Esc in the input: the core clears the text, the pills, or closes.
     escape: bool,
     stop: bool,
+    resume: bool,
     to_results: bool,
     saved_action: Option<SavedAction>,
+    switch_favorites: Option<bool>,
+    open_custom_folders: bool,
+    save_defaults: bool,
+    reset_defaults: bool,
+    run_saved: Option<u64>,
+    delete_recent: Option<usize>,
+    clear_recent: bool,
+    text_changed: bool,
+    cursor_char: usize,
+    field_focused: bool,
+    ac_anchor: Option<egui::Rect>,
 }
 
 enum SavedAction {
@@ -980,27 +1494,8 @@ enum SavedAction {
     Edit(u64),
 }
 
-/// The search help: the query syntax and how pills work.
-fn search_help(ui: &mut Ui) {
-    ui.strong("Search syntax");
-    egui::Grid::new("search_help")
-        .num_columns(2)
-        .striped(true)
-        .show(ui, |ui| {
-            for (example, meaning) in super::search::query::HELP {
-                ui.monospace(*example);
-                ui.label(*meaning);
-                ui.end_row();
-            }
-        });
-    ui.add_space(4.0);
-    ui.weak("Enter, or a space after a filter, turns text into pills.");
-    ui.weak("Click a pill to edit it. Remove it with its ×, a middle-click or its menu.");
-    ui.weak("With the cursor at the start: ← selects pills, Delete removes, Enter edits.");
-}
-
 /// The extensions most common among the tab's items, for the extension
-/// editor's suggestions.
+/// editor's suggestions and autocomplete.
 fn common_extensions(tab: &TabData) -> Vec<String> {
     let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     // A sample is plenty for suggestions and keeps huge listings cheap.
@@ -1026,19 +1521,56 @@ enum FilterAdded {
     Edit(usize, bool),
 }
 
-/// The "+ Filter" menu: adds filters without knowing the syntax. Presets
-/// apply at once (a check marks the ones in use, and choosing one again
-/// removes it); the others add a pill and open its editor to ask for the
-/// value.
-fn filter_menu(ui: &mut Ui, search: &mut Search) -> Option<FilterAdded> {
+/// The "+ Filter" menu: adds filters without knowing the syntax. Includes
+/// Type, Modified, Opened, Size, Extension, Tag, File contents, Exclude, and
+/// Also search a folder.
+fn filter_menu(
+    ui: &mut Ui,
+    search: &mut Search,
+    tags: &[dirfleet_core::app::TagView],
+) -> Option<FilterAdded> {
     let mut result = None;
     preset_filters(ui, search, &mut result);
+    if !tags.is_empty() {
+        ui.menu_button("Tag", |ui| {
+            for tag in tags {
+                let on = search.chips.iter().any(|c| match c {
+                    Chip::Tag(n) => n.eq_ignore_ascii_case(&tag.name),
+                    _ => false,
+                });
+                let text = egui::RichText::new(&tag.name)
+                    .color(crate::app::tags_ui::tag_color(tag.color));
+                if ui.add(egui::Button::selectable(on, text)).clicked() {
+                    result = Some(FilterAdded::Changed(search.toggle_tag(&tag.name)));
+                    ui.close();
+                }
+            }
+        });
+    }
     ui.separator();
     if ui.button("Extension…").clicked() {
-        // One extension pill holds them all; edit it if there is one.
         let existing = search.chips.iter().position(|c| matches!(c, Chip::Ext(_)));
         result = Some(existing.map_or_else(
             || add_and_edit(search, Chip::Ext(Vec::new())),
+            |index| FilterAdded::Edit(index, false),
+        ));
+        ui.close();
+    }
+    if ui.button("File contents…").clicked() {
+        let existing = search
+            .chips
+            .iter()
+            .position(|c| matches!(c, Chip::Content { .. }));
+        result = Some(existing.map_or_else(
+            || {
+                add_and_edit(
+                    search,
+                    Chip::Content {
+                        pattern: String::new(),
+                        kind: SearchTermType::Plain,
+                    },
+                )
+            },
             |index| FilterAdded::Edit(index, false),
         ));
         ui.close();
@@ -1162,21 +1694,31 @@ fn add_and_edit(search: &mut Search, chip: Chip) -> FilterAdded {
 }
 
 /// Saved-search controls on the right of the search bar: which saved search
-/// is open, whether it changed, and Save / Update / Revert.
-fn saved_controls(ui: &mut Ui, search: &Search, saved: &SavedSearches, out: &mut SearchBarOutput) {
+/// is open, whether its query OR scope changed, and Save / Update / Revert.
+fn saved_controls(
+    ui: &mut Ui,
+    search: &Search,
+    scope: &super::search::SavedScope,
+    saved: &SavedSearches,
+    out: &mut SearchBarOutput,
+) {
     let current = search.saved_from.and_then(|id| saved.get(id));
     match current {
         Some(item) => {
-            let changed = !item.query.same_query(&Search {
-                saved_from: None,
-                ..search.clone()
-            });
+            let changed = !item.matches_tab(search, scope);
             if changed
                 && ui::icon_button(ui, Icon::Undo2, "Revert to the saved version", false).clicked()
             {
                 out.saved_action = Some(SavedAction::Revert);
             }
-            ui.menu_button(if changed { "Save ▾" } else { "Saved" }, |ui| {
+            let save_label = dropdown_job(
+                ui,
+                None,
+                if changed { "Save" } else { "Saved" },
+                Palette::of(ui).text,
+                changed,
+            );
+            ui.menu_button(save_label, |ui| {
                 if ui
                     .add_enabled(
                         changed,
@@ -1199,7 +1741,7 @@ fn saved_controls(ui: &mut Ui, search: &Search, saved: &SavedSearches, out: &mut
             let pill = format!("★ {}{}", item.name, if changed { " •" } else { "" });
             ui.label(egui::RichText::new(pill).strong())
                 .on_hover_text(if changed {
-                    "Changed since it was saved"
+                    "Query or scope changed since it was saved"
                 } else {
                     "This is a saved search"
                 });

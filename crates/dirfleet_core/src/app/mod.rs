@@ -95,9 +95,9 @@ pub use files::{
     TransferTarget,
 };
 pub use finder::{
-    ChipView, Clock, Delay, FilterChoice, FilterGroup, MatchLine, SearchHelpRow, SearchScope,
-    SearchView, SearchWalk, SharedChips, SharedSearch, StopWalk, TextRange, WIDER_DEPTH,
-    WalkUpdate,
+    ChipView, Clock, Delay, FilterChoice, FilterGroup, MatchLine, RecentSearchView, SearchHelpRow,
+    SearchScope, SearchView, SearchWalk, SharedChips, SharedSearch, StopWalk, TextRange,
+    WIDER_DEPTH, WalkUpdate,
 };
 pub use inspector::{InspectorView, ItemInfo, KindCount, SelectionSummary, SizeInfo};
 pub use keymap::{KeyView, KeymapView, ShortcutConflictView};
@@ -252,6 +252,8 @@ pub struct Model {
     imported: Imported,
     /// Old state that came before the saved state was loaded.
     pending_legacy: Option<LegacyState>,
+    /// Recent search queries, newest first, kept between launches.
+    recent_searches: Vec<ops::PersistedRecentSearch>,
 }
 
 impl Model {
@@ -353,6 +355,12 @@ struct Tab {
     scanned: u64,
     /// The folders searched instead of the tab's own (the favorites).
     scope: Option<Vec<String>>,
+    /// Whether `scope` was chosen as Favorites (vs custom folders).
+    scope_is_favorites: bool,
+    /// Single-folder search depth remembered while in multi-folder scope.
+    folder_depth: Option<usize>,
+    /// The last search walk was stopped by the user before completing.
+    walk_stopped: bool,
     renaming: Option<files::Renaming>,
     /// Items an operation made, selected once the listing has them.
     select_after: Vec<std::path::PathBuf>,
@@ -418,6 +426,7 @@ impl Tab {
         self.reading = false;
         self.refresh_when_listed = false;
         self.rewalk = false;
+        self.walk_stopped = false;
     }
 
     fn title(&self) -> String {
@@ -497,6 +506,35 @@ fn title_of(path: &str) -> String {
     Location::parse(path).title()
 }
 
+/// Formats `dir` relative to the longest matching Favorite folder as
+/// `"★ Name / sub"`, falling back to the full directory path when none match.
+fn friendly_scoped_dir(dir: &str, favorites: &[Bookmark]) -> String {
+    let dir_norm = dir.replace('\\', "/");
+    let best = favorites
+        .iter()
+        .filter_map(|fav| {
+            let fav_norm = fav.path.replace('\\', "/");
+            let fav_norm = fav_norm.trim_end_matches('/');
+            if fav_norm.is_empty() {
+                return None;
+            }
+            let rest = dir_norm.strip_prefix(fav_norm)?;
+            if rest.is_empty() || rest.starts_with('/') {
+                Some((fav_norm.len(), fav.name.as_str(), rest.trim_start_matches('/')))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|(len, _, _)| *len);
+    match best {
+        Some((_, name, "")) => format!("★ {name}"),
+        Some((_, name, rest)) => {
+            format!("★ {name} / {}", rest.replace('/', " / "))
+        }
+        None => dir.to_owned(),
+    }
+}
+
 #[derive(Default)]
 pub struct DirFleet;
 
@@ -509,14 +547,37 @@ impl DirFleet {
         path: String,
         search: Option<Search>,
     ) -> Command<Effect, Event> {
+        Self::go_scoped(model, id, path, search, None)
+    }
+
+    /// Shows `path` (or `scope` when restoring a scoped history entry) in
+    /// the tab `id` with `search`, without issuing an extra flat folder read.
+    fn go_scoped(
+        model: &mut Model,
+        id: TabId,
+        path: String,
+        search: Option<Search>,
+        scope: Option<Vec<String>>,
+    ) -> Command<Effect, Event> {
         let view = model.view_for(&path);
+        let favorites: Vec<String> = model
+            .sidebar
+            .favorites
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
         let Some(tab) = model.tabs.get_mut(&id) else {
             return Command::done();
         };
         tab.view = view;
-        tab.scope = None;
+        let scope = scope.filter(|folders| !folders.is_empty());
+        tab.scope_is_favorites = scope
+            .as_ref()
+            .is_some_and(|folders| !favorites.is_empty() && *folders == favorites);
+        tab.scope = scope;
         // Arriving at the current entry (Back, Forward) records nothing.
-        tab.history.visit(navigation::entry(&path, search.clone()));
+        tab.history
+            .visit(navigation::entry_scoped(&path, search.clone(), tab.scope.clone()));
         tab.committed.clone_from(&search);
         tab.set_search(search);
         model.generation += 1;
@@ -684,6 +745,7 @@ impl DirFleet {
         model.plugins.set_command_shortcuts(model.keymap.taken());
         model.panels = state.panels;
         model.imported = state.imported;
+        model.recent_searches = state.recent_searches;
         let before = model.imported.len();
         let imported_windows = model
             .pending_legacy
@@ -811,6 +873,7 @@ impl DirFleet {
             tags: Some(model.tags.saved()),
             panels: model.panels,
             imported: model.imported.clone(),
+            recent_searches: model.recent_searches.clone(),
         }
     }
 
@@ -1429,15 +1492,12 @@ impl DirFleet {
                 _ => String::new(),
             },
             folder: if show_folder {
-                finder::relative_dir(
-                    tab.listing.dir(entry),
-                    // Results from several roots show their full folder.
-                    if tab.scope.is_some() {
-                        None
-                    } else {
-                        tab.walk_root.as_deref().or(tab.path.as_deref())
-                    },
-                )
+                let dir = tab.listing.dir(entry);
+                if tab.scope.is_some() {
+                    friendly_scoped_dir(dir, &model.sidebar.favorites)
+                } else {
+                    finder::relative_dir(dir, tab.walk_root.as_deref().or(tab.path.as_deref()))
+                }
             } else {
                 String::new()
             },
@@ -1541,7 +1601,15 @@ impl DirFleet {
             select_pattern: tab.select_pattern_view(model.now, &model.tags),
             selection_tags: model.selection_tags(tab),
             inspector: model.inspector_shown.then(|| tab.inspector_view(model)),
-            saved: tab.saved_badge(&model.saved.searches),
+            saved: {
+                let favs: Vec<String> = model
+                    .sidebar
+                    .favorites
+                    .iter()
+                    .map(|f| f.path.clone())
+                    .collect();
+                tab.saved_badge(&model.saved.searches, &favs)
+            },
             selection: tab.selected_ranges(),
             selected_count: u32::try_from(tab.selection.len()).unwrap_or(u32::MAX),
             cursor: tab.selection.cursor().map(|row| row as u32),
@@ -1873,6 +1941,15 @@ impl DirFleet {
             activity: model.files.activity(model.now),
             eject_confirm: Self::eject_confirm(model),
             search_help: finder::search_help(),
+            recent_searches: model
+                .recent_searches
+                .iter()
+                .map(|r| RecentSearchView {
+                    query: r.query.clone(),
+                    favorites: r.favorites,
+                    depth: r.depth,
+                })
+                .collect(),
             access: model.access.view(),
             cut_count: model.files.cut_count(),
             thumbnail_picker: model.picker.as_ref().map(picker::Picker::view),

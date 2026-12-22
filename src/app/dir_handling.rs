@@ -292,15 +292,22 @@ mod tests {
             names
         };
         let roots = [root.clone()];
-        // depth 2 lists three levels below the root (as `walkdir` did).
+        // `depth` matches exact traversal levels: 1 = root only, 2 = root +
+        // immediate subfolders, 3 = root + 2 subfolder levels, UNLIMITED = all.
+        assert_eq!(names(1, false, &roots), ["a", "top.txt"]);
+        assert_eq!(names(2, false, &roots), ["a", "b", "one.txt", "top.txt"]);
         assert_eq!(
-            names(2, false, &roots),
+            names(3, false, &roots),
             ["a", "b", "c", "one.txt", "top.txt", "two.txt"]
         );
         assert!(names(3, true, &roots).contains(&"x.txt".to_owned()));
+        assert!(
+            names(crate::app::search::UNLIMITED_DEPTH, false, &roots)
+                .contains(&"three.txt".to_owned())
+        );
         // A nested root adds nothing (and no duplicates).
         let nested = [root.clone(), root.join("a")];
-        assert_eq!(names(2, false, &nested), names(2, false, &roots));
+        assert_eq!(names(3, false, &nested), names(3, false, &roots));
         let _ = std::fs::remove_dir_all(root);
     }
 

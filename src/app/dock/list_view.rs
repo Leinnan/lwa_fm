@@ -81,8 +81,7 @@ impl MyTabViewer<'_> {
         } = header;
 
         let in_trash = tab.current_path.is_trash();
-        let with_folder =
-            tab.is_searching() || tab.deep_or_multiple_paths() || tab.results.is_some();
+        let with_folder = tab.deep_or_multiple_paths() || tab.results.is_some();
         let highlights = tab
             .search
             .as_ref()
@@ -581,8 +580,15 @@ impl MyTabViewer<'_> {
                 }
             }
             Column::Folder => {
-                let (dir, _) = val.get_splitted_path();
-                let shown = relative_dir(dir, cells.scope_root);
+                let shown = core_row
+                    .filter(|row| !row.folder.is_empty())
+                    .map_or_else(
+                        || {
+                            let (dir, _) = val.get_splitted_path();
+                            relative_dir(dir, cells.scope_root)
+                        },
+                        |row| row.folder.clone(),
+                    );
                 if !shown.is_empty() {
                     let galley = text_fit::fit_path_start(
                         ui,
@@ -703,8 +709,8 @@ impl MyTabViewer<'_> {
     }
 }
 
-/// A cell only the core's rows fill: a content search's matching line, or
-/// what a media file says of itself.
+/// A cell only the core's rows fill: a content search's matching line (with
+/// line number and highlighted span), or what a media file says of itself.
 fn core_cell(
     ui: &mut Ui,
     column: Column,
@@ -714,6 +720,49 @@ fn core_cell(
     let Some(row) = row else {
         return;
     };
+    if column == Column::Match && !row.matched.is_empty() {
+        let mut job = egui::text::LayoutJob::default();
+        if row.matched_line > 0 {
+            job.append(
+                &format!("{}: ", row.matched_line),
+                0.0,
+                egui::TextFormat::simple(cells.font.clone(), cells.weak),
+            );
+        }
+        let accent = crate::app::ui::Palette::of(ui).accent;
+        let highlight_fmt = egui::TextFormat {
+            font_id: cells.font.clone(),
+            color: Color32::WHITE,
+            background: accent.gamma_multiply(0.75),
+            ..Default::default()
+        };
+        let plain_fmt = egui::TextFormat::simple(cells.font.clone(), cells.weak);
+        let text = &row.matched;
+        let mut cursor = 0usize;
+        for range in &row.matched_highlights {
+            let start = (range.start as usize).min(text.len());
+            let end = (range.end as usize).min(text.len());
+            if start < cursor
+                || end <= start
+                || !text.is_char_boundary(start)
+                || !text.is_char_boundary(end)
+            {
+                continue;
+            }
+            if start > cursor {
+                job.append(&text[cursor..start], 0.0, plain_fmt.clone());
+            }
+            job.append(&text[start..end], 0.0, highlight_fmt.clone());
+            cursor = end;
+        }
+        if cursor < text.len() {
+            job.append(&text[cursor..], 0.0, plain_fmt);
+        }
+        job.wrap = egui::text::TextWrapping::truncate_at_width(ui.available_width().max(20.0));
+        let galley = ui.painter().layout_job(job);
+        paint_text(ui, galley, false, cells.weak);
+        return;
+    }
     let text = match column {
         Column::Match => &row.matched,
         Column::Dimensions => &row.dimensions,

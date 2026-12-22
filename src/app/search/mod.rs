@@ -3,6 +3,8 @@
 
 pub use dirfleet_core::search::*;
 
+pub mod autocomplete;
 pub mod filter;
+pub mod settings_popover;
 
 pub use dirfleet_core::search::saved::{SavedScope, SavedSearch, SavedSearches};

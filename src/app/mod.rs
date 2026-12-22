@@ -496,6 +496,19 @@ impl App {
                             tab.load = crate::app::dock::LoadState::Idle;
                         }
                     }
+                    commands::TabAction::SyncPathFromCore(path) => {
+                        let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
+                            return;
+                        };
+                        tab.set_path(path);
+                        if let Some(edit) = &tab.path_edit {
+                            tab.path_edit = tab
+                                .current_path
+                                .single_path()
+                                .filter(|p| Path::new(&edit.text_input) == p.as_path())
+                                .map(|p| DirectoryPathInfo::build(&p));
+                        }
+                    }
                     commands::TabAction::SearchInFavorites(start) => {
                         let Some(tab) = self.tabs.get_tab_by_id(tab_id) else {
                             return;
@@ -505,7 +518,7 @@ impl App {
                             return;
                         }
                         // The core searches the favorites instead of the
-                        // tab's folder, or goes back to it; egui follows.
+                        // tab's folder, or goes back to it; egui follows passively.
                         let _ = tab;
                         self.tabs
                             .send_to_core(dirfleet_core::app::Event::SetSearchFavorites {
@@ -647,9 +660,14 @@ impl App {
     /// it read for them.
     fn follow_core(&mut self, ctx: &egui::Context) {
         for (id, path) in self.tabs.take_follows() {
+            // Core already navigated/started the exact read or walk; update
+            // egui's path & breadcrumbs passively without bouncing Refresh back.
             self.handle_action(
                 ctx,
-                ActionToPerform::TabAction(TabTarget::TabWithId(id), TabAction::ChangePaths(path)),
+                ActionToPerform::TabAction(
+                    TabTarget::TabWithId(id),
+                    TabAction::SyncPathFromCore(path),
+                ),
             );
         }
         for (id, listing) in self.tabs.take_listings() {
@@ -828,6 +846,17 @@ impl App {
                     let id = egui::Id::unique(("search_focus", tab.id));
                     ctx.data_mut(|data| data.remove::<bool>(id));
                 }
+            }
+            Command::DeepSearch => {
+                let Some(tab) = self.tabs.get_current_tab() else {
+                    return;
+                };
+                let tab_id = tab.id;
+                let tab_num = tab_id.number();
+                self.tabs
+                    .send_to_core(dirfleet_core::app::Event::OpenDeepSearch { tab: tab_num });
+                let id = egui::Id::unique(("search_focus", tab_id));
+                ctx.data_mut(|data| data.remove::<bool>(id));
             }
             Command::FocusAddress => {
                 let Some(tab) = self.tabs.get_current_tab() else {

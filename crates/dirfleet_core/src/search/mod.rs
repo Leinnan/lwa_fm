@@ -9,6 +9,33 @@ pub mod saved;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Depth value representing unlimited subfolder recursion (protected by the
+/// symlink loop guard). Small enough to round-trip cleanly through JSON,
+/// `u32` view models, and native shells.
+pub const UNLIMITED_DEPTH: usize = 1000;
+/// `u32` companion to [`UNLIMITED_DEPTH`].
+pub const UNLIMITED_DEPTH_U32: u32 = 1000;
+
+/// Returns a human-readable label for a search depth (`1` = root only,
+/// `N` = root + `N - 1` subfolder levels, `>= UNLIMITED_DEPTH` = unlimited).
+pub fn depth_label(depth: usize) -> String {
+    match depth {
+        0 | 1 => "This folder only".to_owned(),
+        d if d >= UNLIMITED_DEPTH => "Unlimited".to_owned(),
+        2 => "1 subfolder level".to_owned(),
+        d => format!("{} subfolder levels", d - 1),
+    }
+}
+
+/// Returns a short badge label for a search depth (e.g. `"+3"`, `"∞"`).
+pub fn depth_short_label(depth: usize) -> String {
+    match depth {
+        0 | 1 => "Flat".to_owned(),
+        d if d >= UNLIMITED_DEPTH => "All".to_owned(),
+        d => format!("+{} lvl", d - 1),
+    }
+}
+
 #[derive(Deserialize, Serialize, Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SearchTermType {
     #[default]
@@ -270,6 +297,55 @@ impl Search {
         !self.value.is_empty() || !self.chips.is_empty()
     }
 
+    /// Whether the search has at least one matching criterion (name, ext,
+    /// kind, size, date, tag, content) beyond blank chips or `in:` folders.
+    pub fn has_scope_query(&self) -> bool {
+        if !self.value.trim().is_empty() {
+            let parsed = query::parse(&self.value);
+            if parsed
+                .chips
+                .iter()
+                .any(|c| !c.is_blank() && !matches!(c, Chip::In(_)))
+            {
+                return true;
+            }
+        }
+        self.chips
+            .iter()
+            .any(|c| !c.is_blank() && !matches!(c, Chip::In(_)))
+    }
+
+    /// Whether subfolder recursion is enabled (`depth > 1` or unlimited).
+    pub const fn is_deep(&self) -> bool {
+        self.depth > 1
+    }
+
+    /// Whether subfolder recursion has no depth cap.
+    pub const fn is_unlimited(&self) -> bool {
+        self.depth >= UNLIMITED_DEPTH
+    }
+
+    /// Clears typed text and chips while keeping search options and scope.
+    pub fn clear_query(&mut self) {
+        self.value.clear();
+        self.chips.clear();
+    }
+
+    /// Turns a tag filter on or off. Returns the undo label.
+    pub fn toggle_tag(&mut self, name: &str) -> String {
+        let lower = name.trim().to_lowercase();
+        if let Some(pos) = self.chips.iter().position(|c| match c {
+            Chip::Tag(existing) => existing.trim().to_lowercase() == lower,
+            _ => false,
+        }) {
+            let removed = self.chips.remove(pos);
+            format!("remove filter {}", query::chip_token(&removed))
+        } else {
+            self.add_chip(Chip::Tag(name.trim().to_owned()))
+                .unwrap_or_default()
+        }
+    }
+
     /// Whether a committed chip searches inside files.
     pub fn has_content(&self) -> bool {
         self.chips
@@ -358,12 +434,15 @@ impl Search {
     }
 
     /// The query without UI-only state, for comparing with a saved search.
+    /// Treats unset `depth == 0` the same as flat `depth == 1`.
     pub fn same_query(&self, other: &Self) -> bool {
         Self {
             saved_from: None,
+            depth: self.depth.max(1),
             ..self.clone()
         } == Self {
             saved_from: None,
+            depth: other.depth.max(1),
             ..other.clone()
         }
     }
