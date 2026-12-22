@@ -28,10 +28,14 @@ const LEAD: usize = 40;
 pub struct ContentScan {
     /// Every one of these must be found in a file.
     terms: Vec<RegexMatcher>,
+    /// None of these may be found in a file.
+    excluded_terms: Vec<RegexMatcher>,
     /// A term could not be read as something to look for: nothing matches.
     broken: bool,
-    /// The search's other committed filters: a file they leave out is not
-    /// opened.
+    /// Invert the entire query result (rest filter + content check).
+    invert: bool,
+    /// The search's other committed filters (un-inverted): a file they leave
+    /// out is not opened.
     filter: Option<CompiledQuery>,
 }
 
@@ -96,9 +100,10 @@ impl ContentScan {
     /// back from.
     pub fn new(search: &Search, now: u64) -> Option<Self> {
         let mut terms = Vec::new();
+        let mut excluded_terms = Vec::new();
         let mut broken = false;
         for chip in &search.chips {
-            let Chip::Content { pattern, kind } = chip else {
+            let Chip::Content { pattern, kind } = chip.inner() else {
                 continue;
             };
             if pattern.trim().is_empty() {
@@ -110,33 +115,47 @@ impl ContentScan {
                 .line_terminator(Some(b'\n'))
                 .build(pattern);
             match built {
-                Ok(term) => terms.push(term),
-                Err(_) => broken = true,
+                Ok(term) => {
+                    if chip.is_excluded() {
+                        excluded_terms.push(term);
+                    } else {
+                        terms.push(term);
+                    }
+                }
+                Err(_) => {
+                    if !chip.is_excluded() {
+                        broken = true;
+                    }
+                }
             }
         }
-        if terms.is_empty() && !broken {
+        if terms.is_empty() && excluded_terms.is_empty() && !broken {
             return None;
         }
         // Opening times are not known here; what is found is filtered by
-        // them afterwards like any listing.
+        // them afterwards like any listing. Always compile `rest` un-inverted
+        // so `keep` can combine it with content matching before inverting once.
         let rest = Search {
             chips: search
                 .chips
                 .iter()
-                .filter(|chip| !matches!(chip, Chip::Opened(_)))
+                .filter(|chip| !matches!(chip.inner(), Chip::Opened(_)))
                 .cloned()
                 .collect(),
+            invert: false,
             ..search.committed()
         };
         Some(Self {
             terms,
+            excluded_terms,
             broken,
+            invert: search.invert,
             filter: CompiledQuery::new(Some(&rest), now),
         })
     }
 
-    /// The first line of the file at `path` holding the first term, when
-    /// the file holds every term.
+    /// The first line of the file at `path` holding the first positive term,
+    /// when the file holds every positive term and none of the excluded terms.
     pub fn scan(&self, searcher: &mut Searcher, path: &Path) -> Option<MatchLine> {
         if self.broken {
             return None;
@@ -159,7 +178,18 @@ impl ContentScan {
                 first = Some(found);
             }
         }
-        first
+        for term in &self.excluded_terms {
+            let mut found = false;
+            let sink = sinks::Bytes(|_, _| {
+                found = true;
+                Ok(false)
+            });
+            searcher.search_path(term, path, sink).ok()?;
+            if found {
+                return None;
+            }
+        }
+        Some(first.unwrap_or_default())
     }
 
     /// The files among `listing`, the entries of the folder `dir`, that the
@@ -186,17 +216,40 @@ impl ContentScan {
                 break;
             }
             let meta = listing.meta(index);
-            if meta.entry_type != EntryType::File || meta.size == 0 || meta.size > LARGEST {
-                continue;
-            }
-            if self
+            let name = listing.name(index);
+            let rest_matches = self
                 .filter
                 .as_ref()
-                .is_some_and(|filter| !filter.matches(listing, folded, &[], index))
-            {
+                .is_none_or(|filter| filter.matches(listing, folded, &[], index));
+            let scannable =
+                meta.entry_type == EntryType::File && meta.size > 0 && meta.size <= LARGEST;
+            if self.invert {
+                // Entries rejected by the un-inverted rest filter pass
+                // immediately without opening them.
+                if !rest_matches {
+                    builder.push(dir_name, name, *meta);
+                    lines.push(MatchLine::default());
+                    continue;
+                }
+                // Directories and unreadable files never satisfy a positive
+                // `content:` term, so they pass when inverted.
+                if !scannable {
+                    if !self.terms.is_empty() {
+                        builder.push(dir_name, name, *meta);
+                        lines.push(MatchLine::default());
+                    }
+                    continue;
+                }
+                scanned.fetch_add(1, Ordering::Relaxed);
+                if self.scan(&mut searcher, &dir.join(name)).is_none() {
+                    builder.push(dir_name, name, *meta);
+                    lines.push(MatchLine::default());
+                }
                 continue;
             }
-            let name = listing.name(index);
+            if !scannable || !rest_matches {
+                continue;
+            }
             scanned.fetch_add(1, Ordering::Relaxed);
             if let Some(line) = self.scan(&mut searcher, &dir.join(name)) {
                 builder.push(dir_name, name, *meta);
@@ -335,5 +388,21 @@ mod tests {
         );
         // Two of the four files are never opened; the folder never is.
         assert_eq!(kept("content:todo ext:rs -draft"), (vec!["a.rs".into()], 2));
+        // Excluded content term keeps only files without `todo`.
+        assert_eq!(kept("-content:todo"), (vec!["b.rs".into()], 4));
+        // Inverted `content:todo ext:rs` skips opening non-.rs files and keeps folder + non-matching files.
+        let mut inverted = search("content:todo ext:rs");
+        inverted.invert = true;
+        let scan = ContentScan::new(&inverted, 0).expect("looks inside files");
+        let (cancel, scanned) = (AtomicBool::new(false), AtomicU64::new(0));
+        let (found, lines) = scan.keep(dir.path(), &dir_name, &listing, &cancel, &scanned);
+        assert_eq!(found.len(), lines.len());
+        let mut names: Vec<String> = found
+            .iter()
+            .map(|e| e.get_splitted_path().1.to_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["TODO", "b.rs", "c.md"]);
+        assert_eq!(scanned.into_inner(), 3);
     }
 }

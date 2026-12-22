@@ -207,6 +207,10 @@ pub enum Chip {
     },
     /// A tag the item must have, by the tag's name.
     Tag(String),
+    /// A negated filter chip (e.g. `-ext:pdf`, `-kind:folder`, `-tag:work`).
+    /// For name patterns, [`Chip::Name`] with `exclude: true` is the canonical
+    /// form.
+    Not(Box<Self>),
 }
 
 impl Chip {
@@ -218,9 +222,71 @@ impl Chip {
         }
     }
 
+    /// Whether this chip excludes matching items instead of requiring them.
+    pub const fn is_excluded(&self) -> bool {
+        matches!(self, Self::Name { exclude: true, .. } | Self::Not(_))
+    }
+
+    /// Whether this chip can be negated (`in:` specifies folders to walk, not
+    /// what matches).
+    pub const fn can_exclude(&self) -> bool {
+        !matches!(self.inner_const(), Self::In(_))
+    }
+
+    const fn inner_const(&self) -> &Self {
+        match self {
+            Self::Not(inner) => inner.inner_const(),
+            other => other,
+        }
+    }
+
+    /// Unwraps any [`Chip::Not`] wrapper to inspect the underlying filter.
+    pub fn inner(&self) -> &Self {
+        match self {
+            Self::Not(inner) => inner.inner(),
+            other => other,
+        }
+    }
+
+    /// Unwraps any [`Chip::Not`] wrapper to edit the underlying filter.
+    pub fn inner_mut(&mut self) -> &mut Self {
+        match self {
+            Self::Not(inner) => inner.inner_mut(),
+            other => other,
+        }
+    }
+
+    /// Toggles exclusion on this chip without double-wrapping.
+    #[must_use]
+    pub fn negated(self) -> Self {
+        match self {
+            Self::Name {
+                pattern,
+                kind,
+                exclude,
+            } => Self::Name {
+                pattern,
+                kind,
+                exclude: !exclude,
+            },
+            Self::In(path) => Self::In(path),
+            Self::Not(inner) => *inner,
+            other => Self::Not(Box::new(other)),
+        }
+    }
+
+    /// Sets whether this chip excludes matching items (no-op for `in:`).
+    pub fn set_excluded(&mut self, exclude: bool) {
+        if !self.can_exclude() || self.is_excluded() == exclude {
+            return;
+        }
+        let current = std::mem::replace(self, Self::name(""));
+        *self = current.negated();
+    }
+
     /// Whether this chip searches inside files.
-    pub const fn is_content(&self) -> bool {
-        matches!(self, Self::Content { .. })
+    pub fn is_content(&self) -> bool {
+        matches!(self.inner(), Self::Content { .. })
     }
 
     /// Whether this chip filters by name (and so takes part in "match all /
@@ -232,13 +298,14 @@ impl Chip {
     /// A chip with nothing filled in yet (a new one in its editor). It
     /// filters nothing and is dropped when its editor closes.
     pub fn is_blank(&self) -> bool {
-        match self {
+        match self.inner() {
             Self::Name { pattern, .. } | Self::Content { pattern, .. } => pattern.trim().is_empty(),
             Self::Tag(name) => name.trim().is_empty(),
             Self::Ext(exts) => exts.is_empty(),
             Self::Kind(kinds) => kinds.is_empty(),
             Self::In(path) => path.as_os_str().is_empty(),
             Self::Size { .. } | Self::Modified(_) | Self::Opened(_) => false,
+            Self::Not(_) => unreachable!("inner unwraps Not"),
         }
     }
 }
@@ -286,6 +353,8 @@ pub struct Search {
     /// Leave out what `.gitignore` files ignore, and `.git` folders, when
     /// more than the folder itself is read.
     pub skip_ignored: bool,
+    /// Reverse the entire active filter so items that do not match are shown.
+    pub invert: bool,
     /// The saved search this one was loaded from, to offer "Update".
     #[serde(skip)]
     pub saved_from: Option<u64>,
@@ -379,41 +448,51 @@ impl Search {
         })
     }
 
-    /// Adds a chip, merging it with one of the same sort instead of adding a
-    /// filter that contradicts it: types and extensions join the existing
-    /// chip, and a date or size bound replaces the old one. Returns the undo
-    /// label, or `None` when the search already had it.
+    /// Adds a chip, merging it with one of the same sort and polarity instead
+    /// of adding a filter that contradicts it: types and extensions join the
+    /// existing chip, and a date or size bound replaces the old one. Returns
+    /// the undo label, or `None` when the search already had it.
     pub fn add_chip(&mut self, chip: Chip) -> Option<String> {
         let token = query::chip_token(&chip);
-        let existing = self.chips.iter_mut().find(|old| match (&**old, &chip) {
-            (Chip::Kind(_), Chip::Kind(_))
-            | (Chip::Ext(_), Chip::Ext(_))
-            | (Chip::Modified(_), Chip::Modified(_))
-            | (Chip::Opened(_), Chip::Opened(_)) => true,
-            (Chip::Size { cmp: a, .. }, Chip::Size { cmp: b, .. }) => same_bound(*a, *b),
-            (old, new) => old == new,
+        let chip_excluded = chip.is_excluded();
+        let existing = self.chips.iter_mut().find(|old| {
+            if old.is_excluded() != chip_excluded {
+                return false;
+            }
+            match (old.inner(), chip.inner()) {
+                (Chip::Kind(_), Chip::Kind(_))
+                | (Chip::Ext(_), Chip::Ext(_))
+                | (Chip::Modified(_), Chip::Modified(_))
+                | (Chip::Opened(_), Chip::Opened(_)) => true,
+                (Chip::Size { cmp: a, .. }, Chip::Size { cmp: b, .. }) => same_bound(*a, *b),
+                (old, new) => old == new,
+            }
         });
         let Some(old) = existing else {
             self.chips.push(chip);
             return Some(format!("add filter {token}"));
         };
         let before = old.clone();
-        match (&mut *old, chip) {
-            (Chip::Kind(kinds), Chip::Kind(new)) => {
-                for kind in new {
-                    if !kinds.contains(&kind) {
-                        kinds.push(kind);
+        match (old.inner_mut(), chip) {
+            (Chip::Kind(kinds), new) => {
+                if let Chip::Kind(new_kinds) = new.inner() {
+                    for kind in new_kinds {
+                        if !kinds.contains(kind) {
+                            kinds.push(*kind);
+                        }
                     }
                 }
             }
-            (Chip::Ext(exts), Chip::Ext(new)) => {
-                for ext in new {
-                    if !exts.contains(&ext) {
-                        exts.push(ext);
+            (Chip::Ext(exts), new) => {
+                if let Chip::Ext(new_exts) = new.inner() {
+                    for ext in new_exts {
+                        if !exts.contains(ext) {
+                            exts.push(ext.clone());
+                        }
                     }
                 }
             }
-            (old, new) => *old = new,
+            (_, new) => *old = new,
         }
         (*old != before).then(|| format!("change filter {token}"))
     }
@@ -519,6 +598,7 @@ struct SearchCompat {
     chips: Vec<Chip>,
     match_mode: MatchMode,
     skip_ignored: bool,
+    invert: bool,
     /// Old: separate terms, now name chips.
     terms: Vec<LegacyTerm>,
     /// Old: extra folders, now `in:` chips.
@@ -535,6 +615,7 @@ impl Default for SearchCompat {
             chips: Vec::new(),
             match_mode: MatchMode::All,
             skip_ignored: false,
+            invert: false,
             terms: Vec::new(),
             extra_dirs: Vec::new(),
         }
@@ -575,6 +656,7 @@ impl From<SearchCompat> for Search {
             chips,
             match_mode: old.match_mode,
             skip_ignored: old.skip_ignored,
+            invert: old.invert,
             saved_from: None,
         }
     }
@@ -669,5 +751,56 @@ mod tests {
             search.chips,
             vec![Chip::name("report"), Chip::Ext(vec!["pdf".into()])]
         );
+    }
+
+    #[test]
+    fn negated_chips_merge_by_polarity_and_round_trip() {
+        let mut search = Search::default();
+        assert!(search.add_chip(Chip::Ext(vec!["pdf".into()])).is_some());
+        assert!(
+            search
+                .add_chip(Chip::Ext(vec!["gif".into()]).negated())
+                .is_some()
+        );
+        assert!(
+            search
+                .add_chip(Chip::Ext(vec!["tmp".into()]).negated())
+                .is_some()
+        );
+        assert_eq!(
+            search.chips,
+            vec![
+                Chip::Ext(vec!["pdf".into()]),
+                Chip::Not(Box::new(Chip::Ext(vec!["gif".into(), "tmp".into()]))),
+            ]
+        );
+        assert!(!search.chips[0].is_excluded());
+        assert!(search.chips[1].is_excluded());
+        // toggle_kind ignores excluded Kind chips
+        search.add_chip(Chip::Kind(vec![super::FileKind::Folder]).negated());
+        search.toggle_kind(super::FileKind::Folder);
+        assert!(search.chips.iter().any(|c| *c == Chip::Not(Box::new(Chip::Kind(vec![super::FileKind::Folder])))));
+        assert!(search.chips.iter().any(|c| *c == Chip::Kind(vec![super::FileKind::Folder])));
+        // Name uses exclude flag rather than Not wrapper
+        let mut name = Chip::name("draft");
+        name.set_excluded(true);
+        assert_eq!(
+            name,
+            Chip::Name {
+                pattern: "draft".into(),
+                kind: SearchTermType::Plain,
+                exclude: true
+            }
+        );
+        // `in:` cannot be negated
+        let mut dir = Chip::In(PathBuf::from("/tmp"));
+        assert!(!dir.can_exclude());
+        dir.set_excluded(true);
+        assert!(!dir.is_excluded());
+        // JSON round-trip preserves invert and Chip::Not
+        search.invert = true;
+        let round: Search =
+            serde_json::from_str(&serde_json::to_string(&search).expect("save")).expect("load");
+        assert_eq!(round, search);
     }
 }

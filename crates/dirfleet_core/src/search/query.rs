@@ -21,6 +21,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("*.pdf", "Name matches a wildcard pattern"),
     ("/^IMG_\\d+/", "Name matches a regular expression"),
     ("-draft", "Name does not contain \"draft\""),
+    ("-ext:pdf, !kind:folder", "Exclude any filter (prefix with - or !)"),
     ("a OR b", "Either word (otherwise all words must match)"),
     ("ext:pdf,docx", "File extension"),
     (
@@ -221,21 +222,26 @@ pub fn active_token_at(input: &str, cursor_char: usize) -> Option<(usize, usize,
     None
 }
 
-/// Turns one `key:value` token into a chip, if it is one.
+/// Turns one `key:value` (or `-key:value` / `!key:value`) token into a chip,
+/// if it is one.
 pub fn parse_filter(token: &str) -> Option<Chip> {
+    let (negated, token) = match token.strip_prefix('-').or_else(|| token.strip_prefix('!')) {
+        Some(rest) if !rest.is_empty() => (true, rest),
+        _ => (false, token),
+    };
     let (key, value) = token.split_once(':')?;
     let value = unquote(value);
     if value.is_empty() {
         return None;
     }
-    match key.to_ascii_lowercase().as_str() {
-        "ext" => Some(Chip::Ext(
+    let chip = match key.to_ascii_lowercase().as_str() {
+        "ext" => Chip::Ext(
             value
                 .split(',')
                 .map(|ext| ext.trim().trim_start_matches('.').to_lowercase())
                 .filter(|ext| !ext.is_empty())
                 .collect(),
-        )),
+        ),
         "kind" | "type" => {
             let kinds: Option<Vec<FileKind>> = value
                 .split(',')
@@ -247,19 +253,22 @@ pub fn parse_filter(token: &str) -> Option<Chip> {
                     })
                 })
                 .collect();
-            kinds.filter(|kinds| !kinds.is_empty()).map(Chip::Kind)
+            Chip::Kind(kinds.filter(|kinds| !kinds.is_empty())?)
         }
-        "size" => parse_size(value).map(|(cmp, bytes)| Chip::Size { cmp, bytes }),
+        "size" => {
+            let (cmp, bytes) = parse_size(value)?;
+            Chip::Size { cmp, bytes }
+        }
         "modified" | "date" => Age::ALL
             .into_iter()
             .find(|age| age.keyword().eq_ignore_ascii_case(value))
-            .map(Chip::Modified),
+            .map(Chip::Modified)?,
         "opened" => Age::ALL
             .into_iter()
             .find(|age| age.keyword().eq_ignore_ascii_case(value))
-            .map(Chip::Opened),
-        "in" => Some(Chip::In(PathBuf::from(value))),
-        "tag" => Some(Chip::Tag(value.to_owned())),
+            .map(Chip::Opened)?,
+        "in" => Chip::In(PathBuf::from(value)),
+        "tag" => Chip::Tag(value.to_owned()),
         "content" | "text" => {
             let (pattern, kind) =
                 if value.len() > 2 && value.starts_with('/') && value.ends_with('/') {
@@ -267,13 +276,17 @@ pub fn parse_filter(token: &str) -> Option<Chip> {
                 } else {
                     (value, SearchTermType::Plain)
                 };
-            Some(Chip::Content {
+            Chip::Content {
                 pattern: pattern.to_owned(),
                 kind,
-            })
+            }
         }
-        _ => None,
+        _ => return None,
+    };
+    if negated && !chip.can_exclude() {
+        return None;
     }
+    Some(if negated { chip.negated() } else { chip })
 }
 
 /// Parses typed text into chips. Unknown `key:value` tokens stay name text.
@@ -357,6 +370,7 @@ pub fn chip_token(chip: &Chip) -> String {
             };
             format!("content:{}", quote_if_needed(&body))
         }
+        Chip::Not(inner) => format!("-{}", chip_token(inner)),
     }
 }
 
@@ -435,6 +449,16 @@ pub fn chip_parts(chip: &Chip) -> (Option<&'static str>, String) {
                 _ => pattern.clone(),
             },
         ),
+        Chip::Not(inner) => match chip_parts(inner) {
+            (Some("Extension"), value) => (Some("Not ext"), value),
+            (Some("Type"), value) => (Some("Not type"), value),
+            (Some("Size"), value) => (Some("Not size"), value),
+            (Some("Modified"), value) => (Some("Not modified"), value),
+            (Some("Opened"), value) => (Some("Not opened"), value),
+            (Some("Tag"), value) => (Some("Not tag"), value),
+            (Some("Contains"), value) => (Some("Not contains"), value),
+            (_, value) => (Some("Not"), value),
+        },
     }
 }
 
@@ -587,6 +611,54 @@ mod tests {
                 "Size: over 10 MB",
                 "Modified: this week",
                 "Folder: Work",
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_negated_filters_with_dash_or_bang() {
+        let parsed = parse(
+            r#"-ext:pdf,docx !kind:folder -size:>10mb !modified:week -opened:today !tag:work -content:TODO -in:/tmp !important.txt"#,
+        );
+        assert_eq!(
+            parsed.chips,
+            vec![
+                Chip::Not(Box::new(Chip::Ext(vec!["pdf".into(), "docx".into()]))),
+                Chip::Not(Box::new(Chip::Kind(vec![FileKind::Folder]))),
+                Chip::Not(Box::new(Chip::Size {
+                    cmp: Cmp::Greater,
+                    bytes: 10 * 1024 * 1024,
+                })),
+                Chip::Not(Box::new(Chip::Modified(Age::Week))),
+                Chip::Not(Box::new(Chip::Opened(Age::Today))),
+                Chip::Not(Box::new(Chip::Tag("work".into()))),
+                Chip::Not(Box::new(Chip::Content {
+                    pattern: "TODO".into(),
+                    kind: SearchTermType::Plain,
+                })),
+                // `-in:` is rejected as a negated filter and stays a name exclusion.
+                Chip::Name {
+                    pattern: "in:/tmp".into(),
+                    kind: SearchTermType::Plain,
+                    exclude: true,
+                },
+                // Literal filenames starting with `!` remain positive name terms.
+                Chip::name("!important.txt"),
+            ]
+        );
+        // Every negated filter chip round-trips through `chip_token`.
+        for chip in &parsed.chips[..7] {
+            assert_eq!(&parse(&chip_token(chip)).chips[0], chip, "{chip:?}");
+        }
+        assert_eq!(chip_label(&parsed.chips[0]), "Not ext: .pdf, .docx");
+        assert_eq!(chip_label(&parsed.chips[1]), "Not type: Folder");
+        let (kept, extracted) = super::extract_complete_tokens("-ext:pdf !kind:folder report");
+        assert_eq!(kept, "report");
+        assert_eq!(
+            extracted,
+            vec![
+                Chip::Not(Box::new(Chip::Ext(vec!["pdf".into()]))),
+                Chip::Not(Box::new(Chip::Kind(vec![FileKind::Folder]))),
             ]
         );
     }

@@ -57,6 +57,17 @@ pub fn show(
     {
         out.commit = Some("match case".to_owned());
     }
+    if ui
+        .checkbox(&mut search.invert, "Invert filter (Alt+I)")
+        .on_hover_text("Show files and folders that do not match the query")
+        .changed()
+    {
+        out.commit = Some(if search.invert {
+            "invert filter".to_owned()
+        } else {
+            "match filter".to_owned()
+        });
+    }
     ui.horizontal(|ui| {
         ui.weak("Words:");
         let before = search.match_mode;

@@ -140,6 +140,8 @@ pub struct SearchView {
     pub content_pending: bool,
     /// What `.gitignore` files ignore is left out (`SetSearchIgnored`).
     pub skip_ignored: bool,
+    /// Reverse the entire active filter so non-matching items are shown.
+    pub invert: bool,
     /// How many files' contents were read, while contents are searched.
     pub scanned: u32,
     /// Scope is Favorites or custom folders, with no query or filter yet:
@@ -317,6 +319,7 @@ impl Tab {
             self.closed_search = Some(Search {
                 value: String::new(),
                 chips: Vec::new(),
+                invert: false,
                 saved_from: None,
                 ..old.clone()
             });
@@ -536,7 +539,7 @@ impl Tab {
                 .iter()
                 .map(|chip| ChipView {
                     token: query::chip_token(chip),
-                    error: match chip {
+                    error: match chip.inner() {
                         Chip::Name { pattern, kind, .. } | Chip::Content { pattern, kind } => {
                             pattern_error(pattern, *kind)
                         }
@@ -563,6 +566,7 @@ impl Tab {
             },
             content_pending: search.content_pending(),
             skip_ignored: search.skip_ignored,
+            invert: search.invert,
             scanned: if self.shows_matches() {
                 u32::try_from(self.scanned).unwrap_or(u32::MAX)
             } else {
@@ -964,6 +968,7 @@ impl DirFleet {
             }
             Event::SetSearchCase { on, .. } => search.case_sensitive = on,
             Event::SetSearchIgnored { on, .. } => search.skip_ignored = on,
+            Event::SetSearchInvert { on, .. } => search.invert = on,
             Event::SetSearchDepth { depth, .. } => {
                 let d = depth.max(1);
                 search.depth = d as usize;
@@ -1258,6 +1263,7 @@ const fn search_tab(event: &Event) -> Option<u32> {
         | Event::RemoveSearchChip { tab, .. }
         | Event::SetSearchCase { tab, .. }
         | Event::SetSearchIgnored { tab, .. }
+        | Event::SetSearchInvert { tab, .. }
         | Event::SetSearchDepth { tab, .. }
         | Event::SetSearchAny { tab, .. }
         | Event::CloseSearch { tab }

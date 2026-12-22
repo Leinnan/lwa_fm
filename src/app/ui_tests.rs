@@ -1582,6 +1582,99 @@ fn search_edits_undo_redo_and_back_restores_them() {
 }
 
 #[test]
+fn invert_filter_toggle_shortcut_and_per_chip_exclude() {
+    let _guard = egui_mev_test::snapshot_lock();
+    let mut app = fixture(Appearance::Dark, false, false);
+    let tab_id = app.tabs.get_current_tab().expect("tab").id;
+    app.tabs.edit_search(
+        tab_id,
+        Some(&Search {
+            chips: crate::app::search::query::parse("ext:pdf").chips,
+            ..Default::default()
+        }),
+        true,
+    );
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1100.0, 720.0))
+        .build_ui_state(draw, app);
+    harness.run_steps(6);
+
+    // Filter strip toggle switches Invert -> Inverted and records undo.
+    harness.get_by_label("Invert").click();
+    harness.run_steps(4);
+    assert_eq!(
+        harness
+            .state()
+            .tabs
+            .get_tab_by_id(tab_id)
+            .and_then(|t| t.search.as_ref())
+            .map(|s| s.invert),
+        Some(true)
+    );
+    assert_eq!(
+        harness.state().tabs.core_view().undo.as_deref(),
+        Some("invert filter")
+    );
+    harness.get_by_label("Inverted").click();
+    harness.run_steps(4);
+    assert_eq!(
+        harness
+            .state()
+            .tabs
+            .get_tab_by_id(tab_id)
+            .and_then(|t| t.search.as_ref())
+            .map(|s| s.invert),
+        Some(false)
+    );
+
+    // Command::InvertFilter toggles invert (bound to Alt+I).
+    let ctx = harness.ctx.clone();
+    harness
+        .state_mut()
+        .run_command(&ctx, crate::app::keymap::Command::InvertFilter);
+    harness.run_steps(3);
+    assert_eq!(
+        harness
+            .state()
+            .tabs
+            .get_tab_by_id(tab_id)
+            .and_then(|t| t.search.as_ref())
+            .map(|s| s.invert),
+        Some(true)
+    );
+
+    // Opening the `Extension: .pdf` pill editor and toggling "Exclude matching items"
+    // turns it into `-ext:pdf` (`Not ext: .pdf`).
+    harness.get_by_label("Extension: .pdf").click();
+    harness.run_steps(4);
+    harness.get_by_label("Exclude matching items").click();
+    harness.run_steps(2);
+    harness.get_by_label("Done").click();
+    harness.run_steps(4);
+    let _ = harness.get_by_label("Not ext: .pdf");
+    assert_eq!(
+        harness
+            .state()
+            .tabs
+            .get_tab_by_id(tab_id)
+            .and_then(|t| t.search.as_ref())
+            .and_then(|s| s.chips.first())
+            .map(crate::app::search::Chip::is_excluded),
+        Some(true)
+    );
+
+    // Saved search preserves `invert: true`.
+    harness.state_mut().open_save_dialog(&ctx);
+    let editor = harness.state_mut().saved_editor.take().expect("save dialog");
+    harness
+        .state_mut()
+        .finish_saved_search_editor(&ctx, editor, false);
+    let saved = crate::app::saved_searches::saved_list(&harness.state().tabs);
+    assert!(saved.searches[0].query.invert);
+    assert!(saved.searches[0].summary().contains("(inverted)"));
+}
+
+#[test]
 fn saved_searches_save_update_delete_and_undo() {
     let _guard = egui_mev_test::snapshot_lock();
     let ctx = egui::Context::default();

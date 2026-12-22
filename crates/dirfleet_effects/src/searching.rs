@@ -107,9 +107,25 @@ fn spawn_walk<R>(
                 .unwrap_or_default();
             let update = |found: Found, done: bool| {
                 let listing: Arc<Listing> = found.listing;
+                // When a content scan already evaluated an inverted query,
+                // don't re-apply the non-content part of the filter in
+                // `display_order_with` (which would drop matching names whose
+                // file contents did not match).
+                let content_inverted = operation
+                    .content
+                    .as_deref()
+                    .is_some_and(|s| s.invert && s.has_content());
+                let order_view = if content_inverted {
+                    dirfleet_core::app::ListView {
+                        filter: None,
+                        ..operation.view.clone()
+                    }
+                } else {
+                    operation.view.clone()
+                };
                 WalkUpdate {
                     output: ListDirOutput::Listed {
-                        order: display_order_with(&listing, &operation.view, history.as_ref()),
+                        order: display_order_with(&listing, &order_view, history.as_ref()),
                         opened: Arc::new(history.keys_if_any(&listing)),
                         listing,
                         view: operation.view.clone(),

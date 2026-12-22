@@ -237,6 +237,11 @@ pub enum Event {
         tab: u32,
         on: bool,
     },
+    /// Reverse the entire active search filter so non-matching items show.
+    SetSearchInvert {
+        tab: u32,
+        on: bool,
+    },
     /// Forget all recent search queries.
     ClearRecentSearches,
     /// Remove a single recent search query by index.

@@ -894,6 +894,12 @@ impl Workspace {
                 on: after.skip_ignored,
             });
         }
+        if before.invert != after.invert {
+            self.send(Event::SetSearchInvert {
+                tab,
+                on: after.invert,
+            });
+        }
         if before.match_mode != after.match_mode {
             self.send(Event::SetSearchAny {
                 tab,

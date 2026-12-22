@@ -69,6 +69,7 @@ pub enum CommandId {
     SelectSameExtension,
     FindDuplicates,
     CompareFolders,
+    InvertFilter,
 }
 
 impl CommandId {
@@ -89,6 +90,7 @@ impl CommandId {
                 | Self::MoveToTrash
                 | Self::DeleteImmediately
                 | Self::EmptyTrash
+                | Self::InvertFilter
         )
     }
 }
@@ -183,13 +185,14 @@ impl super::DirFleet {
             | CommandId::ShortcutHelp
             | CommandId::MoveToTrash
             | CommandId::DeleteImmediately
-            | CommandId::EmptyTrash => return None,
+            | CommandId::EmptyTrash
+            | CommandId::InvertFilter => return None,
         })
     }
 }
 
 impl CommandId {
-    pub const ALL: [Self; 49] = [
+    pub const ALL: [Self; 50] = [
         Self::Back,
         Self::Forward,
         Self::Up,
@@ -239,6 +242,7 @@ impl CommandId {
         Self::SelectSameExtension,
         Self::FindDuplicates,
         Self::CompareFolders,
+        Self::InvertFilter,
     ];
 
     /// The command's name, in the words of the system it runs on.
@@ -298,6 +302,7 @@ impl CommandId {
             Self::SelectSameExtension => "Select Same Extension",
             Self::FindDuplicates => "Find Duplicates",
             Self::CompareFolders => "Compare Folders",
+            Self::InvertFilter => "Invert Search Filter",
         }
     }
 
@@ -357,6 +362,7 @@ impl CommandId {
             Self::AddToFavorites => "⌃⌘T",
             Self::ShortcutHelp => "⌘/",
             Self::Rename => "↩",
+            Self::InvertFilter => "⌥I",
             // The Mac's keys for these are chosen with its menus.
             Self::NewTextFile
             | Self::OpenInTerminal
@@ -412,6 +418,7 @@ impl CommandId {
             Self::MoveToOtherPane => "Shift+F6",
             Self::SwapPanes => "Ctrl+U",
             Self::SelectByPattern => "Ctrl+Shift+A",
+            Self::InvertFilter => "Alt+I",
             _ => "",
         }
     }
@@ -478,7 +485,8 @@ impl CommandId {
             | Self::DeepFind
             | Self::SaveSearch
             | Self::FindDuplicates
-            | Self::CompareFolders => {
+            | Self::CompareFolders
+            | Self::InvertFilter => {
                 "Search and Tools"
             }
             Self::Palette | Self::Settings | Self::ShortcutHelp => "App",

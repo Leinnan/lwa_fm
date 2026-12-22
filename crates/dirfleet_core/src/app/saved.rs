@@ -29,6 +29,8 @@ pub struct SavedSearchView {
     pub scope_label: String,
     /// Whether `.gitignore` entries are skipped in deep walks.
     pub skip_ignored: bool,
+    /// Whether the entire filter is reversed.
+    pub invert: bool,
 }
 
 /// The saved search a tab's search came from.
@@ -60,6 +62,7 @@ pub(super) fn views(saved: &[SavedSearch]) -> Vec<SavedSearchView> {
             favorites: search.scope == SavedScope::Favorites,
             scope_label: search.scope.describe(),
             skip_ignored: search.query.skip_ignored,
+            invert: search.query.invert,
         })
         .collect()
 }

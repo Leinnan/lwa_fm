@@ -826,6 +826,15 @@ impl MyTabViewer<'_> {
                         ))
                         .schedule(ui.ctx());
                     }
+                    if sv.invert && ui.button("Turn off Invert filter").clicked() {
+                        ActionToPerform::CoreEvent(Box::new(
+                            dirfleet_core::app::Event::SetSearchInvert {
+                                tab: tab_num,
+                                on: false,
+                            },
+                        ))
+                        .schedule(ui.ctx());
+                    }
                     if sv.skip_ignored && ui.button("Include .gitignore'd").clicked() {
                         ActionToPerform::CoreEvent(Box::new(
                             dirfleet_core::app::Event::SetSearchIgnored {

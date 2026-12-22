@@ -945,6 +945,18 @@ impl App {
                     self.tabs.send_to_core(event);
                 }
             }
+            Command::InvertFilter => {
+                let Some(tab) = self.tabs.get_current_tab() else {
+                    return;
+                };
+                if let Some(search) = &tab.search {
+                    let event = dirfleet_core::app::Event::SetSearchInvert {
+                        tab: tab.id.number(),
+                        on: !search.invert,
+                    };
+                    self.tabs.send_to_core(event);
+                }
+            }
             Command::Undo => self.undo(ctx, false),
             Command::Redo => self.undo(ctx, true),
             Command::CloseTab => self.tabs.close_active_tab(),

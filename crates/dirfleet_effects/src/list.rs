@@ -295,30 +295,44 @@ pub fn display_order_with(
     } else {
         Vec::new()
     };
-    // `tag:name` is answered by the tags, not by the listing.
+    // `tag:name` and `-tag:name` are answered by the tags, not by the listing.
     let wanted = query
         .as_ref()
         .map(CompiledQuery::wanted_tags)
-        .filter(|names| !names.is_empty());
-    let tags = wanted.and_then(|_| history.tags());
-    let tagged = |index: usize| {
-        wanted.is_none_or(|names| {
-            tags.as_ref().is_some_and(|tags| {
-                // As the core names items.
-                let path = dirfleet_core::location::Location::parse(listing.dir(index))
-                    .join(listing.name(index))
-                    .to_string();
-                tags.has_all(&path, names)
-            })
-        })
+        .unwrap_or(&[]);
+    let excluded = query
+        .as_ref()
+        .map(CompiledQuery::excluded_tags)
+        .unwrap_or(&[]);
+    let has_tags_filter = !wanted.is_empty() || !excluded.is_empty();
+    let tags = has_tags_filter.then(|| history.tags()).flatten();
+    let tags_ok = |index: usize| {
+        if !has_tags_filter {
+            return true;
+        }
+        let Some(tags) = tags.as_ref() else {
+            return wanted.is_empty();
+        };
+        // As the core names items.
+        let path = dirfleet_core::location::Location::parse(listing.dir(index))
+            .join(listing.name(index))
+            .to_string();
+        tags.has_all(&path, wanted) && !tags.has_any(&path, excluded)
     };
     let keep = |index: u32| {
         let index = index as usize;
-        is_shown(listing.name(index), listing.meta(index), view.show_hidden)
-            && query
-                .as_ref()
-                .is_none_or(|query| query.matches(listing, folded, &opened, index))
-            && tagged(index)
+        if !is_shown(listing.name(index), listing.meta(index), view.show_hidden) {
+            return false;
+        }
+        let Some(query) = query.as_ref() else {
+            return true;
+        };
+        let matched = query.matches(listing, folded, &opened, index) && tags_ok(index);
+        if query.is_inverted() {
+            !matched
+        } else {
+            matched
+        }
     };
     if order.len() < PARALLEL_FILTER_THRESHOLD {
         return order.into_iter().filter(|&index| keep(index)).collect();
@@ -496,5 +510,62 @@ mod tests {
             .find(|&i| listing.name(i) == "b.txt")
             .expect("b");
         assert_eq!(opened[b].0, 2);
+    }
+
+    #[test]
+    fn invert_combines_with_tags_and_respects_hidden() {
+        struct TaggedHistory {
+            tags: Arc<crate::tags::TagStore>,
+        }
+        impl OpeningHistory for TaggedHistory {
+            fn keys(&self, listing: &Listing) -> Vec<(u32, u32)> {
+                vec![(0, 0); listing.len()]
+            }
+            fn tags(&self) -> Option<Arc<crate::tags::TagStore>> {
+                Some(Arc::clone(&self.tags))
+            }
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        for name in ["report_work.pdf", "report_home.pdf", "notes.txt", ".secret"] {
+            std::fs::write(dir.path().join(name), b"x").expect("write");
+        }
+        let tags = Arc::new(crate::tags::TagStore::default());
+        let _ = tags.apply(&dirfleet_core::app::TagOp::Names(vec![(
+            1,
+            "work".to_owned(),
+        )]));
+        let _ = tags.apply(&dirfleet_core::app::TagOp::Set {
+            paths: vec![dir.path().join("report_work.pdf").to_string_lossy().into_owned()],
+            tag: 1,
+            on: true,
+        });
+        let history = TaggedHistory { tags };
+        let listing = Arc::new(read_listing(dir.path()).expect("read listing"));
+        let run = |query: &str, invert: bool, show_hidden: bool| {
+            let search = dirfleet_core::search::Search {
+                chips: dirfleet_core::search::query::parse(query).chips,
+                invert,
+                ..Default::default()
+            };
+            let view = ListView {
+                show_hidden,
+                filter: Some(Arc::new(search)),
+                ..ListView::default()
+            };
+            display_order_with(&listing, &view, &history)
+                .into_iter()
+                .map(|i| listing.name(i as usize).to_owned())
+                .collect::<Vec<_>>()
+        };
+        // Inverted `report tag:work` keeps `report_home.pdf` and `notes.txt`, never `.secret` when hidden is off.
+        assert_eq!(
+            run("report tag:work", true, false),
+            ["notes.txt", "report_home.pdf"]
+        );
+        // Pure `-tag:work` keeps untagged items too.
+        assert_eq!(
+            run("-tag:work", false, false),
+            ["notes.txt", "report_home.pdf"]
+        );
     }
 }

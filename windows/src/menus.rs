@@ -1310,6 +1310,7 @@ mod tests {
             favorites: false,
             scope_label: "the open folder".to_owned(),
             skip_ignored: false,
+            invert: false,
         };
         let shared = ViewModel {
             saved_searches: vec![saved(5), saved(6)],

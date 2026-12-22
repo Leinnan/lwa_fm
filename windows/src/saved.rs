@@ -251,6 +251,7 @@ mod tests {
             favorites: true,
             scope_label: "favorites".to_owned(),
             skip_ignored: false,
+            invert: false,
         }
     }
 

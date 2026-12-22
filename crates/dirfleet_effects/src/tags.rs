@@ -50,6 +50,9 @@ impl TagStore {
     /// letters). The path may be written another way than it was tagged
     /// under: with another drive letter's case, or the long-path prefix.
     pub fn has_all(&self, path: &str, names: &[String]) -> bool {
+        if names.is_empty() {
+            return true;
+        }
         // Copied out, so neither lock is held while names are compared.
         let tags: Option<Vec<u32>> = {
             let by_path = self.by_path.read().unwrap_or_else(PoisonError::into_inner);
@@ -70,6 +73,37 @@ impl TagStore {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         names.iter().all(|name| {
+            known
+                .iter()
+                .any(|(id, known)| known == name && tags.contains(id))
+        })
+    }
+
+    /// Whether the item at `path` has at least one tag in `names` (in small
+    /// letters). Returns `false` for untagged items or when `names` is empty.
+    pub fn has_any(&self, path: &str, names: &[String]) -> bool {
+        if names.is_empty() {
+            return false;
+        }
+        let tags: Option<Vec<u32>> = {
+            let by_path = self.by_path.read().unwrap_or_else(PoisonError::into_inner);
+            by_path.get(path).cloned().or_else(|| {
+                let wanted = one_form(path);
+                by_path
+                    .iter()
+                    .find(|(tagged, _)| one_form(tagged) == wanted)
+                    .map(|(_, tags)| tags.clone())
+            })
+        };
+        let Some(tags) = tags else {
+            return false;
+        };
+        let known = self
+            .names
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        names.iter().any(|name| {
             known
                 .iter()
                 .any(|(id, known)| known == name && tags.contains(id))
@@ -394,6 +428,7 @@ mod tests {
         };
         assert!(has("/p/a.txt", &["red"]));
         assert!(has("/p/a.txt", &["red", "work"]));
+        assert!(has("/p/c.txt", &[]), "empty requirement matches untagged items");
         assert!(has("/p/b.txt", &["work"]));
         assert!(!has("/p/b.txt", &["red", "work"]));
         assert!(!has("/p/c.txt", &["work"]), "an item without tags");
@@ -402,5 +437,13 @@ mod tests {
             "the same item, written another way"
         );
         assert!(!has("/p/a.txt", &["nosuch"]), "a name no tag has");
+        let has_any = |path: &str, names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+            store.has_any(path, &names)
+        };
+        assert!(has_any("/p/a.txt", &["red", "nosuch"]));
+        assert!(!has_any("/p/b.txt", &["red", "nosuch"]));
+        assert!(!has_any("/p/c.txt", &["red", "work"]));
+        assert!(!has_any("/p/a.txt", &[]));
     }
 }

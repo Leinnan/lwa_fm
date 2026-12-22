@@ -348,6 +348,7 @@ impl App {
                         ui.separator();
                     }
                     ui.checkbox(&mut editor.query.case_sensitive, "Match case");
+                    ui.checkbox(&mut editor.query.invert, "Invert filter");
                     let mut deep = editor.query.depth > 1;
                     if ui.checkbox(&mut deep, "Include subfolders").changed() {
                         let last = self
@@ -470,6 +471,8 @@ impl App {
                 let preview = query::format(&editor.query);
                 ui.weak(if preview.is_empty() {
                     "Matches everything".to_owned()
+                } else if editor.query.invert {
+                    format!("Query: {preview} (inverted)")
                 } else {
                     format!("Query: {preview}")
                 });

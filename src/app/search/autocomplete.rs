@@ -122,8 +122,16 @@ fn build_suggestions(input: &AutocompleteInput<'_>) -> Vec<Suggestion> {
     };
     let replace = (start, end);
     if let Some((raw_key, raw_val)) = token.split_once(':') {
-        let key = raw_key.to_ascii_lowercase();
+        let (negated, key_str) = match raw_key.strip_prefix('-').or_else(|| raw_key.strip_prefix('!'))
+        {
+            Some(rest) => (true, rest),
+            None => (false, raw_key),
+        };
+        let prefix = if negated { "-" } else { "" };
+        let key = key_str.to_ascii_lowercase();
         let val = raw_val.trim_start_matches('"').to_ascii_lowercase();
+        let wrap = |chip: Chip| if negated { chip.negated() } else { chip };
+        let desc = |normal: String, exc: String| if negated { exc } else { normal };
         match key.as_str() {
             "ext" => {
                 for ext in input
@@ -133,14 +141,18 @@ fn build_suggestions(input: &AutocompleteInput<'_>) -> Vec<Suggestion> {
                     .take(8)
                 {
                     out.push(Suggestion {
-                        section: "Extensions here",
-                        icon: Icon::FileType,
+                        section: if negated {
+                            "Exclude extensions"
+                        } else {
+                            "Extensions here"
+                        },
+                        icon: if negated { Icon::Ban } else { Icon::FileType },
                         icon_color: None,
-                        label: format!("ext:{ext}"),
-                        detail: format!(".{ext} files"),
+                        label: format!("{prefix}ext:{ext}"),
+                        detail: desc(format!(".{ext} files"), format!("Exclude .{ext} files")),
                         action: AutocompleteAction::AddChip {
                             replace,
-                            chip: Chip::Ext(vec![ext.clone()]),
+                            chip: wrap(Chip::Ext(vec![ext.clone()])),
                         },
                         delete_recent: None,
                     });
@@ -154,14 +166,21 @@ fn build_suggestions(input: &AutocompleteInput<'_>) -> Vec<Suggestion> {
                         || kind.label().to_ascii_lowercase().starts_with(&val)
                     {
                         out.push(Suggestion {
-                            section: "File type",
-                            icon: Icon::Shapes,
+                            section: if negated {
+                                "Exclude file type"
+                            } else {
+                                "File type"
+                            },
+                            icon: if negated { Icon::Ban } else { Icon::Shapes },
                             icon_color: None,
-                            label: format!("kind:{kw}"),
-                            detail: kind.label().to_owned(),
+                            label: format!("{prefix}kind:{kw}"),
+                            detail: desc(
+                                kind.label().to_owned(),
+                                format!("Exclude {}", kind.label()),
+                            ),
                             action: AutocompleteAction::AddChip {
                                 replace,
-                                chip: Chip::Kind(vec![kind]),
+                                chip: wrap(Chip::Kind(vec![kind])),
                             },
                             delete_recent: None,
                         });
@@ -172,14 +191,21 @@ fn build_suggestions(input: &AutocompleteInput<'_>) -> Vec<Suggestion> {
                 for age in Age::ALL {
                     if val.is_empty() || age.keyword().starts_with(&val) {
                         out.push(Suggestion {
-                            section: "Modified",
-                            icon: Icon::Calendar,
+                            section: if negated {
+                                "Exclude modified"
+                            } else {
+                                "Modified"
+                            },
+                            icon: if negated { Icon::Ban } else { Icon::Calendar },
                             icon_color: None,
-                            label: format!("modified:{}", age.keyword()),
-                            detail: age.label().to_owned(),
+                            label: format!("{prefix}modified:{}", age.keyword()),
+                            detail: desc(
+                                age.label().to_owned(),
+                                format!("Not {}", age.label().to_lowercase()),
+                            ),
                             action: AutocompleteAction::AddChip {
                                 replace,
-                                chip: Chip::Modified(age),
+                                chip: wrap(Chip::Modified(age)),
                             },
                             delete_recent: None,
                         });
@@ -190,14 +216,21 @@ fn build_suggestions(input: &AutocompleteInput<'_>) -> Vec<Suggestion> {
                 for age in Age::ALL {
                     if val.is_empty() || age.keyword().starts_with(&val) {
                         out.push(Suggestion {
-                            section: "Opened",
-                            icon: Icon::Clock,
+                            section: if negated {
+                                "Exclude opened"
+                            } else {
+                                "Opened"
+                            },
+                            icon: if negated { Icon::Ban } else { Icon::Clock },
                             icon_color: None,
-                            label: format!("opened:{}", age.keyword()),
-                            detail: age.label().to_owned(),
+                            label: format!("{prefix}opened:{}", age.keyword()),
+                            detail: desc(
+                                age.label().to_owned(),
+                                format!("Not {}", age.label().to_lowercase()),
+                            ),
                             action: AutocompleteAction::AddChip {
                                 replace,
-                                chip: Chip::Opened(age),
+                                chip: wrap(Chip::Opened(age)),
                             },
                             delete_recent: None,
                         });
@@ -205,7 +238,7 @@ fn build_suggestions(input: &AutocompleteInput<'_>) -> Vec<Suggestion> {
                 }
             }
             "size" => {
-                for (tok, desc, cmp, bytes) in [
+                for (tok, d, cmp, bytes) in [
                     ("size:<1mb", "Under 1 MB", Cmp::Less, 1 << 20),
                     ("size:<100kb", "Under 100 KB", Cmp::Less, 100 << 10),
                     ("size:>1mb", "Over 1 MB", Cmp::Greater, 1 << 20),
@@ -215,14 +248,14 @@ fn build_suggestions(input: &AutocompleteInput<'_>) -> Vec<Suggestion> {
                 ] {
                     if val.is_empty() || tok.ends_with(&val) || tok.contains(&val) {
                         out.push(Suggestion {
-                            section: "Size",
-                            icon: Icon::HardDrive,
+                            section: if negated { "Exclude size" } else { "Size" },
+                            icon: if negated { Icon::Ban } else { Icon::HardDrive },
                             icon_color: None,
-                            label: tok.to_owned(),
-                            detail: desc.to_owned(),
+                            label: format!("{prefix}{tok}"),
+                            detail: desc(d.to_owned(), format!("Not {d}")),
                             action: AutocompleteAction::AddChip {
                                 replace,
-                                chip: Chip::Size { cmp, bytes },
+                                chip: wrap(Chip::Size { cmp, bytes }),
                             },
                             delete_recent: None,
                         });
@@ -237,20 +270,24 @@ fn build_suggestions(input: &AutocompleteInput<'_>) -> Vec<Suggestion> {
                     .take(8)
                 {
                     out.push(Suggestion {
-                        section: "Tags",
-                        icon: Icon::Tag,
-                        icon_color: Some(tag_color(tag.color)),
-                        label: format!("tag:{}", tag.name),
-                        detail: "Filter by tag".to_owned(),
+                        section: if negated { "Exclude tags" } else { "Tags" },
+                        icon: if negated { Icon::Ban } else { Icon::Tag },
+                        icon_color: if negated {
+                            None
+                        } else {
+                            Some(tag_color(tag.color))
+                        },
+                        label: format!("{prefix}tag:{}", tag.name),
+                        detail: desc("Filter by tag".to_owned(), "Exclude tag".to_owned()),
                         action: AutocompleteAction::AddChip {
                             replace,
-                            chip: Chip::Tag(tag.name.clone()),
+                            chip: wrap(Chip::Tag(tag.name.clone())),
                         },
                         delete_recent: None,
                     });
                 }
             }
-            "in" => {
+            "in" if !negated => {
                 for (label, path) in input
                     .folders
                     .iter()
@@ -285,17 +322,24 @@ fn build_suggestions(input: &AutocompleteInput<'_>) -> Vec<Suggestion> {
                             (pat, SearchTermType::Plain)
                         };
                     out.push(Suggestion {
-                        section: "Search inside files",
-                        icon: Icon::FileText,
+                        section: if negated {
+                            "Exclude file contents"
+                        } else {
+                            "Search inside files"
+                        },
+                        icon: if negated { Icon::Ban } else { Icon::FileText },
                         icon_color: None,
-                        label: format!("content:{pat}"),
-                        detail: "Press Enter to scan text files (up to 64 MB)".to_owned(),
+                        label: format!("{prefix}content:{pat}"),
+                        detail: desc(
+                            "Press Enter to scan text files (up to 64 MB)".to_owned(),
+                            "Exclude files containing this text (press Enter)".to_owned(),
+                        ),
                         action: AutocompleteAction::AddChip {
                             replace,
-                            chip: Chip::Content {
+                            chip: wrap(Chip::Content {
                                 pattern: pattern.to_owned(),
                                 kind,
-                            },
+                            }),
                         },
                         delete_recent: None,
                     });

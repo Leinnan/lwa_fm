@@ -459,6 +459,35 @@ impl App {
 
                     quick_filter_pills(ui, field_id, search, &tags_list, &mut out);
 
+                    let palette = Palette::of(ui);
+                    let invert_label =
+                        egui::RichText::new(if search.invert { "Inverted" } else { "Invert" })
+                            .small()
+                            .color(if search.invert {
+                                palette.accent
+                            } else {
+                                palette.text
+                            });
+                    let invert_btn = ui
+                        .add(
+                            egui::Button::new(invert_label)
+                                .selected(search.invert)
+                                .frame(search.invert),
+                        )
+                        .on_hover_text(if search.invert {
+                            "Showing items that do NOT match this filter (Alt+I)"
+                        } else {
+                            "Show items that do NOT match this filter (Alt+I)"
+                        });
+                    if invert_btn.clicked() {
+                        search.invert = !search.invert;
+                        out.commit = Some(if search.invert {
+                            "invert filter".to_owned()
+                        } else {
+                            "match filter".to_owned()
+                        });
+                    }
+
                     wrap_unless_room(ui, SEARCH_STATUS_WIDTH);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         saved_controls(ui, search, &tab_saved_scope, &saved, &mut out);
@@ -1174,6 +1203,7 @@ fn unified_search_input(
                 });
                 close_clicked = close_btn.clicked();
                 let gear_active = s.case_sensitive
+                    || s.invert
                     || s.match_mode == MatchMode::Any
                     || s.skip_ignored
                     || s.depth > 1;
@@ -1322,11 +1352,26 @@ fn quick_filter_pills(
     out: &mut SearchBarOutput,
 ) {
     let ctx = ui.ctx().clone();
-    let has_kind = search.chips.iter().any(|c| matches!(c, Chip::Kind(_)));
-    let has_mod = search.chips.iter().any(|c| matches!(c, Chip::Modified(_)));
-    let has_size = search.chips.iter().any(|c| matches!(c, Chip::Size { .. }));
-    let has_tag = search.chips.iter().any(|c| matches!(c, Chip::Tag(_)));
-    let has_content = search.chips.iter().any(|c| matches!(c, Chip::Content { .. }));
+    let has_kind = search
+        .chips
+        .iter()
+        .any(|c| !c.is_excluded() && matches!(c, Chip::Kind(_)));
+    let has_mod = search
+        .chips
+        .iter()
+        .any(|c| !c.is_excluded() && matches!(c, Chip::Modified(_)));
+    let has_size = search
+        .chips
+        .iter()
+        .any(|c| !c.is_excluded() && matches!(c, Chip::Size { .. }));
+    let has_tag = search
+        .chips
+        .iter()
+        .any(|c| !c.is_excluded() && matches!(c, Chip::Tag(_)));
+    let has_content = search
+        .chips
+        .iter()
+        .any(|c| !c.is_excluded() && matches!(c, Chip::Content { .. }));
 
     let palette = Palette::of(ui);
     let pill = |ui: &Ui, label: &str, active: bool| -> egui::text::LayoutJob {
@@ -1434,7 +1479,7 @@ fn quick_filter_pills(
         let existing = search
             .chips
             .iter()
-            .position(|c| matches!(c, Chip::Content { .. }));
+            .position(|c| !c.is_excluded() && matches!(c, Chip::Content { .. }));
         match existing {
             Some(index) => chip_input::edit_chip(&ctx, field_id, index, false),
             None => {
@@ -1549,7 +1594,10 @@ fn filter_menu(
     }
     ui.separator();
     if ui.button("Extension…").clicked() {
-        let existing = search.chips.iter().position(|c| matches!(c, Chip::Ext(_)));
+        let existing = search
+            .chips
+            .iter()
+            .position(|c| !c.is_excluded() && matches!(c, Chip::Ext(_)));
         result = Some(existing.map_or_else(
             || add_and_edit(search, Chip::Ext(Vec::new())),
             |index| FilterAdded::Edit(index, false),
@@ -1560,7 +1608,7 @@ fn filter_menu(
         let existing = search
             .chips
             .iter()
-            .position(|c| matches!(c, Chip::Content { .. }));
+            .position(|c| !c.is_excluded() && matches!(c, Chip::Content { .. }));
         result = Some(existing.map_or_else(
             || {
                 add_and_edit(

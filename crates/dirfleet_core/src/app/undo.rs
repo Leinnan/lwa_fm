@@ -64,6 +64,13 @@ pub(super) fn describe(before: Option<&Search>, after: Option<&Search>) -> Strin
     if before.case_sensitive != after.case_sensitive {
         return "match case".to_owned();
     }
+    if before.invert != after.invert {
+        return if after.invert {
+            "invert filter".to_owned()
+        } else {
+            "match filter".to_owned()
+        };
+    }
     if before.depth != after.depth {
         return if after.depth > 1 {
             "search subfolders".to_owned()

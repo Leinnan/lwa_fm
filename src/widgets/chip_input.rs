@@ -108,13 +108,13 @@ const GB: u64 = 1 << 30;
 
 impl Editing {
     fn new(index: usize, chip: &Chip, is_new: bool) -> Self {
-        let (text, content_kind) = match chip {
+        let (text, content_kind) = match chip.inner() {
             Chip::Ext(exts) => (exts.join(", "), SearchTermType::Plain),
             Chip::In(path) => (path.display().to_string(), SearchTermType::Plain),
             Chip::Content { pattern, kind } => (pattern.clone(), *kind),
             _ => (String::new(), SearchTermType::Plain),
         };
-        let (size_number, size_unit) = match chip {
+        let (size_number, size_unit) = match chip.inner() {
             Chip::Size { bytes, .. } => {
                 let unit = [GB, MB]
                     .into_iter()
@@ -182,8 +182,10 @@ fn chip_icon(chip: &Chip, invalid: bool) -> Option<Icon> {
     if invalid {
         return Some(Icon::TriangleAlert);
     }
-    Some(match chip {
-        Chip::Name { exclude: true, .. } => Icon::Ban,
+    if chip.is_excluded() {
+        return Some(Icon::Ban);
+    }
+    Some(match chip.inner() {
         Chip::Name {
             kind: SearchTermType::Regex,
             ..
@@ -209,6 +211,7 @@ fn chip_icon(chip: &Chip, invalid: bool) -> Option<Icon> {
         Chip::Modified(_) | Chip::Opened(_) => Icon::Calendar,
         Chip::In(_) => Icon::FolderSearch,
         Chip::Content { .. } => Icon::FileText,
+        Chip::Not(_) => unreachable!("inner unwraps Not"),
     })
 }
 
@@ -254,7 +257,7 @@ fn pill_text(ui: &Ui, chip: &Chip) -> std::sync::Arc<egui::Galley> {
 fn draw_chip(ui: &mut Ui, id: Id, chip: &Chip, selected: bool) -> Pill {
     let palette = Palette::of(ui);
     let height = pill_height(ui);
-    let invalid = match chip {
+    let invalid = match chip.inner() {
         Chip::Name { pattern, kind, .. } | Chip::Content { pattern, kind } => {
             pattern_error(pattern, *kind)
         }
@@ -263,7 +266,7 @@ fn draw_chip(ui: &mut Ui, id: Id, chip: &Chip, selected: bool) -> Pill {
     let galley = pill_text(ui, chip);
     let error = ui.visuals().error_fg_color;
     let icon = chip_icon(chip, invalid.is_some()).map(|icon| {
-        let color = if invalid.is_some() || matches!(chip, Chip::Name { exclude: true, .. }) {
+        let color = if invalid.is_some() || chip.is_excluded() {
             error
         } else {
             palette.text_weak
@@ -288,7 +291,7 @@ fn draw_chip(ui: &mut Ui, id: Id, chip: &Chip, selected: bool) -> Pill {
 
     if ui.is_rect_visible(rect) {
         let hovered = body.hovered() || remove.hovered();
-        let fill = if matches!(chip, Chip::Name { .. }) {
+        let fill = if matches!(chip.inner(), Chip::Name { .. }) {
             let base = palette.border;
             if hovered {
                 base.lerp_to_gamma(palette.text, 0.1)
@@ -302,7 +305,7 @@ fn draw_chip(ui: &mut Ui, id: Id, chip: &Chip, selected: bool) -> Pill {
         };
         let stroke = if selected {
             Stroke::new(2.0, palette.accent)
-        } else if invalid.is_some() || matches!(chip, Chip::Name { exclude: true, .. }) {
+        } else if invalid.is_some() || chip.is_excluded() {
             Stroke::new(1.0, error)
         } else {
             Stroke::NONE
@@ -455,22 +458,33 @@ fn chip_editor(
 ) -> Option<Close> {
     ui.set_min_width(260.0);
     ui.set_max_width(320.0);
-    let title = match chip {
-        Chip::Name { exclude: true, .. } => "Exclude names containing",
-        Chip::Name { .. } => "Name contains",
-        Chip::Ext(_) => "Extension",
-        Chip::Kind(_) => "Type",
-        Chip::Size { .. } => "Size",
-        Chip::Modified(_) => "Modified",
-        Chip::Opened(_) => "Opened",
-        Chip::In(_) => "Also search in folder",
-        Chip::Content { .. } => "File contains",
-        Chip::Tag(_) => "Tag",
+    let is_excluded = chip.is_excluded();
+    let can_exclude = chip.can_exclude();
+    let is_name = matches!(chip.inner(), Chip::Name { .. });
+    let title = match (is_excluded, chip.inner()) {
+        (true, Chip::Name { .. }) => "Exclude names containing",
+        (false, Chip::Name { .. }) => "Name contains",
+        (true, Chip::Ext(_)) => "Exclude extension",
+        (false, Chip::Ext(_)) => "Extension",
+        (true, Chip::Kind(_)) => "Exclude type",
+        (false, Chip::Kind(_)) => "Type",
+        (true, Chip::Size { .. }) => "Exclude size",
+        (false, Chip::Size { .. }) => "Size",
+        (true, Chip::Modified(_)) => "Exclude modified",
+        (false, Chip::Modified(_)) => "Modified",
+        (true, Chip::Opened(_)) => "Exclude opened",
+        (false, Chip::Opened(_)) => "Opened",
+        (_, Chip::In(_)) => "Also search in folder",
+        (true, Chip::Content { .. }) => "Exclude file containing",
+        (false, Chip::Content { .. }) => "File contains",
+        (true, Chip::Tag(_)) => "Exclude tag",
+        (false, Chip::Tag(_)) => "Tag",
+        (_, Chip::Not(_)) => unreachable!("inner unwraps Not"),
     };
     ui.strong(title);
     ui.add_space(2.0);
     // Enter in a text field applies, like the Done button.
-    let enter = match chip {
+    let enter = match chip.inner_mut() {
         Chip::Name {
             pattern,
             kind,
@@ -511,7 +525,18 @@ fn chip_editor(
             ui.weak("Items with this tag; the name's case does not count.");
             enter
         }
+        Chip::Not(_) => unreachable!("inner_mut unwraps Not"),
     };
+    if can_exclude && !is_name {
+        ui.add_space(2.0);
+        let mut excluded = chip.is_excluded();
+        if ui
+            .checkbox(&mut excluded, "Exclude matching items")
+            .changed()
+        {
+            chip.set_excluded(excluded);
+        }
+    }
     ui.add_space(4.0);
     ui.separator();
     let mut close = enter.then_some(Close::Apply);
@@ -742,7 +767,7 @@ fn finish_editing(
     output.preview = true;
     // Commit deferred drafts for `in:` and `content:` only when applying.
     if *close == Close::Apply {
-        match &mut search.chips[index] {
+        match search.chips[index].inner_mut() {
             Chip::In(path) => {
                 *path = PathBuf::from(editing.text.trim());
             }
@@ -816,11 +841,12 @@ fn apply_action(
             Some(index)
         }
         Action::ToggleExclude(index) => {
-            if let Chip::Name { exclude, .. } = &mut search.chips[index] {
-                *exclude = !*exclude;
+            if search.chips[index].can_exclude() {
+                let exclude = !search.chips[index].is_excluded();
+                search.chips[index].set_excluded(exclude);
                 output.chips_changed = Some(format!(
                     "{} {}",
-                    if *exclude { "exclude" } else { "include" },
+                    if exclude { "exclude" } else { "include" },
                     token(search, index)
                 ));
             }
@@ -832,8 +858,8 @@ fn apply_action(
 /// The pill's right-click menu.
 fn pill_menu(ui: &mut Ui, chip: &Chip, index: usize, count: usize) -> Option<Action> {
     let mut entries = vec![("Edit…", true, Action::Edit(index))];
-    if let Chip::Name { exclude, .. } = chip {
-        let label = if *exclude {
+    if chip.can_exclude() {
+        let label = if chip.is_excluded() {
             "Include matching items"
         } else {
             "Exclude matching items"

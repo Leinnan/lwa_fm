@@ -58,8 +58,13 @@ impl SavedSearch {
         } else {
             ""
         };
+        let inverted = if self.query.invert {
+            " (inverted)"
+        } else {
+            ""
+        };
         format!(
-            "{} — in {}{depth}",
+            "{} — in {}{depth}{inverted}",
             if text.is_empty() {
                 "(everything)"
             } else {

@@ -53,6 +53,8 @@ pub enum Command {
     SaveSearch,
     /// Toggles "match case" in the open search.
     MatchCase,
+    /// Reverses the open search filter so non-matching items are shown.
+    InvertFilter,
     /// Ctrl+1..8 select that tab; Ctrl+9 the last one.
     SelectTab(u8),
     ReopenClosedTab,
@@ -118,6 +120,7 @@ impl Command {
             Self::SelectSameExtension => CommandId::SelectSameExtension,
             Self::FindDuplicates => CommandId::FindDuplicates,
             Self::CompareFolders => CommandId::CompareFolders,
+            Self::InvertFilter => CommandId::InvertFilter,
             Self::NextTab | Self::PreviousTab | Self::MatchCase | Self::SelectTab(_) => {
                 return None;
             }
@@ -170,6 +173,7 @@ impl Command {
             Self::CopyAsPath => "Copy as path",
             Self::SaveSearch => "Save search",
             Self::MatchCase => "Match case",
+            Self::InvertFilter => "Invert search filter",
             Self::SelectTab(9) => "Go to the last tab",
             Self::SelectTab(_) => "Go to tab 1–8",
             Self::ReopenClosedTab => "Reopen closed tab",
@@ -248,6 +252,7 @@ pub const BINDINGS: &[Binding<Command>] = &[
     bind(CMD, Key::V, Command::Paste, false),
     bind(CMD, Key::S, Command::SaveSearch, true),
     bind(ALT, Key::C, Command::MatchCase, true),
+    bind(ALT, Key::I, Command::InvertFilter, true),
     bind(CMD, Key::Num1, Command::SelectTab(1), true),
     bind(CMD, Key::Num2, Command::SelectTab(2), true),
     bind(CMD, Key::Num3, Command::SelectTab(3), true),
