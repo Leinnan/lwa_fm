@@ -413,7 +413,7 @@ impl App {
             super::search::SavedScope::Favorites
         };
         let search = tab.search.as_mut().expect("search exists");
-        egui::Panel::top("search_row")
+        let search_row = egui::Panel::top("search_row")
             .resizable(false)
             .frame(
                 egui::Frame::new()
@@ -531,10 +531,11 @@ impl App {
                 });
             });
 
-        // ── Live autocomplete dropdown anchored beneath the unified field ─
-        if let Some(anchor) = out.ac_anchor
+        // ── Live autocomplete dropdown anchored beneath the search bar & filter strip ─
+        if let Some(mut anchor) = out.ac_anchor
             && !chip_input::is_editing(ctx, field_id)
         {
+            anchor.max.y = anchor.max.y.max(search_row.response.rect.bottom());
             let ac_input = crate::app::search::autocomplete::AutocompleteInput {
                 search,
                 cursor_char: out.cursor_char,

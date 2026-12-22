@@ -1604,7 +1604,7 @@ fn invert_filter_toggle_shortcut_and_per_chip_exclude() {
     harness.run_steps(4);
     assert_eq!(
         harness
-            .state()
+            .state_mut()
             .tabs
             .get_tab_by_id(tab_id)
             .and_then(|t| t.search.as_ref())
@@ -1619,7 +1619,7 @@ fn invert_filter_toggle_shortcut_and_per_chip_exclude() {
     harness.run_steps(4);
     assert_eq!(
         harness
-            .state()
+            .state_mut()
             .tabs
             .get_tab_by_id(tab_id)
             .and_then(|t| t.search.as_ref())
@@ -1635,7 +1635,7 @@ fn invert_filter_toggle_shortcut_and_per_chip_exclude() {
     harness.run_steps(3);
     assert_eq!(
         harness
-            .state()
+            .state_mut()
             .tabs
             .get_tab_by_id(tab_id)
             .and_then(|t| t.search.as_ref())
@@ -1654,7 +1654,7 @@ fn invert_filter_toggle_shortcut_and_per_chip_exclude() {
     let _ = harness.get_by_label("Not ext: .pdf");
     assert_eq!(
         harness
-            .state()
+            .state_mut()
             .tabs
             .get_tab_by_id(tab_id)
             .and_then(|t| t.search.as_ref())

@@ -1532,6 +1532,7 @@ impl Event {
                 | Self::RemoveSearchChip { .. }
                 | Self::SetSearchCase { .. }
                 | Self::SetSearchIgnored { .. }
+                | Self::SetSearchInvert { .. }
                 | Self::SetSearchDepth { .. }
                 | Self::SetSearchAny { .. }
                 | Self::CloseSearch { .. }
