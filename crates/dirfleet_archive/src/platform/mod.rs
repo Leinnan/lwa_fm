@@ -7,6 +7,11 @@ mod macos;
 #[cfg(not(windows))]
 pub(crate) use macos::*;
 
+#[cfg(all(unix, not(target_os = "macos")))]
+mod linux;
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) use linux::*;
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

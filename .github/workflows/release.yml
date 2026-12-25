@@ -65,7 +65,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwayland-dev libxkbcommon-dev squashfs-tools
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libarchive-dev libwayland-dev libxkbcommon-dev squashfs-tools
       - name: Install macOS packages
         # rsvg-convert, for the app icon.
         if: runner.os == 'macOS'

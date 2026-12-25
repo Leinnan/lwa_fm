@@ -1,8 +1,12 @@
 //! macOS specifics: the quarantine attribute, case sensitivity and process liveness.
+//! What isn't marked as macOS only serves the other Unix systems too.
 
-use std::ffi::{CString, OsStr};
+#[cfg(target_os = "macos")]
+use std::ffi::CString;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
+#[cfg(target_os = "macos")]
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, PermissionsExt};
@@ -11,14 +15,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) use std::fs::{remove_file, rename};
 
+#[cfg(target_os = "macos")]
 const QUARANTINE: &std::ffi::CStr = c"com.apple.quarantine";
 
+#[cfg(target_os = "macos")]
 fn c_path(path: &Path) -> Option<CString> {
     CString::new(path.as_os_str().as_bytes()).ok()
 }
 
 /// The `com.apple.quarantine` value of `path`, set on files downloaded by
 /// browsers and mail clients.
+#[cfg(target_os = "macos")]
 pub(crate) fn quarantine(path: &Path) -> Option<Vec<u8>> {
     let path = c_path(path)?;
     // SAFETY: `path` and `QUARANTINE` are NUL-terminated; a null buffer asks for the size.
@@ -55,6 +62,7 @@ pub(crate) fn quarantine(path: &Path) -> Option<Vec<u8>> {
 
 /// Sets the quarantine attribute on `path` itself, not on a link's target.
 /// Best effort: an item that can't take the attribute is still extracted.
+#[cfg(target_os = "macos")]
 pub(crate) fn set_quarantine(path: &Path, value: &[u8]) {
     if let Some(c) = c_path(path) {
         // SAFETY: `c` and `QUARANTINE` are NUL-terminated and `value` is valid for its length.
@@ -73,6 +81,7 @@ pub(crate) fn set_quarantine(path: &Path, value: &[u8]) {
 
 /// Sets extended attribute `name` on `path` itself. Best effort, like the
 /// rest of an archive's metadata.
+#[cfg(target_os = "macos")]
 pub(crate) fn set_xattr(path: &Path, name: &str, value: &[u8]) {
     let (Some(path), Ok(name)) = (c_path(path), CString::new(name)) else {
         return;
@@ -92,6 +101,7 @@ pub(crate) fn set_xattr(path: &Path, name: &str, value: &[u8]) {
 
 /// The extended attributes of `path` itself, except the quarantine and
 /// provenance markers, which the extraction sets on its own.
+#[cfg(target_os = "macos")]
 pub(crate) fn xattrs(path: &Path) -> Vec<(String, Vec<u8>)> {
     let Some(c) = c_path(path) else {
         return Vec::new();
@@ -157,6 +167,7 @@ pub(crate) fn xattrs(path: &Path) -> Vec<(String, Vec<u8>)> {
 }
 
 /// Sets the quarantine attribute on an open file, without a path lookup.
+#[cfg(target_os = "macos")]
 pub(crate) fn set_file_quarantine(file: &fs::File, _path: &Path, value: &[u8]) {
     // SAFETY: the descriptor is open for the call and `value` is valid for its length.
     unsafe {
@@ -172,6 +183,7 @@ pub(crate) fn set_file_quarantine(file: &fs::File, _path: &Path, value: &[u8]) {
 }
 
 /// Whether names that differ only in case are different files in `dir`.
+#[cfg(target_os = "macos")]
 pub(crate) fn case_sensitive(dir: &Path) -> bool {
     let Some(c) = c_path(dir) else {
         return false;
